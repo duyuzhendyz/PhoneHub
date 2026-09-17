@@ -1,294 +1,527 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LiveMap · 手机实时位置 → 电脑地图（独立测试项目，零第三方依赖）
-================================================================
-手机端（Kotlin 前台服务）周期性 POST 一个位置点，本服务把它存进内存环形队列，
-浏览器打开地图页即可实时看到手机位置与轨迹。
+LiveMap · 功能4「查看手机移动路线图」—— 电脑端服务（零第三方依赖，Python 3.8+）
+================================================================================
+只做三件事：**存数据、查数据、删数据**（规格六：电脑端只存数据，不做中转存储）。
 
-  - 手机推点 : POST http://<PC IP>:5678/push   body: {"lat":..,"lon":..,"spd":..,"bat":..,"ts":..}
-  - 轨迹数据 : GET  http://<PC IP>:5678/track  → {"points":[...]}（浏览器每秒轮询）
-  - 地图页面 : GET  http://<PC IP>:5678/       → Leaflet + OpenStreetMap，双击标记看详情
+存储：
+  - SQLite 单文件 `pc/data/livemap.db`，**按天分表** `pts_YYYYMMDD`（规格十二：跨天分表）。
+    分表依据是「电脑接收时间 recv_ts」（电脑时间可信，规避手机时间被篡改）。
+  - 每张表内一条轨迹点：id / device_ts / recv_ts / lat / lng / speed / accuracy /
+    net(是否有网) / mode(move|still) / low_acc(精度>100m 标记) / device。
+  - 保留最近 7 天，按整天 DROP TABLE 清理（规格七），启动时清一次 + 每 6 小时清一次。
 
-运行：  python map_server.py [端口，默认 5678]
-测试：  python map_server.py 之后浏览器打开 http://127.0.0.1:5678/
-        另开终端模拟推点（见 README.md 里的 curl 示例）。
+接口（手机端经 Cloudflare 隧道访问，也可局域网直连）：
+  POST /api/push    {"device":"...","points":[{id,lat,lng,t,speed,accuracy,net,mode}, ...]}
+  GET  /api/track   ?range=today|yesterday|7d  或  ?start=<ms>&end=<ms>
+  GET  /api/days    有数据的日期列表
+  POST /api/delete  {"ids":["..."]}       单条/批量删除（手机端同用，双端同步）
+  POST /api/clear   {}                    清空全部轨迹
+  GET  /api/status  库里有多少天、多少点
+  GET  /            地图页（读 ../shared/map.html）
+
+运行：python map_server.py [端口，默认 5678]
 """
 import json
-import math
+import os
+import socket
+import sqlite3
+import sys
 import threading
 import time
-from collections import deque
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-PORT = 5678
-MAX_POINTS = 5000          # 内存里最多保留多少个轨迹点
-DEFAULT_TTL = 0            # 0=永久保留；>0 秒则只保留最近 N 秒（暂不启用）
+HERE = os.path.dirname(os.path.abspath(__file__))
+# LIVEMAP_DB 只给自检脚本用：跑测试时指向另一个库，不污染正式数据
+DB_PATH = os.environ.get("LIVEMAP_DB") or os.path.join(HERE, "data", "livemap.db")
+PAGE_PATH = os.path.abspath(os.path.join(HERE, "..", "shared", "map.html"))
 
-_lock = threading.Lock()
-_points = deque(maxlen=MAX_POINTS)   # 每项: dict(lat,lon,spd,bat,ts,acc)
+DEFAULT_PORT = 5678
+HOST = "0.0.0.0"                               # 默认监听所有网卡：同局域网设备都能访问
+PORT_NOW = DEFAULT_PORT
+KEEP_DAYS = 7                                  # 保留最近 7 天（含今天）
+DRIFT_MPS = 500 * 1000.0 / 60.0                # 漂移阈值：500 公里/分钟 ≈ 8333 m/s
+ACC_LOW_M = 100.0                              # 精度 > 100 米 → low_acc 标记
+MAX_POINTS_PER_PUSH = 2000
 
-
-def _push_point(d):
-    p = {
-        "lat": float(d.get("lat", 0.0)),
-        "lon": float(d.get("lon", 0.0)),
-        "spd": float(d.get("spd", 0.0)),      # m/s
-        "bat": float(d.get("bat", -1.0)),     # 0~100，-1=未知
-        "acc": float(d.get("acc", 0.0)),      # 精度（米）
-        "ts": float(d.get("ts") or time.time()),
-    }
-    with _lock:
-        _points.append(p)
-    print(f"[LiveMap] +点 ({p['lat']:.6f},{p['lon']:.6f}) "
-          f"{p['spd']*3.6:.1f}km/h 电量{p['bat']:.0f}% 共{len(_points)}点")
-    return p
+_local = threading.local()
+_known_tables = set()
+_known_tables_lock = threading.Lock()
 
 
-def _snapshot(since_ts=0.0):
-    with _lock:
-        pts = [p for p in _points if p["ts"] >= since_ts]
-    return {"count": len(_points), "points": pts}
+def log(msg):
+    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
-# 地图页：**完全离线自绘**（不依赖任何外部 CSS/JS/瓦片）。
-# 原因：本机无法访问 unpkg（只返回 497 字节假响应）与 tile.openstreetmap.org（http=000 连不上），
-# 用 Leaflet + OSM 瓦片的话页面就是一片全黑。这里改用 Canvas + Web 墨卡托投影自己画：
-# 经纬网格 + 轨迹 polyline + 当前点 + 比例尺，支持拖拽平移、滚轮缩放、双击回到跟随。
-PAGE = """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PhoneHub · LiveMap（离线自绘）</title>
-<style>
- html,body{height:100%;margin:0;background:#0d0d0d;overflow:hidden}
- #bar{position:fixed;z-index:10;top:0;left:0;right:0;background:#161616f2;color:#d0d0d0;
-      font:13px/1.7 "Segoe UI",system-ui,sans-serif;padding:7px 14px;
-      border-bottom:1px solid #2a2a2a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
- #bar b{color:#00e676;font-weight:600}
- #bar .dim{color:#777}
- #cv{display:block;width:100vw;height:100vh;cursor:grab}
- #cv.drag{cursor:grabbing}
- #hud{position:fixed;z-index:10;left:14px;bottom:12px;color:#8a8a8a;
-      font:12px/1.6 Consolas,monospace;background:#161616cc;padding:6px 10px;border-radius:5px}
- #hud b{color:#d0d0d0;font-weight:500}
- #empty{position:fixed;z-index:9;inset:0;display:flex;align-items:center;justify-content:center;
-        color:#555;font:14px/2 "Segoe UI",sans-serif;text-align:center;pointer-events:none}
-</style></head>
-<body>
-<div id="bar">LiveMap · 等待手机位置… <span class="dim">（离线自绘模式，每秒刷新）</span></div>
-<div id="empty">还没有收到手机位置<br>请在手机 LiveMap 里填本机 IP 并点「开始共享位置」</div>
-<canvas id="cv"></canvas>
-<div id="hud"></div>
-<script>
-const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
-const bar = document.getElementById('bar'), hud = document.getElementById('hud');
-const emptyBox = document.getElementById('empty');
-const R = 6378137, CIRC = 2 * Math.PI * R;      // Web 墨卡托（WGS84）
-const MIN_SPAN = 2e-5;                           // 最小视野（归一化世界坐标，约 800m）
+# ============================== 数据库 ==============================
 
-let pts = [];                    // 轨迹点
-let cx = 0.5, cy = 0.5, S = 1e6; // 视图中心（归一化世界坐标）与缩放（像素/世界单位）
-let follow = true;               // 是否跟随最新点
-let dpr = window.devicePixelRatio || 1;
+def db():
+    """每个线程一条连接（sqlite 连接不跨线程共享）。"""
+    conn = getattr(_local, "conn", None)
+    if conn is None:
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        conn = sqlite3.connect(DB_PATH, timeout=15.0, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        _local.conn = conn
+    return conn
 
-function proj(lat, lon){
-  const x = (lon + 180) / 360;
-  const s = Math.sin(lat * Math.PI / 180);
-  const y = 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
-  return [x, y];
-}
-function unproj(x, y){
-  const lon = x * 360 - 180;
-  const n = Math.PI - 2 * Math.PI * y;
-  const lat = 180 / Math.PI * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
-  return [lat, lon];
-}
-function resize(){
-  dpr = window.devicePixelRatio || 1;
-  cv.width = Math.floor(innerWidth * dpr);
-  cv.height = Math.floor(innerHeight * dpr);
-}
-addEventListener('resize', resize); resize();
 
-function W(){ return cv.width / dpr; }
-function H(){ return cv.height / dpr; }
-function toPx(x, y){ return [ (x - cx) * S + W()/2, (y - cy) * S + H()/2 ]; }
+def day_str(d):
+    return d.strftime("%Y%m%d")
 
-// 选一个"好看"的经纬网格间隔
-const STEPS = [10,5,2,1,.5,.2,.1,.05,.02,.01,.005,.002,.001,.0005,.0002,.0001];
-function pickStep(spanDeg){
-  for (const s of STEPS) if (spanDeg / s >= 4) return s;
-  return STEPS[STEPS.length - 1];
-}
 
-function fit(){
-  if (!pts.length) return;
-  let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
-  for (const p of pts){ const q = proj(p.lat, p.lon);
-    if(q[0]<x0)x0=q[0]; if(q[1]<y0)y0=q[1]; if(q[0]>x1)x1=q[0]; if(q[1]>y1)y1=q[1]; }
-  let spanX = Math.max(x1 - x0, MIN_SPAN), spanY = Math.max(y1 - y0, MIN_SPAN);
-  cx = (x0 + x1) / 2; cy = (y0 + y1) / 2;
-  S = Math.min(W() * 0.78 / spanX, H() * 0.78 / spanY);
-}
+def table_of_day(d):
+    return "pts_" + day_str(d)
 
-function draw(){
-  const w = W(), h = H();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#0d0d0d'; ctx.fillRect(0, 0, w, h);
-  if (!pts.length) return;
 
-  // 可视范围对应的经纬度
-  const [la0, lo0] = unproj(cx - (w/2)/S, cy + (h/2)/S);
-  const [la1, lo1] = unproj(cx + (w/2)/S, cy - (h/2)/S);
-  const step = pickStep(Math.min(lo1 - lo0, la1 - la0));
+def list_tables():
+    """列出所有轨迹分表（按表名倒序 = 新→旧）。"""
+    cur = db().execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'pts\\_%' ESCAPE '\\'"
+    )
+    return sorted([r[0] for r in cur.fetchall()], reverse=True)
 
-  // 经纬网格
-  ctx.lineWidth = 1; ctx.font = '11px Consolas,monospace';
-  for (let i = Math.floor(lo0/step)*step; i <= lo1; i += step){
-    const [px] = toPx(proj(0, i)[0], 0);
-    ctx.strokeStyle = '#1b1b1b'; ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
-    ctx.fillStyle = '#4a4a4a'; ctx.fillText(i.toFixed(step < 0.01 ? 4 : (step < 1 ? 2 : 0)) + '°', px + 4, h - 6);
-  }
-  for (let i = Math.floor(la0/step)*step; i <= la1; i += step){
-    const py = toPx(0, proj(i, 0)[1])[1];
-    ctx.strokeStyle = '#1b1b1b'; ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(w, py); ctx.stroke();
-    ctx.fillStyle = '#4a4a4a'; ctx.fillText(i.toFixed(step < 0.01 ? 4 : (step < 1 ? 2 : 0)) + '°', 6, py - 4);
-  }
 
-  // 轨迹
-  ctx.strokeStyle = '#00e676'; ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-  ctx.beginPath();
-  pts.forEach((p, i) => { const q = proj(p.lat, p.lon), s = toPx(q[0], q[1]);
-    i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1]); });
-  ctx.stroke();
+def ensure_table(conn, tbl):
+    with _known_tables_lock:
+        known = tbl in _known_tables
+    if known:
+        return
+    conn.execute(
+        f'CREATE TABLE IF NOT EXISTS "{tbl}" ('
+        " id TEXT PRIMARY KEY,"
+        " device_ts INTEGER, recv_ts INTEGER,"
+        " lat REAL, lng REAL, speed REAL, accuracy REAL,"
+        " net INTEGER, mode TEXT, low_acc INTEGER, device TEXT)"
+    )
+    conn.execute(f'CREATE INDEX IF NOT EXISTS "ix_{tbl}_dev" ON "{tbl}"(device_ts)')
+    conn.execute(f'CREATE INDEX IF NOT EXISTS "ix_{tbl}_recv" ON "{tbl}"(recv_ts)')
+    with _known_tables_lock:
+        _known_tables.add(tbl)
 
-  // 起点
-  const a = toPx(...proj(pts[0].lat, pts[0].lon));
-  ctx.fillStyle = '#4fc3f7'; ctx.beginPath(); ctx.arc(a[0], a[1], 4, 0, 7); ctx.fill();
-  ctx.fillStyle = '#4fc3f7'; ctx.fillText('起点', a[0] + 7, a[1] + 4);
 
-  // 当前点（脉冲圈）
-  const last = pts[pts.length - 1];
-  const b = toPx(...proj(last.lat, last.lon));
-  const pulse = 6 + 4 * Math.abs(Math.sin(Date.now() / 500));
-  ctx.strokeStyle = '#ff5252'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.arc(b[0], b[1], pulse, 0, 7); ctx.stroke();
-  ctx.fillStyle = '#ff5252'; ctx.beginPath(); ctx.arc(b[0], b[1], 5, 0, 7); ctx.fill();
-  const txt = (last.spd*3.6).toFixed(1) + ' km/h' + (last.bat >= 0 ? '  ' + last.bat.toFixed(0) + '%' : '');
-  ctx.fillStyle = '#e0e0e0'; ctx.font = '12px "Segoe UI",sans-serif'; ctx.fillText(txt, b[0] + 10, b[1] - 8);
+def cleanup_old(keep_days=KEEP_DAYS):
+    """按天清理：整表 DROP（规格七）。"""
+    today = date.today()
+    keep = {(today - timedelta(days=i)).strftime("%Y%m%d") for i in range(keep_days)}
+    conn = db()
+    dropped = 0
+    for tbl in list_tables():
+        day = tbl[4:]
+        if day not in keep:
+            try:
+                conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+                with _known_tables_lock:
+                    _known_tables.discard(tbl)
+                dropped += 1
+                log(f"清理过期轨迹表 {tbl}（超过 {keep_days} 天）")
+            except Exception as e:
+                log(f"清理 {tbl} 失败：{e}")
+    if dropped:
+        conn.commit()
+    return dropped
 
-  // 比例尺
-  const mPerPx = CIRC * Math.cos(last.lat * Math.PI / 180) / S;
-  let target = 100, barPx = 0;
-  for (const m of [10,20,50,100,200,500,1000,2000,5000,10000,20000]){ 
-    barPx = m / mPerPx; if (barPx > 60 && barPx < 200){ target = m; break; } }
-  const bx = 14, by = h - 58;
-  ctx.strokeStyle = '#9e9e9e'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx + barPx, by);
-  ctx.moveTo(bx, by - 4); ctx.lineTo(bx, by + 4);
-  ctx.moveTo(bx + barPx, by - 4); ctx.lineTo(bx + barPx, by + 4); ctx.stroke();
-  ctx.fillStyle = '#9e9e9e'; ctx.font = '11px Consolas,monospace';
-  ctx.fillText(target >= 1000 ? (target/1000) + ' km' : target + ' m', bx + barPx + 8, by + 4);
-}
 
-function fmt(t){ return new Date(t * 1000).toLocaleTimeString(); }
+def _cleanup_loop():
+    while True:
+        time.sleep(6 * 3600)
+        try:
+            cleanup_old()
+        except Exception as e:
+            log(f"定时清理异常：{e}")
 
-let lastCount = -1;
-async function tick(){
-  try{
-    const r = await fetch('/track');
-    const d = await r.json();
-    if (d.points.length !== lastCount){
-      lastCount = d.points.length;
-      pts = d.points;
-      if (follow) fit();
-    }
-    if (pts.length){
-      emptyBox.style.display = 'none';
-      const p = pts[pts.length - 1];
-      bar.innerHTML = 'LiveMap · 最新 <b>' + fmt(p.ts) + '</b> ｜ ' +
-        p.lat.toFixed(6) + ', ' + p.lon.toFixed(6) + ' ｜ <b>' + (p.spd*3.6).toFixed(1) +
-        ' km/h</b>' + (p.bat >= 0 ? ' ｜ 电量 ' + p.bat.toFixed(0) + '%' : '') +
-        ' ｜ 精度 ±' + p.acc.toFixed(0) + ' m ｜ 轨迹 <b>' + d.count + '</b> 点' +
-        ' <span class="dim">（拖拽平移 / 滚轮缩放 / 双击跟随）</span>';
-      hud.innerHTML = follow ? '<b>跟随中</b>' : '<b>自由浏览</b>（双击回到跟随）';
-    }
-  }catch(e){ /* 下一秒再试 */ }
-  draw();
-}
-setInterval(tick, 1000); tick();
-requestAnimationFrame(function loop(){ if (pts.length) draw(); requestAnimationFrame(loop); });
 
-// 交互
-let dragging = false, lx = 0, ly = 0;
-cv.addEventListener('mousedown', e => { dragging = true; lx = e.clientX; ly = e.clientY; cv.classList.add('drag'); });
-addEventListener('mouseup', () => { dragging = false; cv.classList.remove('drag'); });
-addEventListener('mousemove', e => {
-  if (!dragging) return;
-  cx -= (e.clientX - lx) / S; cy -= (e.clientY - ly) / S;
-  lx = e.clientX; ly = e.clientY; follow = false; draw();
-});
-cv.addEventListener('wheel', e => {
-  e.preventDefault();
-  const k = e.deltaY > 0 ? 0.85 : 1.18;
-  S = Math.max(200, Math.min(5e8, S * k));
-  follow = false; draw();
-}, {passive: false});
-cv.addEventListener('dblclick', () => { follow = true; fit(); draw(); });
-</script></body></html>"""
+# ============================== 写入 ==============================
+
+def handle_push(payload):
+    """写入一批轨迹点。返回 {"ok","accepted","dropped","ids"}"""
+    device = str(payload.get("device") or "unknown")[:40]
+    pts = payload.get("points") or []
+    if not isinstance(pts, list):
+        return {"ok": False, "error": "points 必须是数组"}
+    now = int(time.time() * 1000)
+    conn = db()
+    accepted, dropped, ids = 0, 0, []
+
+    # 漂移检测用的「上一点」：以本批次内上一个有效点为准
+    prev = None
+    for p in pts[:MAX_POINTS_PER_PUSH]:
+        try:
+            lat = float(p["lat"])
+            lng = float(p["lng"])
+        except Exception:
+            dropped += 1
+            continue
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+            dropped += 1
+            continue
+        dts = int(p.get("t") or 0)
+        if dts <= 0:
+            dts = now
+        try:
+            acc = float(p.get("accuracy") or 0.0)
+        except Exception:
+            acc = 0.0
+        try:
+            spd = float(p.get("speed") or 0.0)
+        except Exception:
+            spd = 0.0
+        # 漂移过滤（规格四）：单段速度 > 500km/min 丢弃。PC 端再兜一层，防脏数据入库
+        if prev is not None:
+            dt_s = (dts - prev[0]) / 1000.0
+            if dt_s > 0:
+                d_m = _haversine(prev[1], prev[2], lat, lng)
+                if d_m / dt_s > DRIFT_MPS:
+                    dropped += 1
+                    continue
+        pid = str(p.get("id") or f"{device}-{dts}-{accepted}")
+        tbl = table_of_day(date.today())          # 按电脑接收时间分天
+        ensure_table(conn, tbl)
+        conn.execute(
+            f'INSERT OR REPLACE INTO "{tbl}" '
+            "(id,device_ts,recv_ts,lat,lng,speed,accuracy,net,mode,low_acc,device) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                pid, dts, now, round(lat, 7), round(lng, 7), round(spd, 3), round(acc, 1),
+                1 if p.get("net") else 0,
+                "move" if str(p.get("mode") or "").startswith("move") else "still",
+                1 if acc > ACC_LOW_M else 0,
+                device,
+            ),
+        )
+        accepted += 1
+        ids.append(pid)
+        prev = (dts, lat, lng)
+    conn.commit()
+    if accepted or dropped:
+        log(f"收到 {device} 的 {accepted} 点（丢弃 {dropped}）")
+    return {"ok": True, "accepted": accepted, "dropped": dropped, "ids": ids}
+
+
+def _haversine(lat1, lon1, lat2, lon2):
+    r = 6371000.0
+    p1, p2 = lat1 * 3.141592653589793 / 180.0, lat2 * 3.141592653589793 / 180.0
+    dp = p2 - p1
+    dl = (lon2 - lon1) * 3.141592653589793 / 180.0
+    a = dp / 2.0
+    b = dl / 2.0
+    import math
+    h = math.sin(a) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(b) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(h)))
+
+
+# ============================== 查询 ==============================
+
+ROW_SQL = ("SELECT id,device_ts,recv_ts,lat,lng,speed,accuracy,net,mode,low_acc "
+           'FROM "{tbl}" WHERE device_ts>=? AND device_ts<=?')
+
+
+def query_points(start_ms, end_ms):
+    conn = db()
+    out = []
+    for tbl in list_tables():
+        for r in conn.execute(ROW_SQL.format(tbl=tbl), (start_ms, end_ms)):
+            out.append({
+                "id": r[0], "t": r[1], "recv": r[2],
+                "lat": r[3], "lng": r[4], "speed": r[5], "accuracy": r[6],
+                "net": 1 if r[7] else 0,
+                "mode": r[8],
+                "low": 1 if r[9] else 0,
+            })
+    out.sort(key=lambda p: p["t"])
+    return out
+
+
+def range_to_ms(kind):
+    """today / yesterday / 7d → (start_ms, end_ms)，按本地时区。"""
+    now = datetime.now()
+    end = int(now.timestamp() * 1000)
+    if kind == "yesterday":
+        y = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        t = y.replace(hour=23, minute=59, second=59, microsecond=999000)
+        return int(y.timestamp() * 1000), int(t.timestamp() * 1000)
+    if kind == "7d":
+        s = (now - timedelta(days=KEEP_DAYS - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return int(s.timestamp() * 1000), end
+    # today
+    s = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(s.timestamp() * 1000), end
+
+
+def total_points():
+    conn = db()
+    n = 0
+    for tbl in list_tables():
+        n += conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+    return n
+
+
+def delete_ids(ids):
+    ids = [str(i) for i in (ids or []) if str(i)]
+    if not ids:
+        return 0
+    conn = db()
+    n = 0
+    for tbl in list_tables():
+        for i in ids:
+            cur = conn.execute(f'DELETE FROM "{tbl}" WHERE id=?', (i,))
+            n += cur.rowcount or 0
+    conn.commit()
+    if n:
+        log(f"删除轨迹点 {n} 个（请求 {len(ids)} 个）")
+    return n
+
+
+def clear_all():
+    conn = db()
+    n = 0
+    for tbl in list_tables():
+        conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+        with _known_tables_lock:
+            _known_tables.discard(tbl)
+        n += 1
+    conn.commit()
+    log("已清空全部轨迹表")
+    return n
+
+
+# ============================== 局域网开放 ==============================
+
+READ_ONLY = False       # --read-only：局域网其他设备只能看，不能删/改数据
+SELF_IPS = set()        # 本机所有 IPv4，用来判断请求是不是本机发的
+
+
+def lan_ips():
+    """本机所有非回环 IPv4（多网卡 / 多网段都能列出来）。"""
+    ips = set()
+    try:                                   # 主机名解析：Windows 上通常一次给出所有网卡
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            ips.add(ip)
+    except Exception:
+        pass
+    try:                                   # 默认出口网卡（UDP connect 只是选路，不发数据包）
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("223.5.5.5", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    return sorted(
+        ip for ip in ips
+        if ip and not ip.startswith("127.") and not ip.startswith("169.254.")
+    )
+
+
+def is_self(ip):
+    return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1") or ip in SELF_IPS
+
+
+def self_reachable(port, ips, timeout=1.5):
+    """自己连自己的局域网地址试一下，连不上八成是防火墙拦了。"""
+    bad = []
+    for ip in ips:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect((ip, int(port)))
+        except Exception:
+            bad.append(ip)
+        finally:
+            s.close()
+    return bad
+
+
+# ============================== HTTP ==============================
+
+def load_page():
+    try:
+        with open(PAGE_PATH, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception as e:
+        return (f"<meta charset='utf-8'><body style='background:#111;color:#ddd;font:15px sans-serif'>"
+                f"找不到地图页面：{PAGE_PATH}<br>{e}</body>")
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code, body, ctype):
+    server_version = "LiveMap/2.0"
+
+    # ---- 基础收发 ----
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
-
-    def do_GET(self):
-        path = urlparse(self.path).path
-        if path in ("/", "/index.html"):
-            self._send(200, PAGE, "text/html; charset=utf-8")
-        elif path == "/track":
-            since = 0.0
-            try:
-                from urllib.parse import parse_qs, urlparse as up
-                q = parse_qs(up(self.path).query)
-                since = float(q.get("since", ["0"])[0])
-            except Exception:
-                pass
-            self._send(200, json.dumps(_snapshot(since), ensure_ascii=False),
-                       "application/json; charset=utf-8")
-        else:
-            self._send(404, "not found", "text/plain")
-
-    def do_POST(self):
-        if urlparse(self.path).path != "/push":
-            self._send(404, "not found", "text/plain")
-            return
         try:
-            n = int(self.headers.get("Content-Length", 0))
-            d = json.loads(self.rfile.read(n) or b"{}")
-            p = _push_point(d)
-            self._send(200, json.dumps({"ok": True, "count": len(_points), "echo": p}),
-                       "application/json; charset=utf-8")
-        except Exception as e:
-            self._send(400, json.dumps({"ok": False, "error": str(e)}),
-                       "application/json; charset=utf-8")
+            self.wfile.write(data)
+        except Exception:
+            pass
 
-    def log_message(self, *a):   # 静默访问日志
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        raw = self.rfile.read(n) if n > 0 else b""
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {}
+
+    def do_OPTIONS(self):
+        self._send(204, b"")
+
+    # ---- GET ----
+    def do_GET(self):
+        u = urlparse(self.path)
+        path, q = u.path, parse_qs(u.query)
+
+        if path in ("/", "/index.html", "/map"):
+            self._send(200, load_page(), "text/html; charset=utf-8")
+            return
+
+        if path == "/api/track":
+            if "start" in q and "end" in q:
+                try:
+                    s, e = int(float(q["start"][0])), int(float(q["end"][0]))
+                except Exception:
+                    self._json({"ok": False, "error": "start/end 非法"}, 400)
+                    return
+            else:
+                s, e = range_to_ms((q.get("range") or ["today"])[0])
+            pts = query_points(s, e)
+            self._json({"ok": True, "start": s, "end": e, "count": len(pts), "points": pts})
+            return
+
+        if path == "/api/days":
+            days = [t[4:] for t in list_tables()]
+            self._json({"ok": True, "days": sorted(days, reverse=True), "keep_days": KEEP_DAYS})
+            return
+
+        if path == "/api/status":
+            days = [t[4:] for t in list_tables()]
+            self._json({
+                "ok": True, "db": DB_PATH, "keep_days": KEEP_DAYS,
+                "days": sorted(days, reverse=True), "points": total_points(),
+                "now": int(time.time() * 1000),
+                "host": HOST, "port": PORT_NOW, "read_only": READ_ONLY,
+                "hosts": lan_ips(),          # 给页面「分享」按钮用：局域网可访问地址
+                "client": self.client_address[0],
+            })
+            return
+
+        self._send(404, "not found", "text/plain; charset=utf-8")
+
+    # ---- POST ----
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if READ_ONLY and not is_self(self.client_address[0]):
+            self._json({"ok": False, "error": "服务处于只读模式，局域网其他设备只能查看"}, 403)
+            return
+        body = self._body()
+
+        if path == "/api/push":
+            self._json(handle_push(body))
+            return
+
+        if path == "/api/delete":
+            n = delete_ids(body.get("ids"))
+            self._json({"ok": True, "deleted": n})
+            return
+
+        if path == "/api/clear":
+            n = clear_all()
+            self._json({"ok": True, "dropped_tables": n})
+            return
+
+        self._json({"ok": False, "error": "unknown endpoint"}, 404)
+
+    def log_message(self, fmt, *args):      # 静默默认访问日志（自己按需 print）
         pass
 
 
+USAGE = """用法： python map_server.py [端口] [选项]
+
+  端口                 默认 5678
+  --local              只监听 127.0.0.1（不开放给局域网，默认开放）
+  --host=<IP>          只监听指定网卡
+  --read-only          只读模式：局域网其他设备只能看，不能删/改数据（本机不受限）
+
+示例：
+  python map_server.py                 # 同局域网任何设备都能打开 http://<本机IP>:5678/
+  python map_server.py 8080 --read-only
+  cloudflared tunnel --url http://127.0.0.1:5678      # 外网/异地访问走隧道
+"""
+
+
+def main():
+    global READ_ONLY, HOST, PORT_NOW, SELF_IPS
+
+    port = DEFAULT_PORT
+    for a in sys.argv[1:]:
+        if a in ("-h", "--help"):
+            print(USAGE)
+            return
+        elif a == "--local":
+            HOST = "127.0.0.1"
+        elif a == "--read-only":
+            READ_ONLY = True
+        elif a.startswith("--host="):
+            HOST = a.split("=", 1)[1]
+        elif a.lstrip("-").isdigit():
+            port = int(a)
+        else:
+            log(f"忽略无法识别的参数：{a}")
+    PORT_NOW = port
+    SELF_IPS = set(lan_ips())
+
+    cleanup_old()
+    threading.Thread(target=_cleanup_loop, daemon=True).start()
+    srv = ThreadingHTTPServer((HOST, port), Handler)
+
+    ips = sorted(SELF_IPS)
+    log("=" * 64)
+    log(f"LiveMap 电脑端已启动（监听 {HOST}:{port}）")
+    log(f"本机访问     http://127.0.0.1:{port}/")
+    if ips and HOST in ("0.0.0.0", ""):
+        for ip in ips:
+            log(f"局域网访问   http://{ip}:{port}/    ← 同一 WiFi/网线的任何设备都能打开")
+        log("（手机、平板、另一台电脑的浏览器直接输上面的地址即可，无需装任何东西）")
+    else:
+        log("只监听本机，局域网其他设备访问不到（要开放请去掉 --local/--host）")
+    log(f"数据库       {DB_PATH}")
+    log(f"保留策略     最近 {KEEP_DAYS} 天，按天整表清理"
+        + ("　【只读模式：其他设备不能删改】" if READ_ONLY else ""))
+    if ips and HOST in ("0.0.0.0", ""):
+        bad = self_reachable(port, ips)
+        if bad:
+            log("⚠ 这些地址自己都连不上，多半是 Windows 防火墙拦了：%s" % ", ".join(bad))
+            log("  管理员权限执行一次放行命令：")
+            log(f'  netsh advfirewall firewall add rule name="LiveMap {port}" '
+                f'dir=in action=allow protocol=TCP localport={port}')
+        else:
+            log("自检        局域网地址可连通（防火墙已放行）")
+    log("隧道（Cloudflare）  cloudflared tunnel --url http://127.0.0.1:%d" % port)
+    log("=" * 64)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        log("已退出")
+        srv.server_close()
+
+
 if __name__ == "__main__":
-    import sys
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
-    print("=" * 52)
-    print(f"LiveMap 已启动  http://127.0.0.1:{port}/")
-    print(f"手机推点接口    POST http://<本机IP>:{port}/push")
-    print("=" * 52)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    main()

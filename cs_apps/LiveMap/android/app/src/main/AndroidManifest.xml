@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -24,9 +25,14 @@
             </intent-filter>
         </activity>
 
-        <!-- 前台定位服务：把位置推给电脑端 5678 -->
+        <activity
+            android:name=".TrackViewActivity"
+            android:exported="false"
+            android:label="@string/view_title" />
+
+        <!-- 轨迹采集前台服务：纯 GPS 采样 → 本地库 → 补传给电脑端 -->
         <service
-            android:name=".LiveLocationPusher"
+            android:name=".TrackService"
             android:exported="false"
             android:foregroundServiceType="location" />
     </application>
