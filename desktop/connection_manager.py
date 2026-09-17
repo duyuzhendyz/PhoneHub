@@ -1321,6 +1321,12 @@ class ConnectionManager(QObject):
             threading.Thread(target=start_audio_web_player, daemon=True).start()
         except Exception as e:
             self.log(f"[audio] 电脑声音网页服务启动失败: {e}")
+        # 启动「移动路线图」服务（HTTP 5678）：手机轨迹落库 + 地图页自绘渲染
+        try:
+            from livemap.livemap_server import start_livemap_server
+            threading.Thread(target=start_livemap_server, daemon=True).start()
+        except Exception as e:
+            self.log(f"[livemap] 移动路线图服务启动失败: {e}")
         self._start_monitoring()
         # Cloudflare 隧道无需注册/轮询中继：手机通过公网地址直连本机 Flask
         # 先等待ADB连接（10秒），超时后切换到WiFi等待模式
@@ -2800,6 +2806,12 @@ class ConnectionManager(QObject):
         # self.paw_running = False  # 【禁止删除】PAW 停止标志
         self.clipboard_monitor_running = False
         self._media_monitor_running = False
+        # 停止「移动路线图」服务（端口 5678 一并关闭）
+        try:
+            from livemap.livemap_server import stop_livemap_server
+            stop_livemap_server()
+        except Exception:
+            pass
         # 清理 ADB 端口转发
         if self.adb_device_id:
             try:

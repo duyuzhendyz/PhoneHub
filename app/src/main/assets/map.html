@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>PhoneHub · 移动路线图</title>
+<style>
+  :root{
+    --bg:#0f1113; --panel:#181b1f; --line:#2a2f36; --fg:#e6e8ea; --dim:#8b949e;
+    --ok:#00e676; --warn:#ffb300; --bad:#ff5252; --net:#9e9e9e; --sel:#ffd54f;
+  }
+  *{box-sizing:border-box;outline:none;-webkit-tap-highlight-color:transparent}
+  /* 手机端 WebView：点任何东西都不要蓝色高亮框 / 选中框 / 长按系统菜单 */
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);
+    font:13px/1.6 "Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif;
+    -webkit-text-size-adjust:100%;overscroll-behavior:none;
+    -webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;
+    -webkit-user-select:none;user-select:none}
+  input{-webkit-user-select:auto;user-select:auto}             /* 输入框仍可正常选中/输入 */
+  button:focus,button:active,canvas:focus,canvas:active{outline:none;-webkit-tap-highlight-color:transparent}
+  #app{position:fixed;inset:0;display:flex;flex-direction:column}
+  #bar{background:var(--panel);border-bottom:1px solid var(--line);padding:6px 10px;flex:0 0 auto}
+  .row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .row + .row{margin-top:5px}
+  .title{font-weight:600;color:var(--ok);margin-right:6px;font-size:14px}
+  button{background:#23272e;color:var(--fg);border:1px solid var(--line);border-radius:6px;
+    padding:5px 10px;font-size:12.5px;cursor:pointer;white-space:nowrap}
+  button:hover{background:#2c313a}
+  button.on{background:#1b5e20;border-color:#2e7d32;color:#fff}
+  button:disabled{opacity:.45;cursor:default}
+  input[type=datetime-local]{background:#23272e;color:var(--fg);border:1px solid var(--line);
+    border-radius:6px;padding:4px 6px;font-size:12px;color-scheme:dark}
+  .spacer{flex:1}
+  #stat{color:var(--dim);font-size:12px}
+  #stat b{color:var(--fg);font-weight:600}
+  #cvWrap{position:relative;flex:1 1 auto;overflow:hidden;touch-action:none}
+  canvas{display:block;width:100%;height:100%;background:#0b0d0f;cursor:grab;
+    touch-action:none;-webkit-tap-highlight-color:transparent}
+  canvas.drag{cursor:grabbing}
+  #zoomBtns{position:absolute;right:10px;bottom:14px;display:flex;flex-direction:column;gap:6px}
+  #zoomBtns button{width:34px;height:34px;padding:0;font-size:18px;background:#23272ee6}
+  #legend{position:absolute;left:10px;bottom:14px;background:#0f1113d9;border:1px solid var(--line);
+    border-radius:8px;padding:6px 9px;font-size:11.5px;color:var(--dim);line-height:1.9}
+  #legend i{display:inline-block;width:16px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px}
+  #empty{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+    text-align:center;color:var(--dim);font-size:14px;pointer-events:none;padding:20px}
+  #tip{position:absolute;display:none;background:#0f1113f2;border:1px solid var(--line);
+    border-radius:8px;padding:8px 10px;font-size:12px;max-width:260px;pointer-events:none;
+    box-shadow:0 4px 18px #0009;z-index:5}
+  #tip .k{color:var(--dim)}
+  #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:26px;background:#000000d9;
+    color:#fff;padding:8px 14px;border-radius:16px;font-size:13px;display:none;z-index:30}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar">
+    <div class="row">
+      <span class="title">移动路线图</span>
+      <button data-range="today" class="rng">今天</button>
+      <button data-range="yesterday" class="rng">昨天</button>
+      <button data-range="7d" class="rng">最近7天</button>
+      <button id="customBtn">自定义</button>
+      <span id="customBox" style="display:none;gap:4px;align-items:center">
+        <input id="dt1" type="datetime-local"><span>→</span><input id="dt2" type="datetime-local">
+        <button id="goCustom">查询</button>
+      </span>
+      <button id="refresh">刷新</button>
+      <button id="autoBtn" class="on">自动刷新中(15s)</button>
+    </div>
+    <div class="row" id="stat">加载中…</div>
+  </div>
+
+  <div id="cvWrap">
+    <canvas id="cv"></canvas>
+    <div id="legend">
+      <div><i style="background:#00e676"></i>有信号路段</div>
+      <div><i style="background:repeating-linear-gradient(90deg,#9e9e9e 0 5px,transparent 5px 10px)"></i>无信号路段（灰虚线）</div>
+      <div><span style="color:#00e676">●</span> 起点 &nbsp; <span style="color:#ff5252">●</span> 终点 &nbsp; <span style="color:#ffb300">○</span> 精度&gt;100m</div>
+      <div style="margin-top:2px">点/长按某个点看详情 · 拖拽平移 · 滚轮或双指缩放 · 双击回到全览</div>
+    </div>
+    <div id="zoomBtns"><button id="zin">＋</button><button id="zout">－</button><button id="zfit" style="font-size:12px">全览</button></div>
+    <div id="empty">这个时间段还没有轨迹点</div>
+    <div id="tip"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+/* =========================================================================
+   共用地图页：电脑端（fetch 相对路径 API）与手机端（WebView + PhoneHub JS 接口）
+   同一份文件：pc/map_server.py 读 ../shared/map.html；
+               手机端放在 assets/map.html，数据由 PhoneHub.query() 注入（带本地缓存）。
+   ========================================================================= */
+
+var NATIVE = (typeof window.PhoneHub !== "undefined");
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var wrap = document.getElementById('cvWrap');
+var tip = document.getElementById('tip'), emptyBox = document.getElementById('empty');
+var statEl = document.getElementById('stat');
+
+var pts = [];            // 当前显示的轨迹点（按时间升序）
+var hits = [];           // 屏幕坐标缓存，用于命中测试
+var view = {lat:36.7, lng:119.16, zoom:14};
+var selIdx = -1;         // 当前选中（点击查看详情）
+var range = 'today', custStart = 0, custEnd = 0;
+var tileMode = true, tileErr = 0;
+var userMoved = false;      // 用户手动拖过/缩放过 → 自动刷新不再把视野拽回全览
+var needDraw = false;
+function scheduleDraw(){    // 用 rAF 合并重绘：拖拽/缩放时一帧只画一次，避免撕裂
+  if (needDraw) return;
+  needDraw = true;
+  (window.requestAnimationFrame || function(f){ setTimeout(f, 16); })(function(){
+    needDraw = false;
+    draw();
+  });
+}
+
+/* ---------------------------- 工具 ---------------------------- */
+function fmtTime(ms){ var d = new Date(ms);
+  function p(n){ return n<10 ? '0'+n : ''+n; }
+  return (d.getMonth()+1)+'月'+d.getDate()+'日 '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()); }
+function fmtDur(ms){ var s = Math.floor(ms/1000), h = Math.floor(s/3600), m = Math.floor(s%3600/60);
+  return (h? h+'小时':'') + (m? m+'分':'') + (s%60) + '秒'; }
+function hav(a,b){ var R=6371000, P=Math.PI/180;
+  var dLat=(b.lat-a.lat)*P, dLng=(b.lng-a.lng)*P;
+  var s=Math.sin(dLat/2)*Math.sin(dLat/2)+Math.cos(a.lat*P)*Math.cos(b.lat*P)*Math.sin(dLng/2)*Math.sin(dLng/2);
+  return 2*R*Math.asin(Math.min(1,Math.sqrt(s))); }
+function toast(msg){ var t=document.getElementById('toast'); t.textContent=msg; t.style.display='block';
+  clearTimeout(t._h); t._h=setTimeout(function(){ t.style.display='none'; }, 1800);
+  if (NATIVE && window.PhoneHub.toast) { try{ window.PhoneHub.toast(msg); }catch(e){} } }
+
+/* ------------------- WGS84 → GCJ-02（对齐高德底图） ------------------- */
+var PI=Math.PI, AXIS=6378245.0, EE=0.00669342162296594323;
+function outOfChina(lat,lng){ return lng<72.004||lng>137.8347||lat<0.8293||lat>55.8271; }
+function tx_(lng,lat){ var r=lng-105.0,p=lat-35.0;
+  return 300.0+r+2.0*p+0.1*r*r+0.1*r*p+0.1*Math.sqrt(Math.abs(r))
+    +(20.0*Math.sin(6.0*r*PI)+20.0*Math.sin(2.0*r*PI))*2.0/3.0
+    +(20.0*Math.sin(r*PI)+40.0*Math.sin(r/3.0*PI))*2.0/3.0
+    +(150.0*Math.sin(r/12.0*PI)+300.0*Math.sin(r/30.0*PI))*2.0/3.0; }
+function ty_(lng,lat){ var r=lng-105.0,p=lat-35.0;
+  return -100.0+2.0*r+3.0*p+0.2*p*p+0.1*r*p+0.2*Math.sqrt(Math.abs(r))
+    +(20.0*Math.sin(6.0*r*PI)+20.0*Math.sin(2.0*r*PI))*2.0/3.0
+    +(20.0*Math.sin(p*PI)+40.0*Math.sin(p/3.0*PI))*2.0/3.0
+    +(150.0*Math.sin(p/12.0*PI)+300.0*Math.sin(p/30.0*PI))*2.0/3.0; }
+function toGCJ(lat,lng){
+  if (outOfChina(lat,lng)) return [lat,lng];
+  var dLat=ty_(lng,lat), dLng=tx_(lng,lat);
+  var rad=lat/180.0*PI, magic=Math.sin(rad); magic=1-EE*magic*magic;
+  var sq=Math.sqrt(magic);
+  dLat=(dLat*180.0)/((AXIS*(1-EE))/(magic*sq)*PI);
+  dLng=(dLng*180.0)/(AXIS/sq*Math.cos(rad)*PI);
+  return [lat+dLat, lng+dLng];
+}
+/* 每个点缓存转换后的 GCJ 坐标 */
+function gcjOf(p){ if(!p._g){ p._g = toGCJ(p.lat, p.lng); } return p._g; }
+
+/* ---------------------------- 投影 ---------------------------- */
+function worldSize(z){ return 256*Math.pow(2,z); }
+function toWorld(lat,lng,z){
+  var s=worldSize(z);
+  var x=(lng+180)/360*s;
+  var la=Math.max(-85.05112878, Math.min(85.05112878, lat));
+  var y=(0.5 - Math.log(Math.tan(Math.PI/4 + la*Math.PI/360))/(2*PI))*s;
+  return [x,y];
+}
+function fromWorld(x,y,z){
+  var s=worldSize(z);
+  var lng = x/s*360 - 180;
+  var n = Math.PI - 2*Math.PI*y/s;
+  var lat = 180/Math.PI * Math.atan(0.5*(Math.exp(n)-Math.exp(-n)));
+  return [lat,lng];
+}
+function w2s(wx,wy){                       // 世界像素 → 屏幕像素
+  var c = toWorld(view.lat, view.lng, view.zoom);
+  return [wx - c[0] + cv.clientWidth/2, wy - c[1] + cv.clientHeight/2];
+}
+function s2w(sx,sy){
+  var c = toWorld(view.lat, view.lng, view.zoom);
+  return [sx + c[0] - cv.clientWidth/2, sy + c[1] - cv.clientHeight/2];
+}
+function clampView(){
+  view.zoom = Math.max(3, Math.min(18, view.zoom));
+  var c = toWorld(view.lat, view.lng, view.zoom);
+  var half = worldSize(view.zoom)/2;
+  if (c[1] < 0){ var p = fromWorld(c[0],0,view.zoom); view.lat = p[0]; }
+  if (c[1] > 2*half){ var p2 = fromWorld(c[0], 2*half, view.zoom); view.lat = p2[0]; }
+}
+
+/* ---------------------------- 画布 ---------------------------- */
+function resize(){
+  var dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(cv.clientWidth*dpr);
+  cv.height = Math.round(cv.clientHeight*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  scheduleDraw();
+}
+
+/* 瓦片缓存：key=z/x/y → {img, ok, done} */
+var tileCache = {}, tileOrder = [], tileLoading = 0, TILE_MAX = 600;
+function tileUrl(z,x,y){
+  return 'https://webrd0' + ((x%2)+1) + '.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=7&x='+x+'&y='+y+'&z='+z;
+}
+/** 取（必要时发起加载）一张瓦片；并发超上限时返回 null，由调用方用父层兜底 */
+function tileGet(z,x,y){
+  var n = Math.pow(2,z);
+  if (y<0 || y>=n) return null;
+  var xx = ((x%n)+n)%n, key = z+'/'+xx+'/'+y;
+  var t = tileCache[key];
+  if (!t){
+    if (tileLoading >= 8) return null;
+    t = tileCache[key] = {img:new Image(), ok:false, done:false};
+    tileOrder.push(key);
+    if (tileOrder.length > TILE_MAX){                       // 缓存上限，淘汰最旧的
+      var drop = tileOrder.splice(0, tileOrder.length - TILE_MAX);
+      for (var i=0;i<drop.length;i++) delete tileCache[drop[i]];
+    }
+    // 注意：不能设 crossOrigin（高德瓦片不给 CORS 头，设了反而全部加载失败）
+    t.img.onload  = function(){ tileLoading--; this._t.ok=true;  this._t.done=true; scheduleDraw(); };
+    t.img.onerror = function(){ tileLoading--; this._t.done=true; tileErr++; if(tileErr>8) tileMode=false; scheduleDraw(); };
+    t.img._t = t;
+    t.img.src = tileUrl(z,xx,y);
+    tileLoading++;
+  }
+  return t;
+}
+/** 本级瓦片没到位时，拿已加载的祖先瓦片放大顶上（缩放/拖拽时不至于一片空白） */
+function drawAncestor(tz,x,y,sx,sy,sz){
+  var z=tz, tx=x, ty=y;
+  for (var k=1; k<=6 && z>3; k++){
+    z--; tx=Math.floor(tx/2); ty=Math.floor(ty/2);
+    var t = tileCache[z+'/'+tx+'/'+ty];
+    if (t && t.ok){
+      var f = Math.pow(2,k);                                 // 父瓦片被切成 f×f 块
+      try{
+        ctx.drawImage(t.img, (x-tx*f)*(256/f), (y-ty*f)*(256/f), 256/f, 256/f, sx, sy, sz, sz);
+        return true;
+      }catch(e){ return false; }
+    }
+  }
+  return false;
+}
+function drawTiles(){
+  if (!tileMode) { drawGrid(); return; }
+  var tz = Math.max(3, Math.min(18, Math.round(view.zoom)));
+  var scale = Math.pow(2, view.zoom - tz);
+  var n = Math.pow(2, tz);
+  var c = toWorld(view.lat, view.lng, view.zoom);
+  var W = cv.clientWidth, H = cv.clientHeight;
+  var left = c[0]-W/2, top = c[1]-H/2;
+  // 当前视野对应的（tz 层）瓦片范围
+  var tx0 = Math.floor(left/scale/256), tx1 = Math.floor((left+W)/scale/256);
+  var ty0 = Math.floor(top/scale/256),  ty1 = Math.floor((top+H)/scale/256);
+  if ((tx1-tx0+1)*(ty1-ty0+1) > 500) { drawGrid(); return; }
+  var any = false;
+  for (var x=tx0; x<=tx1; x++){
+    for (var y=ty0; y<=ty1; y++){
+      if (y<0 || y>=n) continue;
+      var sx = x*256*scale - left, sy = y*256*scale - top, sz = 256*scale;
+      var t = tileGet(tz,x,y);
+      if (t && t.ok){
+        try{ ctx.drawImage(t.img, sx, sy, sz+1, sz+1); any = true; }catch(e){}
+      } else {
+        if (!drawAncestor(tz,x,y,sx,sy,sz)){
+          ctx.fillStyle = '#121417'; ctx.fillRect(sx, sy, sz+1, sz+1);
+        } else any = true;
+      }
+    }
+  }
+  if (!any) drawGrid();
+}
+function drawGrid(){
+  ctx.fillStyle = '#0b0d0f'; ctx.fillRect(0,0,cv.clientWidth,cv.clientHeight);
+  var steps = [10,5,2,1,0.5,0.2,0.1,0.05,0.02,0.01,0.005,0.002,0.001];
+  var step = steps[Math.max(0, Math.min(steps.length-1, Math.round(view.zoom)-3))];
+  ctx.strokeStyle = '#1b2026'; ctx.lineWidth = 1; ctx.setLineDash([]);
+  ctx.beginPath();
+  var b = Math.floor(view.lng/step)*step, e = view.lng + step*20;
+  for (var lo=b; lo<e; lo+=step){ var w=toWorld(view.lat, lo, view.zoom), p=w2s(w[0],w[1]);
+    if (p[0]>=0 && p[0]<=cv.clientWidth){ ctx.moveTo(p[0],0); ctx.lineTo(p[0],cv.clientHeight); } }
+  var b2 = Math.floor(view.lat/step)*step;
+  for (var la=b2; la<view.lat+step*20; la+=step){ var w2=toWorld(la, view.lng, view.zoom), p2=w2s(w2[0],w2[1]);
+    if (p2[1]>=0 && p2[1]<=cv.clientHeight){ ctx.moveTo(0,p2[1]); ctx.lineTo(cv.clientWidth,p2[1]); } }
+  ctx.stroke();
+  ctx.fillStyle = '#3a424b'; ctx.font = '11px sans-serif';
+  ctx.fillText('离线网格（底图不可达）· ' + step + '°/格', 10, cv.clientHeight-10);
+}
+
+function draw(){
+  var W = cv.clientWidth, H = cv.clientHeight;
+  ctx.clearRect(0,0,W,H);
+  drawTiles();
+  hits = [];
+
+  emptyBox.style.display = pts.length ? 'none' : 'flex';
+  if (!pts.length) return;
+
+  // ---- 轨迹线：无信号段灰色虚线 ----
+  ctx.lineWidth = 4; ctx.lineCap='round'; ctx.lineJoin='round';
+  var prev = null;
+  for (var i=0;i<pts.length;i++){
+    var g = gcjOf(pts[i]), w = toWorld(g[0],g[1],view.zoom), s = w2s(w[0],w[1]);
+    pts[i]._sx = s[0]; pts[i]._sy = s[1];
+    if (pts.length <= 3000) hits.push({x:s[0], y:s[1], i:i});
+    if (prev){
+      var noNet = (pts[i].net === 0 || pts[i-1].net === 0);
+      ctx.beginPath(); ctx.moveTo(prev[0],prev[1]); ctx.lineTo(s[0],s[1]);
+      ctx.setLineDash(noNet ? [7,7] : []);
+      ctx.strokeStyle = noNet ? 'rgba(158,158,158,.85)' : 'rgba(0,230,118,.9)';
+      ctx.stroke();
+    }
+    prev = s;
+  }
+  ctx.setLineDash([]);
+
+  // ---- 点 ----
+  var showDots = pts.length <= 2500;
+  if (showDots){
+    for (var j=0;j<pts.length;j++){
+      var p = pts[j];
+      if (p._sx < -40 || p._sx > W+40 || p._sy < -40 || p._sy > H+40) continue;
+      ctx.beginPath(); ctx.arc(p._sx, p._sy, j===selIdx?5.5:3.2, 0, 6.3);
+      if (j===selIdx){ ctx.fillStyle='#ffd54f'; ctx.fill(); ctx.strokeStyle='#fff'; ctx.lineWidth=1.5; ctx.stroke(); }
+      else if (p.low){ ctx.fillStyle='rgba(255,179,0,.75)'; ctx.fill(); ctx.strokeStyle='#ffb300'; ctx.lineWidth=1; ctx.stroke(); }
+      else { ctx.fillStyle='rgba(0,230,118,.9)'; ctx.fill(); }
+    }
+  }
+
+  // ---- 起点 / 终点 ----
+  function mark(p, color, text){
+    var s=[p._sx,p._sy];
+    ctx.beginPath(); ctx.arc(s[0],s[1],7,0,6.3);
+    ctx.fillStyle=color; ctx.fill(); ctx.strokeStyle='#fff'; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle=color; ctx.font='bold 12px sans-serif'; ctx.textAlign='center';
+    ctx.fillText(text, s[0], s[1]-11); ctx.textAlign='left';
+  }
+  mark(pts[0], '#00e676', '起');
+  if (pts.length>1) mark(pts[pts.length-1], '#ff5252', '终');
+
+  // ---- 比例尺 ----
+  var mpp = 156543.03392*Math.cos(view.lat*Math.PI/180)/Math.pow(2, view.zoom);
+  var target = 100*mpp, nice=[10,20,50,100,200,500,1000,2000,5000,10000,20000,50000];
+  var pick = nice[0];
+  for (var k=0;k<nice.length;k++){ if (nice[k] <= target*2) pick = nice[k]; }
+  var px = pick/mpp;
+  ctx.strokeStyle='#e6e8ea'; ctx.lineWidth=2; ctx.beginPath();
+  ctx.moveTo(12,H-16); ctx.lineTo(12+px,H-16);
+  ctx.moveTo(12,H-20); ctx.lineTo(12,H-12); ctx.moveTo(12+px,H-20); ctx.lineTo(12+px,H-12); ctx.stroke();
+  ctx.fillStyle='#e6e8ea'; ctx.font='11px sans-serif';
+  ctx.fillText(pick>=1000 ? (pick/1000)+' km' : pick+' m', 12, H-22);
+}
+
+/* ---------------------------- 视野拟合 ---------------------------- */
+function fitAll(){
+  if (!pts.length) return;
+  var minLat=90,maxLat=-90,minLng=180,maxLng=-180;
+  for (var i=0;i<pts.length;i++){ var g=gcjOf(pts[i]);
+    if(g[0]<minLat)minLat=g[0]; if(g[0]>maxLat)maxLat=g[0];
+    if(g[1]<minLng)minLng=g[1]; if(g[1]>maxLng)maxLng=g[1]; }
+  view.lat=(minLat+maxLat)/2; view.lng=(minLng+maxLng)/2;
+  for (var z=18; z>=3; z--){
+    var a=toWorld(minLat,minLng,z), b=toWorld(maxLat,maxLng,z);
+    if (Math.abs(b[0]-a[0]) < cv.clientWidth-90 && Math.abs(b[1]-a[1]) < cv.clientHeight-90){ view.zoom=z; clampView(); scheduleDraw(); return; }
+  }
+  view.zoom=3; clampView(); scheduleDraw();
+}
+
+/* ---------------------------- 数据 ---------------------------- */
+function currentRange(){
+  if (range === 'custom') return [custStart, custEnd];
+  var now = new Date(), end = now.getTime();
+  var s = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (range === 'yesterday'){ s -= 86400000; end = s + 86399999; }
+  else if (range === '7d'){ s -= 6*86400000; }
+  return [s, end];
+}
+
+/**
+ * @param force    忽略本地缓存，直接向电脑拉
+ * @param keepView true = 保留当前视野（自动刷新时用它，免得把用户拖好的位置拽走）
+ */
+function loadData(force, keepView){
+  var r = currentRange();
+  var done = function(d){
+    if (!d || !d.ok){ toast('查询失败：' + ((d && d.error) || '无数据')); statEl.innerHTML='查询失败'; return; }
+    pts = d.points || [];
+    selIdx = -1; hits = [];
+    if (keepView && userMoved) scheduleDraw();   // 用户自己调过视野，就别重置
+    else { userMoved = false; fitAll(); }
+    renderStat(d);
+  };
+  if (NATIVE){
+    try {
+      // 手机端：默认走 7 天本地缓存；「刷新」按钮走 queryFresh 绕过缓存重新问电脑
+      var s = force && window.PhoneHub.queryFresh
+        ? window.PhoneHub.queryFresh(String(r[0]), String(r[1]))
+        : window.PhoneHub.query(String(r[0]), String(r[1]));
+      done(JSON.parse(s));
+    } catch(e){ toast('查询异常：'+e); }
+  } else {
+    fetch('/api/track?start='+r[0]+'&end='+r[1]).then(function(x){ return x.json(); })
+      .then(done).catch(function(e){ toast('查询失败：'+e); });
+  }
+}
+
+function renderStat(d){
+  var dist = 0;
+  for (var i=1;i<pts.length;i++) dist += hav(pts[i-1], pts[i]);
+  var noNet = 0, low = 0;
+  for (var j=0;j<pts.length;j++){ if(pts[j].net===0) noNet++; if(pts[j].low) low++; }
+  var src = (d && d.cached) ? '手机缓存' : (NATIVE ? '电脑端' : '数据库');
+  statEl.innerHTML = pts.length
+    ? '共 <b>'+pts.length+'</b> 点 ｜ 里程 <b>'+(dist/1000).toFixed(2)+' km</b> ｜ '
+      + (pts.length>1 ? fmtTime(pts[0].t)+' → '+fmtTime(pts[pts.length-1].t)+'（'+fmtDur(pts[pts.length-1].t-pts[0].t)+'）' : fmtTime(pts[0].t))
+      + ' ｜ 无信号 <b>'+noNet+'</b> 点 ｜ 精度差 <b>'+low+'</b> 点 ｜ 来源 <b>'+src+'</b>'
+    : '该时间段没有轨迹点（来源：'+src+'）';
+}
+
+/* ---------------------------- 交互 ---------------------------- */
+function pick(sx, sy){
+  var best = -1, bd = 14*14;
+  for (var i=0;i<hits.length;i++){
+    var dx = hits[i].x-sx, dy = hits[i].y-sy, d = dx*dx+dy*dy;
+    if (d < bd){ bd = d; best = hits[i].i; }
+  }
+  return best;
+}
+function showTip(i, sx, sy){
+  var p = pts[i];
+  selIdx = i; scheduleDraw();
+  tip.innerHTML = '<div><b>' + fmtTime(p.t) + '</b></div>'
+    + '<div class="k">坐标</div>' + p.lat.toFixed(6) + ', ' + p.lng.toFixed(6)
+    + '<div class="k">速度 ' + (p.speed*3.6).toFixed(1) + ' km/h ｜ 精度 ' + (p.accuracy||0).toFixed(0) + ' m</div>'
+    + '<div class="k">' + (p.net ? '有信号' : '无信号（已存本地后补传）') + ' ｜ ' + (p.mode==='move'?'移动':'静止')
+    + (p.low ? ' ｜ 精度>100m' : '') + '</div>'
+    + (p.recv ? '<div class="k">电脑接收 ' + fmtTime(p.recv) + '</div>' : '');
+  tip.style.display = 'block';
+  var tw = tip.offsetWidth, th = tip.offsetHeight;
+  tip.style.left = Math.max(4, Math.min(wrap.clientWidth - tw - 4, sx + 12)) + 'px';
+  tip.style.top  = Math.max(4, Math.min(wrap.clientHeight - th - 4, sy + 12)) + 'px';
+}
+
+/** 以屏幕点 (px,py) 为锚点缩放 dz 级：该点下的地理坐标保持不变（两个尺度必须换算一致） */
+function applyZoomAt(px, py, dz){
+  dz = Math.max(-6, Math.min(6, dz));
+  var before = s2w(px, py);
+  var beforeGeo = fromWorld(before[0], before[1], view.zoom);
+  view.zoom += dz;
+  clampView();
+  var after = s2w(px, py);
+  var want = toWorld(beforeGeo[0], beforeGeo[1], view.zoom);
+  var c = toWorld(view.lat, view.lng, view.zoom);
+  var ll = fromWorld(c[0] + (want[0]-after[0]), c[1] + (want[1]-after[1]), view.zoom);
+  view.lat = ll[0]; view.lng = ll[1]; clampView();
+}
+/** 整体平移 mdx/mdy 屏幕像素 */
+function applyPan(mdx, mdy){
+  var c = toWorld(view.lat, view.lng, view.zoom);
+  var ll = fromWorld(c[0]-mdx, c[1]-mdy, view.zoom);
+  view.lat = ll[0]; view.lng = ll[1]; clampView();
+}
+
+/* ---- 指针：单指拖拽平移 / 双指捏合缩放+平移 ---- */
+var drag = null, longTimer = null, longFired = false;
+var pointers = Object.create(null);      // pointerId → {x,y}
+var pinch = null;                        // 捏合基准：两指按下（或剩两指）那一刻的状态
+function localXY(e){ var r = cv.getBoundingClientRect(); return {x:e.clientX-r.left, y:e.clientY-r.top}; }
+function pCount(){ return Object.keys(pointers).length; }
+function pinchState(){
+  var ks = Object.keys(pointers), a = pointers[ks[0]], b = pointers[ks[1]];
+  var d = Math.sqrt((b.x-a.x)*(b.x-a.x) + (b.y-a.y)*(b.y-a.y));
+  return { dist: d > 1 ? d : 1, cx:(a.x+b.x)/2, cy:(a.y+b.y)/2 };
+}
+/** 记下捏合基准（注意：是「这一轮手势的起点」，不是上一帧） */
+function pinchStart(){
+  var s = pinchState();
+  var w = s2w(s.cx, s.cy);               // 基准中点下的世界像素（z0 尺度）
+  pinch = { dist:s.dist, z0:view.zoom, wx:w[0], wy:w[1] };
+}
+/**
+ * 捏合：始终从基准推导，不累积增量。
+ *   缩放 = 当前两指距离 / 基准距离；平移 = 基准中点下的那个地理点必须落在当前两指中点。
+ * 这样无论中间怎么动、先动哪根手指，结果都严格等于「把基准手势搬到当前手势」的相似变换。
+ */
+function applyPinch(){
+  if (!pinch) pinchStart();
+  var s = pinchState();
+  var z = Math.max(3, Math.min(18, pinch.z0 + Math.log(s.dist / pinch.dist) / Math.LN2));
+  var k = Math.pow(2, z - pinch.z0);     // 实际生效倍数（受 zoom 上下限约束后）
+  view.zoom = z;
+  var wx = pinch.wx * k, wy = pinch.wy * k;   // 基准点在新尺度下的世界像素
+  var ll = fromWorld(wx - (s.cx - cv.clientWidth/2), wy - (s.cy - cv.clientHeight/2), z);
+  view.lat = ll[0]; view.lng = ll[1]; clampView();
+}
+
+/* 三个统一入口：id=手指/鼠标标识，x,y=画布内坐标。
+   上层可以用 PointerEvent（现代浏览器）或 TouchEvent（老 WebView）驱动，逻辑只有一份。 */
+function onDown(id, x, y){
+  pointers[id] = {x:x, y:y};
+  if (pCount() >= 2){                    // 第二根手指落下：进入捏合，取消长按与单指拖拽
+    clearTimeout(longTimer);
+    longFired = true; drag = null;
+    pinchStart();
+    cv.classList.remove('drag');
+    return;
+  }
+  drag = {x:x, y:y, sx:x, sy:y, moved:0, active:false, frozen:false};
+  cv.classList.add('drag');
+  longFired = false;
+  clearTimeout(longTimer);
+  longTimer = setTimeout(function(){
+    if (drag && !drag.active && drag.moved < 8){
+      longFired = true;
+      drag.frozen = true;                               // 长按已触发：画面不再跟着动
+      var i = pick(x, y);                               // 长按＝把该点的详情弹出来（手机上比轻点好按）
+      if (i >= 0) showTip(i, x, y);
+    }
+  }, 550);
+}
+
+function onMove(id, x, y){
+  if (!pointers[id]) return;             // 没按下（鼠标 hover）不管
+  pointers[id] = {x:x, y:y};
+  if (pCount() >= 2){                    // 双指：整幅画面按两指的相对变化做相似变换
+    try { applyPinch(); } catch (err) {}
+    userMoved = true;
+    tip.style.display = 'none';
+    scheduleDraw();
+    return;
+  }
+  if (!drag) return;
+  var dx = x-drag.x, dy = y-drag.y;
+  drag.moved += Math.abs(dx)+Math.abs(dy);
+  if (!drag.active){
+    if (drag.moved <= 6) return;              // 阈值内：留给「点击/长按」判断，不动
+    drag.active = true;                        // 进入拖动态
+    tip.style.display = 'none';
+    dx = x - drag.sx; dy = y - drag.sy;        // 起手用「相对按下点」的位移，避免跳一下
+  }
+  if (drag.frozen) return;                     // 长按已弹窗：不再平移
+  userMoved = true;
+  applyPan(dx, dy);                            // 手指下的地理点跟着手指走
+  drag.x = x; drag.y = y;
+  scheduleDraw();
+}
+
+function endPointer(x, y){
+  clearTimeout(longTimer);
+  cv.classList.remove('drag');
+  if (!drag) return;
+  var wasDrag = drag.active; drag = null;
+  if (longFired || wasDrag) return;            // 长按/拖拽/捏合过：不当作「点击」
+  var i = pick(x, y);
+  if (i < 0){ selIdx = -1; tip.style.display='none'; scheduleDraw(); return; }
+  showTip(i, x, y);
+}
+
+function onUp(id, x, y){
+  delete pointers[id];
+  if (pCount() >= 2){ pinchStart(); return; }            // 还有两根以上：重新取基准，继续捏合
+  if (pCount() === 1){                                   // 松开一根：拿剩下那根当新基准，避免跳变
+    var ks = Object.keys(pointers), q = pointers[ks[0]];
+    pinch = null;
+    // moved 给足阈值，剩下这根再抬起时不会被误判成「点击」
+    drag = {x:q.x, y:q.y, sx:q.x, sy:q.y, moved:99, active:true, frozen:false};
+    longFired = false;
+    return;
+  }
+  pinch = null;
+  endPointer(x, y);                                      // 最后一根抬起：走原来的收尾判定
+}
+
+/* ---- 事件绑定：优先 PointerEvent，老 WebView 退化为 TouchEvent ---- */
+if (window.PointerEvent){
+  cv.addEventListener('pointerdown', function(e){
+    try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+    var p = localXY(e); onDown(e.pointerId, p.x, p.y);
+  });
+  cv.addEventListener('pointermove', function(e){
+    var p = localXY(e); onMove(e.pointerId, p.x, p.y);
+  });
+  var onUpEvt = function(e){ var p = localXY(e); onUp(e.pointerId, p.x, p.y); };
+  cv.addEventListener('pointerup', onUpEvt);
+  cv.addEventListener('pointercancel', onUpEvt);
+} else {
+  function tEach(e, fn){
+    for (var i = 0; i < e.changedTouches.length; i++){
+      var t = e.changedTouches[i], r = cv.getBoundingClientRect();
+      fn(t.identifier, t.clientX - r.left, t.clientY - r.top);
+    }
+  }
+  var opt = {passive:false};
+  cv.addEventListener('touchstart', function(e){ e.preventDefault(); tEach(e, onDown); }, opt);
+  cv.addEventListener('touchmove',  function(e){ e.preventDefault(); tEach(e, onMove); }, opt);
+  var tEnd = function(e){ e.preventDefault(); tEach(e, onUp); };
+  cv.addEventListener('touchend', tEnd, opt);
+  cv.addEventListener('touchcancel', tEnd, opt);
+}
+/* 兜底：别让系统弹出长按菜单/选中框（那也是一圈蓝框的常见来源） */
+cv.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+document.addEventListener('selectstart', function(e){ if (e.target === cv) e.preventDefault(); });
+
+cv.addEventListener('wheel', function(e){
+  e.preventDefault();
+  var r = cv.getBoundingClientRect(), sx = e.clientX-r.left, sy = e.clientY-r.top;
+  var d = e.deltaY < 0 ? 0.5 : -0.5;
+  if (Math.abs(e.deltaY) > 200) d *= 2;                  // 触控板大幅滚动时加速一点
+  applyZoomAt(sx, sy, d);
+  userMoved = true;
+  tip.style.display='none';
+  scheduleDraw();
+}, {passive:false});
+
+cv.addEventListener('dblclick', function(){ tip.style.display='none'; userMoved=false; fitAll(); });
+
+document.getElementById('zin').onclick = function(){ userMoved=true; view.zoom += 1; clampView(); scheduleDraw(); };
+document.getElementById('zout').onclick = function(){ userMoved=true; view.zoom -= 1; clampView(); scheduleDraw(); };
+document.getElementById('zfit').onclick = function(){ userMoved=false; fitAll(); };
+
+document.querySelectorAll('button.rng').forEach(function(b){
+  b.onclick = function(){
+    range = b.getAttribute('data-range');
+    document.querySelectorAll('button.rng').forEach(function(x){ x.classList.remove('on'); });
+    b.classList.add('on');
+    document.getElementById('customBox').style.display = 'none';
+    userMoved = false;                 // 换时间段就重新全览
+    loadData();
+  };
+});
+document.getElementById('refresh').onclick = function(){
+  loadData(true, true);                // 手动刷新保留当前视野
+  toast(NATIVE ? '已强制向电脑重新拉取' : '已刷新');
+};
+document.getElementById('customBtn').onclick = function(){
+  var box = document.getElementById('customBox');
+  box.style.display = box.style.display === 'none' ? 'flex' : 'none';
+  if (box.style.display === 'flex' && !custStart){
+    var now = new Date();
+    var s = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    function lv(d){ function p(n){return n<10?'0'+n:''+n;} 
+      return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes()); }
+    document.getElementById('dt1').value = lv(s);
+    document.getElementById('dt2').value = lv(now);
+  }
+};
+document.getElementById('goCustom').onclick = function(){
+  var a = document.getElementById('dt1').value, b = document.getElementById('dt2').value;
+  if (!a || !b){ toast('请选择起止时间'); return; }
+  custStart = new Date(a).getTime(); custEnd = new Date(b).getTime();
+  if (custEnd < custStart){ toast('截止时间早于开始时间'); return; }
+  range = 'custom';
+  document.querySelectorAll('button.rng').forEach(function(x){ x.classList.remove('on'); });
+  userMoved = false;
+  loadData();
+};
+
+/* 自动刷新：默认开启，每 15 秒向电脑重新拉一次（保留当前视野，不打断拖拽） */
+var autoTimer = null;
+function setAuto(on){
+  var b = document.getElementById('autoBtn');
+  if (autoTimer){ clearInterval(autoTimer); autoTimer = null; }
+  if (on){
+    b.classList.add('on'); b.textContent = '自动刷新中(15s)';
+    autoTimer = setInterval(function(){ if (!document.hidden) loadData(true, true); }, 15000);
+  } else {
+    b.classList.remove('on'); b.textContent = '自动刷新';
+  }
+}
+document.getElementById('autoBtn').onclick = function(){ setAuto(!autoTimer); };
+
+window.addEventListener('resize', resize);
+document.querySelector('button.rng').classList.add('on');
+resize();
+loadData();
+setAuto(true);
+</script>
+</body>
+</html>

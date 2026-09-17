@@ -64,6 +64,12 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import android.Manifest
+import android.graphics.Typeface
+import com.phonehub.livemap.SyncApi
+import com.phonehub.livemap.TrackService
+import com.phonehub.livemap.TrackViewActivity
+import java.util.Calendar
 
 class MainActivity : AppCompatActivity() {
     private lateinit var setupScreen: LinearLayout
@@ -1927,31 +1933,354 @@ class MainActivity : AppCompatActivity() {
 
     // ============================== 路线图 ==============================
 
+    // ============================== 移动路线图（LiveMap 控制台）==============================
+    private var locationUiHandler: Handler? = null
+    private var locationRefresh: Runnable? = null
+    private var locationBaseEt: EditText? = null
+    private var locationStatusTv: TextView? = null
+    private var locationStartBtn: Button? = null
+    private var locationD1Et: EditText? = null
+    private var locationD2Et: EditText? = null
+
+    /** 定位权限回调：仅用于「开始记录」时申请前台定位权限 */
+    private val routeMapPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { res ->
+        if (res[android.Manifest.permission.ACCESS_FINE_LOCATION] == true) doStartLocation()
+        else Toast.makeText(this, "没有定位权限，无法记录轨迹", Toast.LENGTH_LONG).show()
+    }
+
     private fun getLocationView(): View {
-        // 路线图功能暂未开放，显示占位页面（避免白屏/闪退）
-        val container = LinearLayout(this).apply {
+        val pad = dp(16)
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
             setBackgroundColor(0xFF1e1e1e.toInt())
+            setPadding(pad, pad, pad, pad)
+        }
+        val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT
             )
         }
+        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(inner)
+
+        // 标题
         val title = TextView(this).apply {
             text = "移动路线图"
             setTextColor(0xFFFFFFFF.toInt())
             textSize = 22f
-            setPadding(0, 0, 0, dp(32))
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(4))
         }
-        val hint = TextView(this).apply {
-            text = "该功能暂未开放，敬请期待"
+        val sub = TextView(this).apply {
+            text = "纯 GPS 采样 · 无网暂存补传 · 双端 7 天保留"
             setTextColor(0xFFb0b0b0.toInt())
-            textSize = 16f
+            textSize = 13f
+            setPadding(0, 0, 0, dp(16))
         }
-        container.addView(title)
-        container.addView(hint)
-        return container
+        inner.addView(title)
+        inner.addView(sub)
+
+        fun card(): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF2d2d2d.toInt())
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+        fun sectionLabel(t: String) = TextView(this).apply {
+            text = t
+            setTextColor(0xFFb0b0b0.toInt())
+            textSize = 13f
+            setPadding(0, 0, 0, dp(10))
+        }
+        fun styledEt(hint: String, init: String?): EditText = EditText(this).apply {
+            setText(init)
+            this.hint = hint
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setTextColor(0xFFe0e0e0.toInt())
+            setHintTextColor(0xFF777777.toInt())
+            setBackgroundColor(0xFF1e1e1e.toInt())
+            setSingleLine(true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        // 卡片1：电脑端地址 + 开始/停止
+        val card1 = card()
+        card1.addView(sectionLabel("电脑端地址（局域网 http://IP:5678 或 Cloudflare 隧道）"))
+        val baseEt = styledEt(
+            "https://xxxx.trycloudflare.com  或  http://192.168.3.x:5678",
+            getSharedPreferences(SyncApi.PREF, MODE_PRIVATE)
+                .getString(SyncApi.KEY_BASE, SyncApi.DEFAULT_BASE)
+        )
+        card1.addView(baseEt)
+        val startBtn = Button(this).apply {
+            text = "开始记录"
+            setOnClickListener { toggleLocation() }
+        }
+        startBtn.applyDarkTheme(primary = true)
+        startBtn.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(12) }
+        card1.addView(startBtn)
+        inner.addView(card1)
+
+        // 卡片2：查看轨迹
+        val card2 = card()
+        card2.addView(sectionLabel("查看轨迹（手机端也能看，数据带 7 天缓存）"))
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val b1 = Button(this).apply { text = "今天"; setOnClickListener { openTrack("today") } }
+        val b2 = Button(this).apply { text = "昨天"; setOnClickListener { openTrack("yesterday") } }
+        val b3 = Button(this).apply { text = "最近 7 天"; setOnClickListener { openTrack("7d") } }
+        for (b in listOf(b1, b2, b3)) {
+            b.applyDarkTheme(false)
+            b.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { if (b !== b3) marginEnd = dp(8) }
+            row2.addView(b)
+        }
+        card2.addView(row2)
+        inner.addView(card2)
+
+        // 卡片3：自定义时间段
+        val card3 = card()
+        card3.addView(sectionLabel("自定义时间段（yyyy-MM-dd HH:mm）"))
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        val cal = Calendar.getInstance()
+        val d1Et = styledEt("", fmt.format(Date(cal.apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+        }.timeInMillis)))
+        val d2Et = styledEt("", fmt.format(Date(System.currentTimeMillis())))
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        d1Et.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            .apply { marginEnd = dp(8) }
+        d2Et.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        row3.addView(d1Et); row3.addView(d2Et)
+        card3.addView(row3)
+        val qBtn = Button(this).apply {
+            text = "查询自定义时间段"
+            setOnClickListener {
+                val s = fmt.parse(d1Et.text.toString().trim())?.time
+                val e = fmt.parse(d2Et.text.toString().trim())?.time
+                if (s == null || e == null) {
+                    Toast.makeText(this@MainActivity, "时间格式不对", Toast.LENGTH_SHORT).show()
+                } else {
+                    openTrack("custom", s, e)
+                }
+            }
+        }
+        qBtn.applyDarkTheme(false)
+        qBtn.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(12) }
+        card3.addView(qBtn)
+        inner.addView(card3)
+
+        // 卡片4：操作
+        val card4 = card()
+        card4.addView(sectionLabel("操作"))
+        val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val bUp = Button(this).apply {
+            text = "立即补传"
+            setOnClickListener {
+                startService(Intent(this@MainActivity, TrackService::class.java)
+                    .setAction(TrackService.ACTION_UPLOAD))
+                Toast.makeText(this@MainActivity, "已触发补传", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val bClear = Button(this).apply {
+            text = "清空全部轨迹"
+            setOnClickListener {
+                androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle("清空全部轨迹")
+                    .setMessage("手机端与电脑端都会被清空，且不可恢复。确定？")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确定") { _, _ ->
+                        Thread {
+                            val ok = SyncApi.clearAll(this@MainActivity)
+                            runOnUiThread {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    if (ok) "已清空（双端）" else "清空失败，检查电脑端是否可达",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }.start()
+                    }.show()
+            }
+        }
+        bUp.applyDarkTheme(false)
+        bClear.applyDarkTheme(false)
+        bClear.setTextColor(0xFFE57373.toInt())   // 危险操作：红色字提示
+        bUp.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            .apply { marginEnd = dp(8) }
+        bClear.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        row4.addView(bUp); row4.addView(bClear)
+        card4.addView(row4)
+        inner.addView(card4)
+
+        // 状态卡片
+        val card5 = card()
+        card5.addView(sectionLabel("状态"))
+        val statusTv = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(0xFFd0d0d0.toInt())
+            typeface = android.graphics.Typeface.MONOSPACE
+            setBackgroundColor(0xFF1e1e1e.toInt())
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            gravity = Gravity.START
+        }
+        card5.addView(statusTv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        inner.addView(card5)
+
+        // 说明
+        val note = TextView(this).apply {
+            text = "说明：\n" +
+                    "· 定位只用 GPS，不联网也能出经纬度；没网时点存本地，恢复后按时间顺序补传。\n" +
+                    "· 移动 3 秒一次、静止 1 分钟一次；速度连续 2 次>0.5m/s 判移动，连续 3 次<0.3m/s 判静止。\n" +
+                    "· 单段速度>500km/分钟的点判为漂移，直接丢弃。\n" +
+                    "· 与上一个记录点距离 ≤50m 不打点（不落库、不上传）。\n" +
+                    "· 电脑端只保留最近 7 天，按天整表清理。"
+            setTextColor(0xFF808080.toInt())
+            textSize = 11f
+            setPadding(0, dp(4), 0, 0)
+        }
+        inner.addView(note)
+
+        // 保存引用
+        locationBaseEt = baseEt
+        locationStatusTv = statusTv
+        locationStartBtn = startBtn
+        locationD1Et = d1Et
+        locationD2Et = d2Et
+
+        // 启动状态刷新（页面被缓存、常驻，状态始终最新）
+        locationUiHandler = Handler(Looper.getMainLooper())
+        locationRefresh = object : Runnable {
+            override fun run() {
+                renderLocationStatus()
+                locationUiHandler?.postDelayed(this, 1000)
+            }
+        }
+        locationUiHandler?.post(locationRefresh!!)
+        renderLocationStatus()
+
+        root.addView(scroll)
+        return root
+    }
+
+    // ============================== 移动路线图：起停 ==============================
+
+    private fun toggleLocation() {
+        if (TrackService.running) {
+            stopService(Intent(this, TrackService::class.java))
+            Toast.makeText(this, "已停止记录", Toast.LENGTH_SHORT).show()
+            locationUiHandler?.postDelayed({ renderLocationStatus() }, 400)
+        } else {
+            startLocationRecord()
+        }
+    }
+
+    private fun startLocationRecord() {
+        val base = locationBaseEt?.text.toString().trim().trimEnd('/')
+        if (base.isBlank()) {
+            Toast.makeText(this, "请先填电脑端地址", Toast.LENGTH_SHORT).show()
+            return
+        }
+        getSharedPreferences(SyncApi.PREF, MODE_PRIVATE).edit()
+            .putString(SyncApi.KEY_BASE, base).apply()
+        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                this, android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            routeMapPermLauncher.launch(arrayOf(
+                android.Manifest.permission.ACCESS_FINE_LOCATION,
+                android.Manifest.permission.ACCESS_COARSE_LOCATION
+            ))
+            return
+        }
+        doStartLocation()
+    }
+
+    private fun doStartLocation() {
+        val it = Intent(this, TrackService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(it) else startService(it)
+        Toast.makeText(this, "开始记录轨迹", Toast.LENGTH_SHORT).show()
+        locationUiHandler?.postDelayed({ renderLocationStatus() }, 500)
+    }
+
+    // ============================== 移动路线图：查看轨迹 ==============================
+
+    private fun openTrack(kind: String, s: Long = 0L, e: Long = 0L) {
+        val (a, b) = when (kind) {
+            "yesterday" -> {
+                val c = Calendar.getInstance().apply {
+                    add(Calendar.DAY_OF_MONTH, -1)
+                    set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                }
+                Pair(c.timeInMillis, c.timeInMillis + 86399_000L)
+            }
+            "7d" -> {
+                val c = Calendar.getInstance().apply {
+                    add(Calendar.DAY_OF_MONTH, -6)
+                    set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                }
+                Pair(c.timeInMillis, System.currentTimeMillis())
+            }
+            "custom" -> Pair(s, e)
+            else -> {
+                val c = Calendar.getInstance().apply {
+                    set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                }
+                Pair(c.timeInMillis, System.currentTimeMillis())
+            }
+        }
+        startActivity(
+            Intent(this, TrackViewActivity::class.java)
+                .putExtra("kind", kind).putExtra("start", a).putExtra("end", b)
+        )
+    }
+
+    // ============================== 移动路线图：状态 ==============================
+
+    private fun renderLocationStatus() {
+        val btn = locationStartBtn ?: return
+        btn.text = if (TrackService.running) "停止记录" else "开始记录"
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+        val sb = StringBuilder()
+        sb.append(if (TrackService.running) "● 记录中" else "○ 已停止").append('\n')
+        sb.append("电脑   ").append(locationBaseEt?.text.toString().trim()).append('\n')
+        sb.append("模式   ").append(
+            if (TrackService.mode == "move") "移动（3 秒/点）" else "静止（1 分钟/点）"
+        ).append('\n')
+        if (TrackService.lastFixMs > 0) {
+            sb.append("定位   ").append("%.6f, %.6f".format(TrackService.lastLat, TrackService.lastLng)).append('\n')
+            sb.append("速度   ").append("%.2f m/s（%.1f km/h）".format(TrackService.lastSpeed, TrackService.lastSpeed * 3.6)).append('\n')
+            sb.append("精度   ").append(
+                if (TrackService.lastAcc >= 0) "%.0f m".format(TrackService.lastAcc) +
+                        if (TrackService.lastAcc > TrackService.ACC_LOW_M) "（>100m，已标记）" else ""
+                else "未知"
+            ).append('\n')
+            sb.append("采样   ").append(fmt.format(java.util.Date(TrackService.lastFixMs))).append('\n')
+        } else {
+            sb.append("定位   等待第一次 GPS 定位…\n")
+        }
+        sb.append("网络   ").append(if (TrackService.hasNet) "已联网" else "无网（本地暂存）").append('\n')
+        sb.append("本地   ").append(TrackService.localCount).append(" 点待传\n")
+        sb.append("已传   ").append(TrackService.uploadedTotal).append(" 点")
+        if (TrackService.lastPushMs > 0) sb.append("（").append(fmt.format(java.util.Date(TrackService.lastPushMs))).append("）")
+        sb.append('\n')
+        if (TrackService.droppedDrift > 0) sb.append("漂移   已丢弃 ").append(TrackService.droppedDrift).append(" 点\n")
+        if (TrackService.skippedNear > 0) sb.append("近距   已跳过 ").append(TrackService.skippedNear)
+            .append(" 点（离上个点 ≤").append(TrackService.MIN_DIST_M.toInt()).append("m）\n")
+        TrackService.lastError?.let { sb.append("⚠ ").append(it) }
+        locationStatusTv?.text = sb.toString()
     }
 
     // ============================== 截图 ==============================

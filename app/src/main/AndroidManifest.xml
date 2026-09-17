@@ -234,6 +234,19 @@
             </intent-filter>
         </receiver>
 
+        <!-- 移动路线图：轨迹采集前台服务（纯 GPS，无网暂存补传） -->
+        <service
+            android:name=".livemap.TrackService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <!-- 移动路线图：手机端查看轨迹（全屏地图，复用 assets/map.html） -->
+        <activity
+            android:name=".livemap.TrackViewActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/AppTheme" />
+
     </application>
 
 </manifest>
