@@ -74,13 +74,38 @@
   Android 10 上直接 EACCES；且 Android 10 **没有**"所有文件访问"开关（那是 Android 11+ 的
   MANAGE_EXTERNAL_STORAGE，声明了也无效）。写公共目录一律走 **MediaStore**（零权限，
   如 `MediaStore.Downloads` + `IS_PENDING`）；需要随机写/断点续传的临时文件放 `getExternalFilesDir()`。
-- **读公共目录同理，别指望 MANAGE_EXTERNAL_STORAGE**：真机是 Android 10，`hasStoragePermission()`
-  查的 MANAGE_EXTERNAL_STORAGE **恒为 false**，任何"没权限就降级列 Download"的逻辑都会
-  在 Download 为空时彻底看不到文件（电脑端"看不到手机文件"就是这个原因）。
-  正确做法是 **MediaStore 枚举**：`MediaStore.Files.getContentUri("external")` +
-  `RELATIVE_PATH` 逐层下钻（API 29+），文件条目带 `ContentUris.withAppendedId(...)` 的 URI，
-  下载时用 `ContentResolver.openInputStream` —— 公共目录里的**非媒体文件**不允许按真实路径读。
-  手机端"电脑端浏览手机文件"用的就是这套（虚拟根：图片/视频/音频/下载/文档，路径前缀 `ms:`）。
+- **读公共目录：优先 `requestLegacyExternalStorage`，MediaStore 作为降级**。
+  真机是 Android 10，`hasStoragePermission()` 若查 MANAGE_EXTERNAL_STORAGE 会**恒为 false**
+  （那是 Android 11+ 才有的权限），任何"没权限就降级列 Download"的逻辑都会在 Download
+  为空时彻底看不到文件（电脑端"看不到手机文件"就是这个原因）。正确做法分两层：
+  1. 清单 `<application android:requestLegacyExternalStorage="true">` —— **Android 10 上借此
+     退出 Scoped Storage**，配合已授予的 READ/WRITE_EXTERNAL_STORAGE 即可直接用 `File` API
+     读写 `/storage/emulated/0/`。验证方式：`adb shell cmd appops get com.phonehub LEGACY_STORAGE`
+     应为 `allow`。（Android 11+ 对 targetSdk≥30 忽略该标志，那时才需要 MANAGE_EXTERNAL_STORAGE。）
+  2. 读不到时降级 **MediaStore 枚举**（零权限）：`MediaStore.Files.getContentUri("external")`
+     + `RELATIVE_PATH` 逐层下钻（API 29+），文件条目带 `ContentUris.withAppendedId(...)` 的 URI，
+     下载走 `ContentResolver.openInputStream` —— 公共目录里的**非媒体文件**不允许按真实路径读。
+  手机端"电脑端浏览手机文件"两层都实现了（虚拟根路径前缀 `ms:`）。
+- **判断"有没有权限"一律用探针实测，不要只看权限声明**：`checkSelfPermission` 返回 granted
+  不代表真的能读写（Scoped Storage 就是这么骗人的）。本项目在写目录那侧吃过一次亏，
+  这次读目录又踩一遍 —— `hasStoragePermission()` 已改为"能不能真的列出存储根目录"。
+- **同一个 View 上别重复设 `setOnItemClickListener`**：手机端文件管理闪退
+  （`IndexOutOfBoundsException: Index: 5, Size: 5`）就是因为 `refreshPcDrives()` 里又设了一个
+  用 `drives[pos]` 的监听器，**覆盖**了别处那个正确的统一处理器（按 `pcInDrives` 分支 + 越界保护），
+  而 `refreshPcFiles()` 又不清除它 → 在文件列表里点第 N 行时拿 N 去索引只有 5 个元素的磁盘数组。
+  规则：一个列表只保留**一个**点击处理器，内部按当前模式分支并做边界检查。
+- **Qt 视频预览：绝不要在 UI 线程解码 JPEG**。实测解码一张 1280x720 JPEG 要 **25.4ms**，
+  而 `scaled()` 只要 2.3ms —— 25fps 下光解码就占满界面线程 63%，这就是"本地看就很卡"。
+  解法：采集线程里把采集帧直接转成 `QImage`（用 `QImage.Format_BGR888` 免 cvtColor，
+  再 `.copy()` 持有数据），UI 线程只做 `QPixmap.fromImage`（约 2ms）。
+  实测 UI 线程每帧 15.9ms → 3.3ms。
+- **OpenCV 摄像头采集必须把缓冲清到 1 帧**：`cv2.VideoCapture(0, cv2.CAP_DSHOW)` +
+  `cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)`。默认后端会缓存好几帧，而取帧速度慢于摄像头出帧速度
+  （30fps）时缓冲越积越多 → 预览永远显示几百毫秒前的画面。另外节奏要用
+  「目标间隔 − 实际耗时」补睡，固定 `sleep(0.1)` 会把帧率压到约 7fps。
+- **Qt 窗口里 `border: 1px solid` 会变成"白边"**：浅色主题的 `_c()['border']` 是 `#D6D6D6`。
+  视频画布这类要纯色的区域直接 `background-color:#000` 且不要描边 —— 画面比例与窗口不一致时
+  两侧留白会露出描边，看着就是"窗口右边有白边"（离屏 `grab()` 抓图像素实测确认）。
 
 ## 桌面端运行时（沿用）
 - **Python 是系统 3.8**：`F:\Program Files\python38\python.exe`（PyQt5 5.15.11 / Qt 5.15.2）。
