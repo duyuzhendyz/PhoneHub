@@ -57,6 +57,24 @@
   #tip .k{color:var(--dim)}
   #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:26px;background:#000000d9;
     color:#fff;padding:8px 14px;border-radius:16px;font-size:13px;display:none;z-index:30}
+  /* ---- 历史回放时间轴 ---- */
+  #replay{position:absolute;left:10px;right:10px;bottom:10px;display:none;align-items:center;
+    background:#0f1113f0;border:1px solid var(--line);border-radius:8px;padding:7px 10px;z-index:6}
+  #replay > * + *{margin-left:8px}
+  #replay button{min-width:34px;padding:4px 8px}
+  #replay .rsp.on{background:#1f4d33;border-color:#2e7d52;color:#8ff0b8}
+  #rpRange{flex:1 1 auto;min-width:80px;height:22px;background:transparent;
+    -webkit-appearance:none;appearance:none;cursor:pointer}
+  #rpRange::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:#3a4048}
+  #rpRange::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;
+    margin-top:-5px;border-radius:50%;background:#ffd54f;border:1px solid #fff}
+  #rpRange::-moz-range-track{height:4px;border-radius:2px;background:#3a4048}
+  #rpRange::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#ffd54f;border:1px solid #fff}
+  #rpLabel{color:var(--dim);font-size:12px;white-space:nowrap}
+  #rpLabel b{color:#ffd54f}
+  /* 回放条出现时，把图例和缩放按钮抬起来，避免被压住（回放条高约 44px） */
+  #cvWrap.rp #legend{bottom:58px}
+  #cvWrap.rp #zoomBtns{bottom:58px}
 </style>
 </head>
 <body>
@@ -74,6 +92,7 @@
       </span>
       <button id="refresh">刷新</button>
       <button id="autoBtn" class="on">自动刷新中(15s)</button>
+      <button id="replayBtn">回放</button>
     </div>
     <div class="row" id="stat">加载中…</div>
   </div>
@@ -87,6 +106,19 @@
       <div style="margin-top:2px">点/长按某个点看详情 · 拖拽平移 · 滚轮或双指缩放 · 双击回到全览</div>
     </div>
     <div id="zoomBtns"><button id="zin">＋</button><button id="zout">－</button><button id="zfit" style="font-size:12px">全览</button></div>
+    <!-- 历史回放时间轴（点工具栏「回放」显示） -->
+    <div id="replay">
+      <button id="rpReset" title="回到起点">⏮</button>
+      <button id="rpPlay" title="播放/暂停（空格）">▶</button>
+      <button class="rsp on" data-speed="1">1×</button>
+      <button class="rsp" data-speed="2">2×</button>
+      <button class="rsp" data-speed="4">4×</button>
+      <button class="rsp" data-speed="8">8×</button>
+      <input id="rpRange" type="range" min="0" max="1000" value="0" step="1">
+      <span id="rpLabel">--</span>
+      <button id="rpFollow" class="rsp" title="镜头跟随当前位置">跟随</button>
+      <button id="rpExit" title="退出回放">✕</button>
+    </div>
     <div id="empty">这个时间段还没有轨迹点</div>
     <div id="tip"></div>
   </div>
@@ -123,6 +155,124 @@ function scheduleDraw(){    // 用 rAF 合并重绘：拖拽/缩放时一帧只�
     needDraw = false;
     draw();
   });
+}
+
+/* ---------------------------- 历史回放 ----------------------------
+   拖动时间轴 / 播放：已走过的路段高亮，未走到的暗色，当前位置有脉冲标记。
+   时间轴按**点序号**映射（而不是按时间），这样再长的时段每个点都能拖到；
+   播放则按真实时间推进（1× = 原始时长），倍速就是乘数。
+   ------------------------------------------------------------------ */
+var replay = {on:false, idx:-1, cur:0, playing:false, speed:1, follow:false, lastMs:0};
+var replayRaf = null;
+
+/** 找到 t <= ms 的最后一个点序号（pts 按时间升序） */
+function idxAtTime(ms){
+  if (!pts.length) return -1;
+  var lo = 0, hi = pts.length - 1, best = 0;
+  while (lo <= hi){
+    var mid = (lo + hi) >> 1;
+    if (pts[mid].t <= ms){ best = mid; lo = mid + 1; } else { hi = mid - 1; }
+  }
+  return best;
+}
+
+/** 累计里程（到第 i 个点为止），用于显示"已走 x km" */
+function distUpto(i){
+  var d = 0;
+  for (var k = 1; k <= i && k < pts.length; k++) d += hav(pts[k-1], pts[k]);
+  return d;
+}
+
+function updateReplayUI(){
+  var rngEl = document.getElementById('rpRange');
+  var label = document.getElementById('rpLabel');
+  if (!replay.on || replay.idx < 0 || !pts[replay.idx]){
+    label.textContent = '--';
+    return;
+  }
+  var n = pts.length;
+  if (n > 1) rngEl.value = String(Math.round(replay.idx * 1000 / (n - 1)));
+  var p = pts[replay.idx];
+  label.innerHTML = '<b>' + fmtTime(p.t) + '</b> · ' + (replay.idx + 1) + '/' + n
+    + ' 点 · ' + (distUpto(replay.idx) / 1000).toFixed(2) + ' km';
+}
+
+/** 跳到第 i 个点 */
+function replaySetIdx(i){
+  if (!pts.length) return;
+  i = Math.max(0, Math.min(pts.length - 1, i | 0));
+  replay.idx = i;
+  replay.cur = pts[i].t;
+  if (replay.follow){
+    var p = pts[i];
+    view.lat = p.lat; view.lng = p.lng; clampView();
+  }
+  updateReplayUI();
+  scheduleDraw();
+}
+
+function replayStopPlay(){
+  replay.playing = false;
+  if (replayRaf){ (window.cancelAnimationFrame || clearTimeout)(replayRaf); replayRaf = null; }
+  var b = document.getElementById('rpPlay');
+  if (b) b.textContent = '▶';
+}
+
+function replayTick(){
+  if (!replay.on || !replay.playing) return;
+  var now = (window.performance && performance.now) ? performance.now() : Date.now();
+  var dt = now - replay.lastMs;
+  replay.lastMs = now;
+  if (dt > 500) dt = 500;                 // 切后台再回来时别一次跳很远
+  replay.cur += dt * replay.speed;
+  var last = pts.length ? pts[pts.length - 1].t : 0;
+  if (replay.cur >= last){
+    replay.cur = last;
+    replaySetIdx(pts.length - 1);
+    replayStopPlay();
+    toast('回放结束');
+    return;
+  }
+  replaySetIdx(idxAtTime(replay.cur));
+  replayRaf = (window.requestAnimationFrame || function(f){ return setTimeout(f, 16); })(replayTick);
+}
+
+function replayTogglePlay(){
+  if (!replay.on || pts.length < 2) return;
+  var last = pts[pts.length - 1].t;
+  if (replay.playing){ replayStopPlay(); return; }
+  if (replay.cur >= last) replaySetIdx(0);        // 已到末尾：从头再来
+  replay.playing = true;
+  replay.lastMs = (window.performance && performance.now) ? performance.now() : Date.now();
+  document.getElementById('rpPlay').textContent = '⏸';
+  replayRaf = (window.requestAnimationFrame || function(f){ return setTimeout(f, 16); })(replayTick);
+}
+
+function setReplay(on){
+  var bar = document.getElementById('replay');
+  var btn = document.getElementById('replayBtn');
+  if (on && pts.length < 2){
+    toast('轨迹点太少，无法回放');
+    return;
+  }
+  replay.on = !!on;
+  btn.classList.toggle('on', replay.on);
+  bar.style.display = replay.on ? 'flex' : 'none';
+  wrap.classList.toggle('rp', replay.on);   // 把图例/缩放按钮抬起来，避免被回放条压住
+  if (replay.on){
+    replay.follow = false;
+    document.getElementById('rpFollow').classList.remove('on');
+    replayStopPlay();
+    userMoved = false;
+    fitAll();                       // 先进全览，便于看清整条轨迹
+    replaySetIdx(0);
+  } else {
+    replayStopPlay();
+    replay.idx = -1;
+    selIdx = -1;
+    tip.style.display = 'none';
+    scheduleDraw();
+  }
 }
 
 /* ---------------------------- 工具 ---------------------------- */
@@ -305,6 +455,8 @@ function draw(){
   if (!pts.length) return;
 
   // ---- 轨迹线：无信号段灰色虚线 ----
+  // 回放中：已走过的路段保持高亮，还没走到的画成暗色（一眼能看出进度）
+  var aheadFrom = replay.on ? replay.idx : Number.MAX_SAFE_INTEGER;
   ctx.lineWidth = 4; ctx.lineCap='round'; ctx.lineJoin='round';
   var prev = null;
   for (var i=0;i<pts.length;i++){
@@ -313,9 +465,15 @@ function draw(){
     if (pts.length <= 3000) hits.push({x:s[0], y:s[1], i:i});
     if (prev){
       var noNet = (pts[i].net === 0 || pts[i-1].net === 0);
+      var ahead = (i > aheadFrom);
       ctx.beginPath(); ctx.moveTo(prev[0],prev[1]); ctx.lineTo(s[0],s[1]);
-      ctx.setLineDash(noNet ? [7,7] : []);
-      ctx.strokeStyle = noNet ? 'rgba(158,158,158,.85)' : 'rgba(0,230,118,.9)';
+      if (ahead){
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(125,138,148,.40)';
+      } else {
+        ctx.setLineDash(noNet ? [7,7] : []);
+        ctx.strokeStyle = noNet ? 'rgba(158,158,158,.85)' : 'rgba(0,230,118,.9)';
+      }
       ctx.stroke();
     }
     prev = s;
@@ -328,6 +486,11 @@ function draw(){
     for (var j=0;j<pts.length;j++){
       var p = pts[j];
       if (p._sx < -40 || p._sx > W+40 || p._sy < -40 || p._sy > H+40) continue;
+      if (j > aheadFrom){                    // 回放中：未走到的点画淡
+        ctx.beginPath(); ctx.arc(p._sx, p._sy, 2.4, 0, 6.3);
+        ctx.fillStyle='rgba(150,160,168,.45)'; ctx.fill();
+        continue;
+      }
       ctx.beginPath(); ctx.arc(p._sx, p._sy, j===selIdx?5.5:3.2, 0, 6.3);
       if (j===selIdx){ ctx.fillStyle='#ffd54f'; ctx.fill(); ctx.strokeStyle='#fff'; ctx.lineWidth=1.5; ctx.stroke(); }
       else if (p.low){ ctx.fillStyle='rgba(255,179,0,.75)'; ctx.fill(); ctx.strokeStyle='#ffb300'; ctx.lineWidth=1; ctx.stroke(); }
@@ -344,7 +507,19 @@ function draw(){
     ctx.fillText(text, s[0], s[1]-11); ctx.textAlign='left';
   }
   mark(pts[0], '#00e676', '起');
-  if (pts.length>1) mark(pts[pts.length-1], '#ff5252', '终');
+  // 回放中用「当前位置」标记代替终点标记，避免两个标记打架
+  if (pts.length>1 && !replay.on) mark(pts[pts.length-1], '#ff5252', '终');
+
+  // ---- 回放：当前位置（脉冲圈 + 高亮圆点）----
+  if (replay.on && replay.idx >= 0 && pts[replay.idx]){
+    var cp = pts[replay.idx];
+    if (cp._sx != null && cp._sx > -80 && cp._sx < W+80 && cp._sy > -80 && cp._sy < H+80){
+      ctx.beginPath(); ctx.arc(cp._sx, cp._sy, 15, 0, 6.3);
+      ctx.strokeStyle='rgba(255,213,79,.45)'; ctx.lineWidth=3; ctx.stroke();
+      ctx.beginPath(); ctx.arc(cp._sx, cp._sy, 7.5, 0, 6.3);
+      ctx.fillStyle='#ffd54f'; ctx.fill(); ctx.strokeStyle='#fff'; ctx.lineWidth=2.5; ctx.stroke();
+    }
+  }
 
   // ---- 比例尺 ----
   var mpp = 156543.03392*Math.cos(view.lat*Math.PI/180)/Math.pow(2, view.zoom);
@@ -394,6 +569,8 @@ function loadData(force, keepView){
     if (!d || !d.ok){ toast('查询失败：' + ((d && d.error) || '无数据')); statEl.innerHTML='查询失败'; return; }
     pts = d.points || [];
     selIdx = -1; hits = [];
+    // 点集变了，回放里的序号就失效了 —— 直接退出回放，避免错位
+    if (replay.on) setReplay(false);
     if (keepView && userMoved) scheduleDraw();   // 用户自己调过视野，就别重置
     else { userMoved = false; fitAll(); }
     renderStat(d);
@@ -449,8 +626,18 @@ function showTip(i, sx, sy){
   tip.style.top  = Math.max(4, Math.min(wrap.clientHeight - th - 4, sy + 12)) + 'px';
 }
 
+/** 用户主动操作了视野：置标记，并在回放时关掉镜头跟随（不跟用户抢镜头） */
+function markUserMoved(){
+  userMoved = true;
+  if (replay.on && replay.follow){
+    replay.follow = false;
+    var fb = document.getElementById('rpFollow');
+    if (fb) fb.classList.remove('on');
+  }
+}
 /** 以屏幕点 (px,py) 为锚点缩放 dz 级：该点下的地理坐标保持不变（两个尺度必须换算一致） */
 function applyZoomAt(px, py, dz){
+  markUserMoved();
   dz = Math.max(-6, Math.min(6, dz));
   var before = s2w(px, py);
   var beforeGeo = fromWorld(before[0], before[1], view.zoom);
@@ -464,6 +651,7 @@ function applyZoomAt(px, py, dz){
 }
 /** 整体平移 mdx/mdy 屏幕像素 */
 function applyPan(mdx, mdy){
+  markUserMoved();
   var c = toWorld(view.lat, view.lng, view.zoom);
   var ll = fromWorld(c[0]-mdx, c[1]-mdy, view.zoom);
   view.lat = ll[0]; view.lng = ll[1]; clampView();
@@ -663,6 +851,40 @@ document.getElementById('goCustom').onclick = function(){
   loadData();
 };
 
+/* ---- 历史回放控件 ---- */
+document.getElementById('replayBtn').onclick = function(){ setReplay(!replay.on); };
+document.getElementById('rpExit').onclick = function(){ setReplay(false); };
+document.getElementById('rpReset').onclick = function(){ replayStopPlay(); replaySetIdx(0); };
+document.getElementById('rpPlay').onclick = replayTogglePlay;
+document.querySelectorAll('button.rsp[data-speed]').forEach(function(b){
+  b.onclick = function(){
+    replay.speed = parseFloat(b.getAttribute('data-speed')) || 1;
+    document.querySelectorAll('button.rsp[data-speed]').forEach(function(x){ x.classList.remove('on'); });
+    b.classList.add('on');
+    toast('回放速度 ' + replay.speed + '×');
+  };
+});
+document.getElementById('rpFollow').onclick = function(){
+  replay.follow = !replay.follow;
+  this.classList.toggle('on', replay.follow);
+  if (replay.follow) replaySetIdx(replay.idx < 0 ? 0 : replay.idx);
+  toast(replay.follow ? '镜头跟随当前位置' : '已取消跟随');
+};
+var rpRangeEl = document.getElementById('rpRange');
+rpRangeEl.addEventListener('input', function(){
+  if (!replay.on || pts.length < 2) return;
+  replayStopPlay();                       // 拖动即暂停，符合直觉
+  var n = pts.length;
+  replaySetIdx(Math.round(parseFloat(rpRangeEl.value) * (n - 1) / 1000));
+});
+/* 空格播放/暂停，左右方向键逐点步进（桌面浏览器里方便） */
+document.addEventListener('keydown', function(e){
+  if (!replay.on) return;
+  if (e.key === ' ' || e.code === 'Space'){ e.preventDefault(); replayTogglePlay(); }
+  else if (e.key === 'ArrowLeft'){ e.preventDefault(); replayStopPlay(); replaySetIdx(replay.idx - 1); }
+  else if (e.key === 'ArrowRight'){ e.preventDefault(); replayStopPlay(); replaySetIdx(replay.idx + 1); }
+});
+
 /* 自动刷新：默认开启，每 15 秒向电脑重新拉一次（保留当前视野，不打断拖拽） */
 var autoTimer = null;
 function setAuto(on){
@@ -670,7 +892,11 @@ function setAuto(on){
   if (autoTimer){ clearInterval(autoTimer); autoTimer = null; }
   if (on){
     b.classList.add('on'); b.textContent = '自动刷新中(15s)';
-    autoTimer = setInterval(function(){ if (!document.hidden) loadData(true, true); }, 15000);
+    autoTimer = setInterval(function(){
+      if (document.hidden) return;
+      if (replay.on) return;      // 回放中不刷新：点集一变回放的序号就失效了
+      loadData(true, true);
+    }, 15000);
   } else {
     b.classList.remove('on'); b.textContent = '自动刷新';
   }

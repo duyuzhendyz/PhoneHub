@@ -237,6 +237,53 @@ const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   check('超出上限返回 null（由父层兜底）', g.tileGet(12, 9999, 1600) === null);
   check('瓦片缓存有上限', g.tileOrder.length <= g.TILE_MAX, `cache=${g.tileOrder.length}`);
 
+  console.log('\n== 6. 历史回放（时间轴拖动）==');
+  const N = g.pts.length;
+  check('回放默认关闭', g.replay.on === false);
+  g.setReplay(true);
+  check('进入回放：停在第 0 点且默认不跟随',
+    g.replay.on === true && g.replay.idx === 0 && g.replay.follow === false,
+    `idx=${g.replay.idx} follow=${g.replay.follow}`);
+  check('idxAtTime 命中该点', g.idxAtTime(g.pts[20].t) === 20);
+  check('idxAtTime 落在间隙取前一个', g.idxAtTime(g.pts[20].t - 1) === 19);
+  check('idxAtTime 早于起点取 0', g.idxAtTime(0) === 0);
+  check('idxAtTime 晚于终点取最后一个', g.idxAtTime(1e18) === N - 1);
+  g.replaySetIdx(-5);
+  const clampLo = g.replay.idx === 0;
+  g.replaySetIdx(9999);
+  check('序号越界被钳制', clampLo && g.replay.idx === N - 1, `hi=${g.replay.idx}`);
+  g.replaySetIdx(10);
+  check('时间轴按点序号映射（滑块落在中段）',
+    g.replay.cur === g.pts[10].t && Number(els.rpRange.value) > 0 && Number(els.rpRange.value) < 1000,
+    `value=${els.rpRange.value}`);
+  check('标签显示时间/序号/里程',
+    /<b>/.test(els.rpLabel.innerHTML) && els.rpLabel.innerHTML.indexOf('/' + N) > 0,
+    els.rpLabel.innerHTML.replace(/<[^>]+>/g, ''));
+  g.replay.follow = true;
+  g.replaySetIdx(15);
+  check('开启跟随后视野中心落到当前点',
+    Math.abs(g.view.lat - g.pts[15].lat) < 1e-9 && Math.abs(g.view.lng - g.pts[15].lng) < 1e-9,
+    `lat=${g.view.lat.toFixed(6)}`);
+  g.applyPan(12, 8);
+  check('用户拖拽会自动取消跟随', g.replay.follow === false);
+  g.replaySetIdx(N - 2);
+  g.replayTogglePlay();
+  const wasPlaying = g.replay.playing === true;
+  g.replayStopPlay();
+  check('播放/暂停开关有效', wasPlaying && g.replay.playing === false);
+  g.replaySetIdx(N - 1);
+  g.replayTogglePlay();
+  g.replayStopPlay();
+  check('在末尾按播放会从头开始', g.replay.idx === 0, `idx=${g.replay.idx}`);
+  g.setReplay(true);
+  g.loadData(true, false);
+  await new Promise(r => setTimeout(r, 30));
+  check('点集变化后自动退出回放', g.replay.on === false);
+  check('未走到的路段画成暗色（源码断言）',
+    src.includes('aheadFrom') && src.includes('rgba(125,138,148,.40)'));
+  check('回放中不显示终点标记（避免与当前位置打架）',
+    src.includes("!replay.on) mark(pts[pts.length-1]"));
+
   console.log(`\n结果：${ok} 项通过，${fail} 项失败`);
   process.exit(fail ? 1 : 0);
 })();
