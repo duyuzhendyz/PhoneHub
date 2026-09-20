@@ -200,7 +200,7 @@ class CameraPage(QWidget):
 
 
         # 电脑摄像头推流给手机
-        self.pc_camera_btn = PrimaryPushButton("电脑摄像头→手机")
+        self.pc_camera_btn = PrimaryPushButton("启动电脑摄像头")
         ctrl_layout.addWidget(self.pc_camera_btn)
 
         # 查看手机摄像头（独立窗口）
@@ -216,7 +216,7 @@ class CameraPage(QWidget):
         layout.addWidget(ctrl_frame)
 
         # 提示文本
-        self.hint_label = BodyLabel('"摄像头画面将在独立窗口中显示。点击"查看手机摄像头"或"电脑摄像头→手机"开始推送。')
+        self.hint_label = BodyLabel('"摄像头画面将在独立窗口中显示。点击"查看手机摄像头"或"启动电脑摄像头"开始推送。')
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
         layout.addStretch()
@@ -240,7 +240,7 @@ class CameraPage(QWidget):
     def _update_button_states(self):
         try:
             ch = self.manager.current_channel
-            self.channel_label.setText(f"当前通道: {ch}")
+            self.channel_label.setText(f"当前通道: {self.manager.channel_display(ch)}")
         except Exception:
             pass
 
@@ -277,7 +277,7 @@ class CameraPage(QWidget):
         """电脑摄像头推流给手机 启停切换"""
         if self.manager._pc_camera_running:
             self.manager.stop_pc_camera()
-            self.pc_camera_btn.setText("电脑摄像头→手机")
+            self.pc_camera_btn.setText("启动电脑摄像头")
             self._camera_active = False
         else:
             try:

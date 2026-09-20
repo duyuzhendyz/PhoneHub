@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
-"""移动路线图页面：进入即直接加载地图（内嵌优先，装不上就降级到系统浏览器）"""
+"""移动路线图页面：进入即直接加载地图（内嵌 QWebEngineView；不自动弹浏览器）
+
+注意（重要）：内嵌浏览器依赖 PyQtWebEngine，而 QtWebEngine 要求在 QApplication 创建**之前**
+设置 `Qt.AA_ShareOpenGLContexts`（或先 import QtWebEngineWidgets）——这件事在 main.py 里做。
+如果哪天发现本页只显示"内嵌地图不可用"，先看这里打印的那行日志和 main.py 的初始化顺序。
+"""
 import webbrowser
 
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFrame
 from PyQt5.QtCore import QUrl, Qt, QTimer
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QColor
 from qfluentwidgets import BodyLabel, setFont, FluentIcon as FIF, PushButton
 from styles import _c, get_theme
 
@@ -12,21 +17,52 @@ from styles import _c, get_theme
 MAP_URL = "http://127.0.0.1:5678/"
 
 _HINT_STYLE = "color: #9e9e9e; font-size: 12px;"
+_LOAD_TIMEOUT_MS = 12000
+
+
+def _page_bg() -> str:
+    """网页底色（跟着主题走）。
+
+    QtWebEngine 的画布默认是**纯白**：地图服务还没响应、或者加载失败时整页就是一片白，
+    深色主题下非常刺眼（用户原话"差点闪瞎我"）。这里统一改成主题色，
+    并且先塞一张同色底的占位页，保证从头到尾都不会出现白屏。
+    """
+    try:
+        theme = str(get_theme()).lower()
+    except Exception:
+        theme = "dark"
+    return "#ffffff" if "light" in theme else "#0f1113"   # 与 map.html 的 --bg 一致
+
+
+def _themed_html(text: str) -> str:
+    """同主题色的占位/提示页（替换白屏，也替换白底的错误页）。"""
+    bg = _page_bg()
+    fg = "#1a1a1a" if bg == "#ffffff" else "#e6e8ea"
+    return (
+        f"<html><body style=\"margin:0;height:100vh;background:{bg};color:{fg};"
+        f"display:flex;align-items:center;justify-content:center;"
+        f"font:14px 'Microsoft YaHei',system-ui,sans-serif\">{text}</body></html>"
+    )
 
 
 class LocationMapPage(QWidget):
-    """移动路线图：进入页面即尝试直接显示地图。
+    """移动路线图：进入页面才加载地图，绝不自动弹浏览器。
 
-    - 若环境装了 PyQtWebEngine → 内嵌 QWebEngineView 渲染；
-    - 否则降级：自动用系统默认浏览器打开地图，并在页面给出提示与按钮。
+    - 环境装了 PyQtWebEngine → 内嵌 QWebEngineView 渲染（进页面即显示）；
+    - 创建失败或加载失败 → 在顶部给出**具体原因**，用户可点「在浏览器中打开」，不自动拉起浏览器。
     """
 
     def __init__(self, manager):
         super().__init__()
         self.manager = manager
+        self._loaded = False          # 是否已发起过加载
+        self._load_ok = False         # 上次加载是否成功（失败的话下次进页面重试）
+        self._loading = False
+        self._web = None
+        self._web_tried = False       # 内嵌浏览器只尝试创建一次
+        self._t_load0 = 0.0
+        self._profile = None          # 必须持有引用：profile 被 GC 掉页面就白了
         self._setup_ui()
-        # 进入页面即加载地图（单次，避免每次切回来都重载）
-        QTimer.singleShot(0, self._load_map)
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -46,7 +82,7 @@ class LocationMapPage(QWidget):
         tl.addWidget(title)
         tl.addStretch(1)
 
-        self._hint = BodyLabel("正在加载地图…")
+        self._hint = BodyLabel("进入页面后自动加载地图…")
         self._hint.setStyleSheet(_HINT_STYLE)
         tl.addWidget(self._hint)
 
@@ -59,39 +95,126 @@ class LocationMapPage(QWidget):
         # 地图容器
         self._container = QWidget()
         self._container.setLayout(QVBoxLayout())
-        self._container.layout().setContentsMargins(0, 0,0, 0)
+        self._container.layout().setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._container, 1)
 
-        # 尝试内嵌 QWebEngineView
-        self._web = None
+        # 注意：这里**不创建**内嵌浏览器，改成进页面时才建（见 _ensure_web），
+        # 免得 QtWebEngine 的初始化拖慢程序启动。
+
+    def _log(self, msg):
         try:
-            from PyQt5.QtWebEngineWidgets import QWebEngineView
-            self._web = QWebEngineView()
-            self._web.loadFinished.connect(self._on_load_finished)
-            self._container.layout().addWidget(self._web)
+            self.manager.log(f"[地图] {msg}")
         except Exception:
+            print(f"[地图] {msg}")
+
+    def _ensure_web(self):
+        """按需创建内嵌浏览器（只建一次）。
+
+        为什么不放在 __init__：import QtWebEngineWidgets 要载入 Qt5WebEngineCore.dll（上百 MB），
+        再初始化 Chromium；程序一启动就付这笔钱，会让"托盘图标/主窗口出现"明显变慢。
+        改成进页面时才做：首屏（工具栏 + 提示）立刻画出来，浏览器就绪后再把地图填进去。
+        """
+        if self._web_tried:
+            return self._web
+        self._web_tried = True
+        import time
+        t0 = time.time()
+        try:
+            from PyQt5.QtWebEngineWidgets import (QWebEngineView, QWebEngineProfile,
+                                                  QWebEnginePage)
+            self._web = QWebEngineView()
+            # 用**非持久化（off-the-record）** profile + 关掉磁盘缓存：
+            #  · 地图页是本地 127.0.0.1 服务，服务端本来也发 Cache-Control: no-store，不需要缓存；
+            #  · 省掉默认 profile 在 %LOCALAPPDATA% 下建目录/加锁/扫盘的开销（首启尤其明显）。
+            try:
+                self._profile = QWebEngineProfile()
+                self._profile.setHttpCacheType(QWebEngineProfile.NoCache)
+                self._web.setPage(QWebEnginePage(self._profile, self._web))
+            except Exception as e:
+                self._log(f"改用自定义 profile 失败（不影响使用）: {type(e).__name__}: {e}")
+            self._web.loadFinished.connect(self._on_load_finished)
+            try:
+                # 把网页画布底色设成主题色：服务没响应/加载失败时不会白得刺眼
+                self._web.page().setBackgroundColor(QColor(_page_bg()))
+            except Exception as e:
+                self._log(f"设置网页底色失败（不影响使用）: {type(e).__name__}: {e}")
+            try:
+                # 渲染进程崩溃时给个明确提示，别让人对着白屏猜
+                self._web.renderProcessTerminated.connect(self._on_render_terminated)
+            except Exception:
+                pass
+            # 先铺一张同色底的占位页，再发起真正的加载（消除加载前的白屏）
+            try:
+                self._web.setHtml(_themed_html("正在连接地图服务…"))
+            except Exception:
+                pass
+            self._container.layout().addWidget(self._web)
+            self._log(f"内嵌浏览器初始化耗时 {int((time.time() - t0) * 1000)} ms")
+        except Exception as e:
             self._web = None
-            self._show_fallback(
-                "未安装 PyQtWebEngine，已改用系统浏览器打开地图（可安装 PyQtWebEngine 后内嵌）"
-            )
+            # 最常见的原因：main.py 没在 QApplication 之前设置 AA_ShareOpenGLContexts。
+            # 以前这里静默吞掉、还误报成"未安装 PyQtWebEngine"，导致问题一直查不出来。
+            self._log(f"内嵌浏览器创建失败 → {type(e).__name__}: {e}")
+            self._hint.setText("内嵌地图不可用，点右上角「在浏览器中打开」")
+        return self._web
+
+    def warmup(self):
+        """启动后预热：提前把内嵌浏览器和地图页准备好，首次进本页几乎秒开。
+
+        由 main.py 在启动几秒后调用（不占启动关键路径）；失败也不影响功能。
+        """
+        if self._loaded:
+            return
+        self._loaded = True
+        self._load_map()
+
+    def showEvent(self, event):
+        # 首次显示时加载地图（程序启动时本页隐藏，不会触发）；上次加载失败则重试
+        if (not self._loaded) or (not self._load_ok):
+            self._loaded = True
+            self._load_map()
+        super().showEvent(event)
 
     def _load_map(self):
-        if self._web is not None:
-            self._web.load(QUrl(MAP_URL))
-        else:
-            # 降级：直接拉起系统浏览器
-            self._open_browser()
+        if self._ensure_web() is None:
+            return
+        import time
+        self._loading = True
+        self._t_load0 = time.time()
+        self._hint.setText("正在加载地图…")
+        self._web.load(QUrl(MAP_URL))
+        QTimer.singleShot(_LOAD_TIMEOUT_MS, self._on_load_timeout)
+
+    def _on_load_timeout(self):
+        if self._loading:
+            self._loading = False
+            self._hint.setText("内嵌地图加载超时，点右上角「在浏览器中打开」")
+            self._log(f"内嵌加载超时（{_LOAD_TIMEOUT_MS}ms 未完成）")
 
     def _on_load_finished(self, ok):
+        self._loading = False
+        self._load_ok = bool(ok)
+        import time
+        cost = int((time.time() - self._t_load0) * 1000) if self._t_load0 else -1
+        self._log(f"网页加载完成 ok={ok} 耗时 {cost} ms")
         if ok:
             self._hint.setText("地图已就绪 · 自动刷新开启")
         else:
-            self._show_fallback("内嵌地图加载失败，已改用系统浏览器打开")
+            self._hint.setText("内嵌地图加载失败，点右上角「在浏览器中打开」")
+            # 加载失败时 Chromium 会给一张白底错误页，同样刺眼 —— 换成同主题色的提示
+            try:
+                self._web.setHtml(
+                    _themed_html("地图服务未就绪（127.0.0.1:5678）"
+                                 "<br><br>可点右上角「在浏览器中打开」重试"))
+            except Exception:
+                pass
 
-    def _show_fallback(self, msg):
-        self._hint.setText(msg)
-        # 兜底：直接打开浏览器（即便内嵌失败也能看地图）
-        self._open_browser()
+    def _on_render_terminated(self, status, code):
+        self._loading = False
+        self._hint.setText("内嵌地图渲染进程异常退出，点右上角「在浏览器中打开」")
+        self._log(f"渲染进程退出: status={status} code={code}"
+                  "（若本机 Chromium 因这类原因起不来，可设环境变量"
+                  " QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox 或 --disable-gpu 再试）")
 
     def _open_browser(self):
         try:

@@ -23,9 +23,23 @@ object SyncApi {
     const val DEFAULT_BASE = "http://192.168.3.9:5678"
     const val CACHE_TTL_MS = 7 * 24 * 3600_000L      // 规格九：缓存 7 天过期
 
-    fun base(ctx: Context): String =
-        (ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(KEY_BASE, DEFAULT_BASE)
-            ?: DEFAULT_BASE).trim().trimEnd('/')
+    /**
+     * 把"电脑端地址"规范化成真正可用的 URL。
+     *
+     * 用户极容易只填 `192.168.3.9:5678`（不带协议）—— 而这种无协议字符串拿去做请求必然失败
+     * （`192.168.3.9:5678/api/push` 连 scheme 都没有），表现就是**轨迹点永远上传不上去、
+     * 地图上一直没有点**，而且不报明显错误，很难查。所以这里统一兜底补 `http://`。
+     */
+    fun normalizeBase(raw: String?): String {
+        var s = (raw ?: "").trim().trimEnd('/')
+        if (s.isEmpty()) return DEFAULT_BASE
+        if (!s.contains("://")) s = "http://$s"
+        return s
+    }
+
+    fun base(ctx: Context): String = normalizeBase(
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(KEY_BASE, DEFAULT_BASE)
+    )
 
     fun device(ctx: Context): String {
         val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)

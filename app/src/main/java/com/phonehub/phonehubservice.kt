@@ -84,27 +84,18 @@ class PhoneHubService : Service() {
      * 通知构建辅助类：负责创建通知渠道和构建前台通知
      */
     private object NotificationHelper {
-        private const val CHANNEL_ID = "phonehub_foreground"
-        const val NOTIFICATION_ID = 1001
+        // 与 SharedNotificationHelper.PERSIST_NOTIFICATION_ID 保持一致：
+        // 轨迹记录（TrackService）也往同一条通知里写，两条合并成一条。
+        const val NOTIFICATION_ID = SharedNotificationHelper.PERSIST_NOTIFICATION_ID
 
         fun createChannel(mgr: NotificationManager) {
-            SharedNotificationHelper.createChannel(
-                mgr, CHANNEL_ID,
-                "PhoneHub 保活",
-                "保持 PhoneHub 与电脑持续连接",
-                NotificationManager.IMPORTANCE_MIN  // 静默：不打断，仅保留必要的前台通知
-            )
+            SharedNotificationHelper.ensurePersistChannel(mgr)
         }
 
         fun buildNotification(context: Context): Notification {
-            // 前台服务通知无法删除；填充状态文案，避免空白外观
-            return SharedNotificationHelper.buildNotification(
-                context, CHANNEL_ID,
-                "保持与电脑的连接 · 投屏 / 文件 / 远程控制随时可用",
-                androidx.core.app.NotificationCompat.PRIORITY_MIN,
-                "PhoneHub 后台运行中",
-                withContentIntent = false
-            )
+            // 前台服务通知无法删除；文案由 SharedNotificationHelper 统一合成
+            // （没记轨迹时是保活文案，记轨迹时会把轨迹状态并进来）
+            return SharedNotificationHelper.buildPersist(context)
         }
     }
 

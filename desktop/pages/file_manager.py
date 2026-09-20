@@ -205,11 +205,14 @@ class FileManagerPage(QWidget):
         try:
             ch = self.manager.current_channel
             if ch == "adb":
-                self.channel_label.setText(f"当前通道: {ch} (ADB 直接操作)")
-            elif ch == "wifi":
-                self.channel_label.setText(f"当前通道: {ch} (通过指令远程操作)")
+                self.channel_label.setText(
+                    f"当前通道: {self.manager.channel_display(ch)} (ADB 直接操作)")
+            elif self.manager.is_http_channel(ch):
+                self.channel_label.setText(
+                    f"当前通道: {self.manager.channel_display(ch)} (通过指令远程操作)")
             else:
-                self.channel_label.setText(f"当前通道: {ch} (未连接)")
+                self.channel_label.setText(
+                    f"当前通道: {self.manager.channel_display(ch)} (未连接)")
         except Exception:
             pass
         # 通道变化时自动刷新文件列表
@@ -337,7 +340,7 @@ class FileManagerPage(QWidget):
                         f"Failed to list files via ADB:\n{str(e)}\n\nCheck device connection and permissions."
                     )
                     self._show_placeholder("Read directory failed: check error above")
-            elif ch == "wifi":
+            elif self.manager.is_http_channel(ch):
                 # WiFi channel: send file_list_request to phone, wait for file_list_received signal
                 self._show_placeholder("Requesting directory list...")
                 try:

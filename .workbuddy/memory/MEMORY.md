@@ -1,0 +1,102 @@
+# PhoneHub 项目长期记忆（精选）
+
+## 投屏链路：现状与移植计划（2026-09-12 侦察结论）
+
+**主项目现状（重要，避免重复侦察）**
+- 手机端 `app/src/main/java/com/phonehub/connectionmanager.kt`（4515 行，`object ConnectionManager`，
+  含三通道 ADB/WiFi/PAW、消息轮询 `startMsgPolling`、`handleCommand`、文件传输、通知等）。
+- 投屏相关**已有**：`mirror_start`/`mirror_stop` 命令（→ `_mirrorCommand` Flow）、
+  `screen_click{x,y,op}` → `performScreenTouch` → `PhoneHubAccessibilityService.performTap/performSwipe`
+  （**反向触摸已打通**）、`sendFrameToPc()`→`POST /api/phone_frame?type=mirror`、
+  `sendAudioToPc()`→`POST /api/phone_audio`、`ScreenCaptureService`（持有 MediaProjection）、
+  `performBackgroundScreenshot()`（只做**单帧截图**，不是持续镜像）。
+- 桌面端 `desktop/connection_manager.py`（2679 行，Flask 58627 + token 鉴权）：
+  `/api/phone_frame` 收帧**只 emit Qt 信号显示，不存不录**；音频用 **pyaudio 44100Hz 单声道**硬编码；
+  `desktop/pages/screen_mirror.py` 有 `MirrorCanvas/MirrorWindow/ScreenMirrorPage`
+  （点击/拖动/长按回调、音量、锁屏/返回/主页等遥控按钮）。
+- **已于 2026-09-12 完成移植**：主项目现已具备录制（`mirror_recorder.py` + 手机端录制开关）、
+  内部音频（AudioPlaybackCapture 48k/96k/192k 立体声 16bit，设备不支持回退 48k）、画质/音质 4 档、
+  音画 3 模式（both/audio-only/video-only）、后台双锁（PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY）；
+  反向控制支持单点/拖拽/长按(返回)/两点滑动/悬浮窗点击标记/方向键像素校准。
+
+**移植计划文件**：`cs_apps/Screen_mirroring/移植到PhoneHub_计划.md`
+（对照表 + P0~P4 阶段 + 接口契约 + 风险 + 验收清单 + 回滚方案，约 6 天工作量）
+原则：**换引擎、留管道**；多 PC 扇出砍掉（主项目 1:1 配对）。
+
+## 项目约定（沿用）
+- 无版本控制 → 动主项目大改前必须整目录/文件备份；
+- 桌面端数据目录 `~/PhoneHub/data/`；Flask 端口 58627 + token 鉴权；
+- 中文注释与文档；改完更新 `HISTORY.md` 与 `.workbuddy/memory/`。
+- **构建坑**：`C:\PhoneHub` 是指向 `F:\PhoneHub` 的装入点（junction）。从 `C:\PhoneHub` 跑 gradle
+  会触发 kotlin 增量缓存根路径不匹配（C: vs F:），需从 `F:\PhoneHub` 跑；
+  `JAVA_HOME=/f/PhoneHub/jdk17`，命令 `gradle assembleDebug --no-daemon --console=plain`。
+- **Kotlin daemon 被杀 → 用 in-process 编译**：这台机器（8G 内存，`org.gradle.jvmargs=-Xmx768m`、
+  `kotlin.daemon.jvmargs=-Xmx1024m`）偶发 `Daemon compilation failed: Connection to the Kotlin daemon
+  has been unexpectedly lost`，属于基础设施故障不是代码错。绕过：
+  `gradle assembleDebug --no-daemon --offline -Pkotlin.compiler.execution.strategy=in-process
+  "-Dorg.gradle.jvmargs=-Xmx2048m -XX:HeapBaseMinAddress=5g -Dfile.encoding=UTF-8"`。
+  **注意必须用 `-P`（Gradle 属性）**，用 `-D` 不会生效、它会继续用 daemon。
+  另：**编译失败后千万别再连着跑 install**（我当时链式执行，装上去的是上一次的旧 APK，白忙一场）。
+- **沙箱 shell 缺 coreutils**（mkdir/ls/grep/tail/sed 都找不到）→ 每次 Bash 调用开头加：
+  `export PATH="/c/Users/Administrator/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin:/c/Windows/System32:/c/Windows:$PATH"`
+- **真机（荣耀 9X /HLK-AL10/ Android 10、API 29、targetSdk 36）**：`adb` 在
+  `android-sdk/platform-tools`；**adb daemon 每次 Bash 调用都会被回收**，先 `adb connect 192.168.3.60:5555`。
+- **该机 EMUI 会吞掉第三方 App 的 Logcat**（logcat 里查不到任何 `PhoneHub` tag），`Log.i` 等于白写。
+  排查只认两个落盘日志：手机 `PHlog.txt`（`LogUtil.connI/connW`，在
+  `/sdcard/Android/data/com.phonehub/files/log/`）、桌面 `~/PhoneHub/log_desktop.txt`。
+- **Scoped Storage 铁律**：targetSdk≥29 后**禁止用裸 File 写公共目录**（Download/Pictures…），
+  Android 10 上直接 EACCES；且 Android 10 **没有**"所有文件访问"开关（那是 Android 11+ 的
+  MANAGE_EXTERNAL_STORAGE，声明了也无效）。写公共目录一律走 **MediaStore**（零权限，
+  如 `MediaStore.Downloads` + `IS_PENDING`）；需要随机写/断点续传的临时文件放 `getExternalFilesDir()`。
+
+## 桌面端运行时（沿用）
+- **Python 是系统 3.8**：`F:\Program Files\python38\python.exe`（PyQt5 5.15.11 / Qt 5.15.2）。
+  跑桌面脚本一律用这个解释器；`pip install` 用 `python.exe -m pip install <pkg>`（装到系统 site-packages）。
+- **内嵌网页地图用 PyQtWebEngine**：本机已装 `PyQtWebEngine==5.15.7`（清华源最高就这版，5.15.11 装不上）。
+  **铁律（踩过一次，地图页长期空白就是它）**：QtWebEngine 要求在 `QApplication` 创建**之前**
+  设置 `QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)`（已在 `desktop/main.py` 里加好）。
+  否则之后再 `from PyQt5.QtWebEngineWidgets import QWebEngineView` 会抛
+  `ImportError: QtWebEngineWidgets must be imported or Qt.AA_ShareOpenGLContexts must be set before
+  a QCoreApplication instance is created`；**单独 `python -c "import PyQt5.QtWebEngineWidgets"` 是能成功的**，
+  所以光看"能不能 import"会误判，问题在**顺序**。
+- **内嵌网页的 HTML/CSS 必须兼容 Chromium 83**（QtWebEngine 5.15.2 的 UA 实测是
+  `QtWebEngine/5.15.2 Chrome/83.0.4103.122`）。踩过的坑（`desktop/livemap/map.html` 大片空白就是它）：
+  · `inset:0` 是 **Chrome 87+** → Chrome 83 直接忽略，`position:fixed` 的元素会退化成按内容撑开
+    （实测 `#app` 只有 665x270，视口是 1337x693）→ 必须写 `top:0;right:0;bottom:0;left:0`；
+  · flex 的 `gap` 是 **Chrome 84+** → 用「相邻兄弟 margin」代替（`.row>*+*{margin-left:6px}`）。
+  其它要注意的：`aspect-ratio`(88+)、`:is()/:where()`(88+)。写完务必用
+  `runJavaScript` 量 `innerWidth/innerHeight` 和元素 `clientWidth/clientHeight` 对比验证。
+- **抓屏必须去掉 mss 的 CAPTUREBLT**（否则"电脑投屏给手机时电脑上的鼠标一直闪"）：`mss` 的
+  Windows 后端固定用 `BitBlt(SRCCOPY | CAPTUREBLT)`；CAPTUREBLT 会合成分层窗口/光标，而 Windows
+  的实现是**每次抓屏先隐藏光标、抓完再显示**（Raymond Chen 原文；FFmpeg gdigrab 也为此提供
+  `use_captureblt=0`）。高频抓屏（本项目推流 60fps）就把光标闪成一片。修法：`desktop/screengrab.py`
+  的 `patch_mss_no_captureblt()`（必须在 `mss.mss()` **之前**调用），把 CAPTUREBLT 位抹掉。
+  代价为零：实测本项目画面带/不带该标志两张图**逐像素相同**。
+- **在本机调试沙箱里 QtWebEngine 的渲染进程必崩**（`renderProcessTerminated status=3 code=1`），
+  `--disable-gpu` 无效、**`--no-sandbox` 才通过** → 要在本环境验证内嵌网页，必须
+  `QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox" F:/Program Files/python38/python.exe ...`。
+  这只是调试沙箱的限制，用户正常启动不需要。验证方式是看 `loadFinished(ok=True)`。
+  另注：跑带 GUI 窗口的脚本时，Bash 调用**可能整体被 SIGTERM**、管道里的 grep 输出会丢 →
+  一律用 `> 日志文件` 重定向，再单独读文件。
+- **检查 Python 语法**：`cd /f/PhoneHub/desktop && "F:/Program Files/python38/python.exe" -m py_compile <file>`。
+- **junction 坑**：Python `open()` 与 Windows `adb.exe` 不跟随 `C:\PhoneHub`→`F:\PhoneHub` 的 junction，
+  一律用 `F:/...` 实路径；`adb install -r "F:/PhoneHub/app/build/outputs/apk/debug/app-debug.apk"`（Windows 路径形态）。
+- **adb daemon 每次 Bash 调用回收**：`adb connect 192.168.3.60:5555` 与 `adb install` 必须在**同一条命令**里连完再装。
+
+## 周边服务
+- **PC 上常驻的 FTP 服务器（文件管理用）**：脚本 `F:\python_code\super_island\file_share\ftp_server.pyw`
+  （pyftpdlib，`pythonw.exe` 常驻），监听 **5430**，PASV 数据口 **54300-54349**，
+  凭据 `duyuzhen / 1q2w3e4r5t6y7u8i9o0p`（就写在脚本里）。虚拟根 "/" = 列出本机所有磁盘，
+  **"/C:" 形式（盘符带冒号）进各盘真实目录**；支持 MLSD / RETR / STOR / DELE / RNFR+RNTO / MLST，编码 UTF-8。
+  手机端 `ftpclient.kt` 是**手写**的 FTP 客户端（打包 `--offline`，commons-net 不在缓存里加不了依赖）。
+  查它是谁在听：`netstat -ano | grep :5430` 拿 PID → `psutil.Process(pid).cmdline()`（wmic 被沙箱禁、PowerShell 输出抓不到）。
+
+## 手机端崩溃怎么查（别猜）
+EMUI 会吞第三方 Logcat，但 Android **DropBox** 里有完整堆栈：
+`adb connect <手机>:5555` → `adb shell dumpsys dropbox --print > dump.txt` →
+`grep -n "Process: com.phonehub" dump.txt` 定位后 `sed` 取上下文。
+（实测拿到过 `IndexOutOfBoundsException: Index: 12, Size: 5` + 我们自己的行号，一击命中。）
+
+## 用户偏好（协作方式）
+- 手机端测试**由用户亲自做**，AI 不要跑真机自动化；PC 侧可用合成数据自验。
+- 任务确认完成即止，不要冗长收尾客套。

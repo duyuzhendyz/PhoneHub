@@ -139,12 +139,25 @@ function setListening(on) {
 }
 
 // ===== 连接（含断线自动重连，保证切后台/息屏后能恢复）=====
+/**
+ * 音频 WebSocket 地址。两种访问方式要分别处理：
+ *  1) 局域网/ADB 直连：页面来自 http://<ip>:4598/ → 用同主机名的 4599 端口；
+ *  2) 经「本地端口代理」的隧道访问：页面来自 https://<host>[/前缀]/4598/
+ *     → Cloudflare 只放行 443，必须走同域的路径前缀 wss://<host>[/前缀]/4599/audio。
+ */
+function audioWsUrl() {
+  const proto = (location.protocol === "https:") ? "wss://" : "ws://";
+  if (location.port === "4598") return proto + location.hostname + ":4599/audio";
+  const m = location.pathname.match(/^(.*)\/4598\/?$/);
+  const prefix = m ? m[1] : "";
+  return proto + location.host + prefix + "/4599/audio";
+}
+
 function connect() {
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   statusEl.textContent = "连接中…";
-  const proto = (location.protocol === "https:") ? "wss://" : "ws://";
   try {
-    ws = new WebSocket(proto + location.hostname + ":4599/audio");
+    ws = new WebSocket(audioWsUrl());
   } catch (e) { onSocketDown("连接失败"); return; }
   ws.binaryType = "arraybuffer";
   ws.onopen = () => { reconnectDelay = 1000; lastMsgAt = Date.now(); statusEl.textContent = "已连接"; };

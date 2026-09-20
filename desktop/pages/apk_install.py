@@ -136,11 +136,12 @@ class ApkInstallPage(QWidget):
         try:
             ch = self.manager.current_channel
             if ch == "adb":
-                self.channel_label.setText(f"当前通道: {ch} (ADB 静默安装)")
-            elif ch == "wifi":
-                self.channel_label.setText(f"当前通道: {ch} (WiFi 模式不支持 APK 安装，请使用 ADB)")
+                self.channel_label.setText(f"当前通道: {self.manager.channel_display(ch)} (ADB 静默安装)")
+            elif self.manager.is_http_channel(ch):
+                self.channel_label.setText(
+                    f"当前通道: {self.manager.channel_display(ch)} (HTTP 模式走文件传输安装，非静默)")
             else:
-                self.channel_label.setText(f"当前通道: {ch} (未连接)")
+                self.channel_label.setText(f"当前通道: {self.manager.channel_display(ch)} (未连接)")
             # 仅 ADB 通道且未在安装中时启用拖放区域（视觉上通过样式变化提示）
             # 由于 select_btn 已合并到拖放区，不再需要单独控制其状态
         except Exception:
@@ -177,8 +178,9 @@ class ApkInstallPage(QWidget):
         if self._installing:
             return
         ch = self.manager.current_channel
-        if ch not in ("adb", "wifi"):
-            self._show_message(QMessageBox.Warning, "通道不可用", "请先通过 ADB 或 WiFi 连接手机。")
+        if not (ch == "adb" or self.manager.is_http_channel(ch)):
+            self._show_message(QMessageBox.Warning, "通道不可用",
+                               "请先通过 ADB / WiFi / Cloudflare 隧道连接手机。")
             return
         if not os.path.exists(apk_path):
             self._show_message(QMessageBox.Warning, "文件不存在", apk_path)

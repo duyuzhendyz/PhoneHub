@@ -169,7 +169,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="PAW 服务器地址"
+            android:text="公网地址（自己填写；端口由 App 拼接）"
             android:textColor="#b0b0b0"
             android:textSize="13sp"
             android:layout_gravity="start"
@@ -192,7 +192,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="PAW Token"
+            android:text="连接令牌 Token（与电脑端一致）"
             android:textColor="#b0b0b0"
             android:textSize="13sp"
             android:layout_gravity="start"
@@ -215,14 +215,14 @@
             android:id="@+id/savePawBtn"
             android:layout_width="match_parent"
             android:layout_height="40dp"
-            android:text="保存 PAW 设置"
+            android:text="保存隧道设置"
             android:layout_marginBottom="16dp" />
 
         <Button
             android:id="@+id/pawConnectBtn"
             android:layout_width="match_parent"
             android:layout_height="48dp"
-            android:text="PAW 连接"
+            android:text="隧道连接"
             android:layout_marginBottom="16dp" />
 
         <TextView
@@ -234,7 +234,7 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <!-- PAW 连接加载遮罩 -->
+    <!-- Cloudflare 隧道连接加载遮罩 -->
     <FrameLayout
         android:id="@+id/pawLoadingOverlay"
         android:layout_width="match_parent"
@@ -259,7 +259,7 @@
                 android:id="@+id/pawLoadingText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="正在通过 PAW 连接..."
+                android:text="正在通过 Cloudflare 隧道连接..."
                 android:textColor="#ffffff"
                 android:textSize="16sp" />
         </LinearLayout>

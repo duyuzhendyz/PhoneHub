@@ -24,6 +24,32 @@ class PhoneHubAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: PhoneHubAccessibilityService? = null
             private set
+
+        /**
+         * 系统设置里是否已启用本应用的无障碍服务。
+         *
+         * 用它而不是只看 [instance]：服务还没连上时 instance 也可能是 null，
+         * 而"用户到底有没有授权"要看系统里那条 enabled_accessibility_services 记录。
+         * 投屏时自动点掉系统授权框就靠这个判断（没授权就老老实实让用户手点）。
+         */
+        fun isEnabled(context: android.content.Context): Boolean {
+            return try {
+                val am = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
+                    as? android.view.accessibility.AccessibilityManager
+                if (am == null || !am.isEnabled) return false
+                val me = android.content.ComponentName(context, PhoneHubAccessibilityService::class.java)
+                val enabled = android.provider.Settings.Secure.getString(
+                    context.contentResolver,
+                    android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                enabled.split(':').any {
+                    android.content.ComponentName.unflattenFromString(it) == me
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "检查无障碍开关失败: ${e.message}")
+                false
+            }
+        }
     }
 
     override fun onServiceConnected() {

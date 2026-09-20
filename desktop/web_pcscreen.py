@@ -59,6 +59,12 @@ def capture_loop():
         logger.error("需要 mss 和 Pillow: pip install mss Pillow")
         return
     SCREEN_W, SCREEN_H = screen_size()
+    # 去掉 mss 的 CAPTUREBLT（每次抓屏都要"藏光标再显回来"，高频抓屏时鼠标会一直闪）
+    try:
+        import screengrab
+        screengrab.patch_mss_no_captureblt()
+    except Exception:
+        pass
     sct = mss.mss()
     monitor = sct.monitors[1]
     while True:

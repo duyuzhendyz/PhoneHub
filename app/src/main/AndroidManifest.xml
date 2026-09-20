@@ -56,6 +56,9 @@
 
     <!-- 电池白名单 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- targetSdk 31+（本项目 36）申请卸载必须声明这个权限，否则 ACTION_DELETE 静默失败：
+         表现就是电脑端（或手机端应用管理）点"卸载"毫无反应 -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
     <!-- 开机自启 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -136,11 +139,6 @@
             android:stopWithTask="false"
             android:foregroundServiceType="mediaProjection" />
 
-        <!-- GPS 定位 -->
-        <service
-            android:name=".LocationService"
-            android:exported="false"
-            android:foregroundServiceType="location" />
 
         <!-- 通知监听 -->
         <service

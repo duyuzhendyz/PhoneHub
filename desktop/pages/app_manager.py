@@ -139,15 +139,17 @@ class AppManagerPage(QWidget):
         """连接状态变化时自动加载应用列表"""
         self._update_button_states()
         if connected and not self._apps:
-            self._load_apps()
+            # 这是「连接事件」自动触发的加载，绝不能在信号处理里弹模态框：
+            # 主窗口可能还藏在托盘，模态 exec_() 会阻塞事件循环，界面看起来就"打不开"了。
+            self._load_apps(show_error=False)
 
     def _update_button_states(self):
         """根据通道和选中行状态更新按钮启用状态"""
         try:
             ch = self.manager.current_channel
-            self.channel_label.setText(f"当前通道: {ch}")
-            # 刷新按钮在连接时始终启用
-            self.refresh_btn.setEnabled(ch in ("adb", "wifi"))
+            self.channel_label.setText(f"当前通道: {self.manager.channel_display(ch)}")
+            # 刷新按钮在连接时始终启用（Cloudflare 隧道与 WiFi 一样走 HTTP 通道）
+            self.refresh_btn.setEnabled(ch == "adb" or self.manager.is_http_channel(ch))
             # 检查是否有选中行且选中行有有效应用数据
             has_selection = False
             row = self.table.currentRow()
@@ -165,9 +167,10 @@ class AppManagerPage(QWidget):
                     self.uninstall_btn.setEnabled(False)
                     self.clear_btn.setEnabled(False)
                     self.export_btn.setEnabled(False)
-            elif ch == "wifi":
-                # WiFi 模式：有选中行时仅启用卸载和导出APK，禁用清除数据
-                self.channel_label.setText(f"当前通道: {ch} (WiFi 模式)")
+            elif self.manager.is_http_channel(ch):
+                # HTTP 模式（WiFi 直连 / Cloudflare 隧道）：有选中行时仅启用卸载和导出APK，禁用清除数据
+                self.channel_label.setText(
+                    f"当前通道: {self.manager.channel_display(ch)} (HTTP 模式)")
                 if has_selection:
                     self.uninstall_btn.setEnabled(True)
                     self.clear_btn.setEnabled(False)
@@ -181,7 +184,8 @@ class AppManagerPage(QWidget):
                 self.uninstall_btn.setEnabled(False)
                 self.clear_btn.setEnabled(False)
                 self.export_btn.setEnabled(False)
-                self.channel_label.setText(f"当前通道: {ch} (未连接)")
+                self.channel_label.setText(
+                    f"当前通道: {self.manager.channel_display(ch)} (未连接)")
         except Exception:
             pass
 
@@ -189,7 +193,7 @@ class AppManagerPage(QWidget):
         """页面加载时自动获取应用列表（如果已连接且列表为空）"""
         if not self._apps:
             ch = getattr(self.manager, "current_channel", "none")
-            if ch in ("adb", "wifi"):
+            if ch == "adb" or self.manager.is_http_channel(ch):
                 self._load_apps()
 
     def _show_placeholder(self, message):
@@ -203,14 +207,18 @@ class AppManagerPage(QWidget):
         self.table.setItem(0, 0, item)
         self.table.setSpan(0, 0, 1, 3)
 
-    def _load_apps(self):
-        """加载应用列表"""
+    def _load_apps(self, show_error=True):
+        """加载应用列表。
+
+        show_error=False 用于「连接事件自动触发」的场景：通道不对时安静跳过，
+        不弹模态框（避免在信号处理里阻塞事件循环）。
+        """
         ch = self.manager.current_channel
         if ch == "adb":
             self.status_label.setText("正在加载应用列表...")
             self.progress_bar.setValue(10)
             threading.Thread(target=self._load_apps_worker_adb, daemon=True).start()
-        elif ch == "wifi":
+        elif self.manager.is_http_channel(ch):
             # WiFi 模式：发送 app_list_request 给手机
             self.status_label.setText("正在请求应用列表...")
             self.progress_bar.setValue(30)
@@ -219,7 +227,8 @@ class AppManagerPage(QWidget):
             except Exception:
                 pass
         else:
-            self._show_message(QMessageBox.Warning, "未连接", "请先连接手机。")
+            if show_error:
+                self._show_message(QMessageBox.Warning, "未连接", "请先连接手机。")
 
     def _load_apps_worker_adb(self):
         """ADB 模式加载应用列表（工作线程）"""
@@ -388,7 +397,7 @@ class AppManagerPage(QWidget):
             if not self._show_question("确认", f"卸载 {pkg}?\n卸载前会先备份APK"):
                 return
             threading.Thread(target=self._uninstall_worker, args=(app,), daemon=True).start()
-        elif ch == "wifi":
+        elif self.manager.is_http_channel(ch):
             if not self._show_question("确认", f"卸载 {pkg}?"):
                 return
             self.status_label.setText(f"正在卸载 {pkg}...")
@@ -467,7 +476,7 @@ class AppManagerPage(QWidget):
             if not target_dir:
                 return
             threading.Thread(target=self._export_worker, args=(app, target_dir), daemon=True).start()
-        elif ch == "wifi":
+        elif self.manager.is_http_channel(ch):
             self.status_label.setText(f"正在导出 {pkg} APK...")
             try:
                 self.manager.send_action("app_apk_request", {"package": pkg})

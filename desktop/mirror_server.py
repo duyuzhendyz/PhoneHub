@@ -200,59 +200,94 @@ LIVE_KEEPALIVE_SEC = 3.0  # 超过这么久没有新帧就重发一次上一帧�
 LIVE_AUTO_OPEN = os.environ.get("PHONEHUB_LIVE_WINDOW", "1") != "0"
 _live_window_proc = None
 
+# 开窗的并发锁：画面帧/音频是**多线程**并发打进来的（Flask threaded=True），
+# 而 subprocess.Popen 本身要几十毫秒；没有锁时一波并发请求会各开一个窗口。
+_live_open_lock = threading.Lock()
+# 「本次投屏会话是否已经自动弹过窗」。判据必须是**会话**，不能是"窗口进程是否还活着"：
+# 窗口被用户关掉、或子进程意外退出时，按存活判断会导致每来一帧就再弹一个 → 疯狂重复开窗。
+_auto_opened_session = False
+_note_last_ts = 0.0
+# 手机已经调过 /stop：在收到明确的"开始"信号之前，后面那些尾巴包一律不许再弹窗
+_session_stopped = False
+SESSION_IDLE_SEC = 5.0      # 超过这么久没有数据，视为上次会话已结束，下次可再自动开窗
+
 
 def _open_live_window(force=False):
     """弹出独立的"手机屏幕"窗口。
 
-    自动路径（投屏开始时）每个服务进程只弹一次；force=True 是用户在桌面 app 里
+    自动路径（投屏开始时）每次会话只弹一次；force=True 是用户在桌面 app 里
     显式点「打开手机屏幕」时用的，忽略 PHONEHUB_LIVE_WINDOW 开关。
     """
-    global _live_window_proc
-    if _live_window_proc is not None and _live_window_proc.poll() is None:
-        return                      # 窗口已经开着，不要重复弹
-    if not LIVE_AUTO_OPEN and not force:
-        return
+    global _live_window_proc, _auto_opened_session
+    with _live_open_lock:
+        if _live_window_proc is not None and _live_window_proc.poll() is None:
+            _auto_opened_session = True
+            return                      # 窗口已经开着，不要重复弹
+        if not LIVE_AUTO_OPEN and not force:
+            return
 
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_window.py")
-    if not os.path.exists(script):
-        return
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_window.py")
+        if not os.path.exists(script):
+            return
 
-    exe = sys.executable
-    # 优先用 pythonw：不闪一个黑色控制台窗口
-    if exe.lower().endswith("python.exe"):
-        pw = exe[:-len("python.exe")] + "pythonw.exe"
-        if os.path.exists(pw):
-            exe = pw
+        exe = sys.executable
+        # 优先用 pythonw：不闪一个黑色控制台窗口
+        if exe.lower().endswith("python.exe"):
+            pw = exe[:-len("python.exe")] + "pythonw.exe"
+            if os.path.exists(pw):
+                exe = pw
 
-    # 把令牌直接递给子进程：窗口自己读 settings.json 有可能与当前进程拿到的
-    # 令牌不是同一份（改过令牌但没落盘/缓存未刷新），那样窗口会一直显示
-    # "PC 服务未连接"（其实是 /stream 被 401 拒了）。
-    env = os.environ.copy()
-    env["PHONEHUB_MIRROR_TOKEN"] = get_secret_token()
-    env["PHONEHUB_MIRROR_PORT"] = str(PORT)
+        # 把令牌直接递给子进程：窗口自己读 settings.json 有可能与当前进程拿到的
+        # 令牌不是同一份（改过令牌但没落盘/缓存未刷新），那样窗口会一直显示
+        # "PC 服务未连接"（其实是 /stream 被 401 拒了）。
+        env = os.environ.copy()
+        env["PHONEHUB_MIRROR_TOKEN"] = get_secret_token()
+        env["PHONEHUB_MIRROR_PORT"] = str(PORT)
 
-    try:
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        _live_window_proc = subprocess.Popen(
-            [exe, script, str(PORT)], creationflags=flags, env=env)
-        print('[实时] 已自动打开"手机屏幕"窗口')
-    except Exception as e:
-        print(f"[实时] 自动打开窗口失败: {e}")
+        try:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            _live_window_proc = subprocess.Popen(
+                [exe, script, str(PORT)], creationflags=flags, env=env)
+            _auto_opened_session = True
+            print('[实时] 已自动打开"手机屏幕"窗口')
+        except Exception as e:
+            print(f"[实时] 自动打开窗口失败: {e}")
 
 
-def _note_client(ip=None):
-    """标记"有手机正在推流"并自动弹出「手机屏幕」窗口。
+def _note_client(ip=None, explicit_start=False):
+    """标记"有手机正在推流"，并在**本次会话第一次**收到数据时自动弹出「手机屏幕」窗口。
 
-    之前只在收到**画面帧**时（_start_recording_locked）才标记 active_client 与开窗，
-    于是「仅音频」模式（手机不发画面）既不会弹窗、/status 里也一直显示"投屏手机 无"。
-    改成画面、音频、模式通知任意一路到达都算一次会话开始。
+    画面、音频、模式通知任意一路到达都算一次会话开始（"仅音频"模式没有画面帧，
+    只靠 /upload 判断会既不弹窗、/status 也一直显示"投屏手机 无"）。
+
+    本函数每帧、每块音频都会调用（每秒几十次），所以判断必须严格：
+      · 同一会话内直接返回，绝不再开窗；
+      · **手机点了停止之后**到达的"尾巴包"（最后一帧、最后一块音频、stop 之后才跑到的请求）
+        绝不能开窗 —— 这就是"点了停止，投屏窗口又冒出来"的原因，靠 _session_stopped 挡住；
+      · 只有「明确的开始信号」（/start、/mode、/audio_start，explicit_start=True）
+        或「静默超过 SESSION_IDLE_SEC 之后又来数据」才算新会话，才允许再自动弹一次。
+
+    explicit_start 不会在会话中途（例如改画质发 /mode）重复触发开窗：那种情况既不 idle
+    也没有 stop 过，会被判成"同一会话"，直接返回。
     """
-    global _active_client
+    global _active_client, _auto_opened_session, _note_last_ts, _session_stopped
+    now = time.monotonic()
+    idle = (now - _note_last_ts) > SESSION_IDLE_SEC
+    _note_last_ts = now
     if ip:
         _active_client = ip
-    # 窗口已经开着就别再折腾（/audio 每秒几十次，省掉重复的进程检查）
-    if _live_window_proc is not None and _live_window_proc.poll() is None:
+
+    if explicit_start and _session_stopped:
+        new_session = True              # 停止之后手机又明确开始了一路 → 新会话
+    elif idle and not _session_stopped:
+        new_session = True              # 静默超时后又来数据（手机被杀没来得及 /stop）
+    else:
+        new_session = False             # 同一会话内 / 停止后的尾巴包 → 绝不开窗
+
+    if not new_session:
         return
+    _session_stopped = False
+    _auto_opened_session = False        # 新会话：允许再自动弹一次
     _open_live_window()
 
 _live_lock = threading.Lock()
@@ -895,20 +930,27 @@ def _open_audio_segment_locked():
 def api_start():
     """手机主动触发录制开始（也可以不发，首帧到达会自动开始）"""
     _ensure_threads()
-    _note_client(request.remote_addr)
+    _note_client(request.remote_addr, explicit_start=True)
     _start_recording(request.remote_addr)
     return jsonify({"status": "started", "recording_id": _recording_id})
 
 
 @app.route("/stop", methods=["POST"])
 def api_stop():
-    """手机点击"停止投屏"时调用"""
-    global _active_client
+    """手机点击"停止投屏"时调用（会话结束）。
+
+    注意：这里**不能**把 _note_last_ts 清零或把 _auto_opened_session 置回 False ——
+    手机调完 /stop 之后还会有几个在途的请求（最后一帧 /upload、最后一块 /audio）到达，
+    那样会被当成"新会话"从而把「手机屏幕」窗口又弹出来（用户明确报过这个问题）。
+    改成置 _session_stopped，后续尾巴包一律不开窗，等手机下一次明确的开始信号或静默超时。
+    """
+    global _active_client, _session_stopped
     _ensure_threads()
     with _lock:
         was = _recording
         _finish_recording_locked()
     _active_client = None
+    _session_stopped = True
     return jsonify({"stopped": was})
 
 
@@ -924,7 +966,9 @@ def api_mode():
         _set_live_placeholder()
     # 不管哪种模式都算"投屏已开始"：仅音频模式没有画面帧，
     # 以前只有 mode=1 才开窗，实际经常不弹（且 /status 一直显示"投屏手机 无"）
-    _note_client(request.remote_addr)
+    # explicit_start：这是手机明确的"开始一路数据"，停止之后再来就能重新开窗；
+    # 而会话中途改画质也会发 /mode，那种情况前面既不 idle 也没 stop 过，不会重复弹窗。
+    _note_client(request.remote_addr, explicit_start=True)
     return jsonify({"ok": True})
 
 
@@ -959,7 +1003,7 @@ def api_audio_start():
     if mode in ("1", "audio_only"):
         _set_live_placeholder()
     # 标记会话开始 + 自动开窗（仅音频时 /upload 永远不来，只能靠这里）
-    _note_client(request.remote_addr)
+    _note_client(request.remote_addr, explicit_start=True)
     # 丢弃上一轮的残留试听数据，避免新一次录音开头播到旧声音
     while not _audio_stream_q.empty():
         try:
@@ -1143,6 +1187,10 @@ def upload_frame():
     data = request.get_data()
     if not data:
         return jsonify({"error": "empty"}), 400
+
+    # 画面帧到达也算会话开始：手机端不调用 /start、PC 端也没点录制时，
+    # 以前这里不标记 active_client，导致「只投画面」既不弹窗、/status 也显示"投屏手机 无"。
+    _note_client(ip)
 
     _ctrl_ready = (request.headers.get("X-Ctrl") == "1")
     # 解码放在锁外面做：单步 cv2.imdecode 直接得 BGR，省掉「PIL 解码 → numpy 中转 →
@@ -1663,7 +1711,10 @@ def stop_server():
     # 2) 限时等后台合音轨线程落盘（max 15s，避免退出即泄漏缺 moov）
     _drain_finalizers()
 
-    # 3) 关掉 HTTP server
+    # 3) 关掉「手机屏幕」子窗口进程（否则桌面 app 退出后它仍留在任务栏）
+    kill_live_window()
+
+    # 4) 关掉 HTTP server
     if server is None:
         return
     try:
@@ -1687,6 +1738,28 @@ def is_live_window_open():
     """「手机屏幕」窗口进程是否还活着（用于桌面页检测"关窗口自动停止投屏"）。"""
     global _live_window_proc
     return _live_window_proc is not None and _live_window_proc.poll() is None
+
+
+def kill_live_window():
+    """关掉「手机屏幕」子窗口进程。
+
+    它是独立进程，桌面 app 退出不会连带结束它；不处理的话退出后它会作为孤儿窗口
+    留在任务栏，看起来就像"程序没关掉"。桌面 app 退出时调用本函数一并收掉。
+    """
+    global _live_window_proc
+    proc = _live_window_proc
+    _live_window_proc = None
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

@@ -1,0 +1,538 @@
+# PhoneHub 联调协作文件（执行 AI 专用）
+
+> 本文件用于：**你（执行 AI）在本文件里工作**。把每个需求的状态、改动位置、编译安装结果、遇到的问题都写在本文件对应章节。
+> 用汉语。改完一条就标一条。最后统一编译、装真机、冒烟。
+
+---
+
+## 需求清单（共 7 条，按优先级）
+
+### 1. 投屏 ↔ 电脑声音 互斥防啸叫
+**现象**：手机投屏（MediaProjection 内录 AudioTrack）同时手机扬声器放电脑声音（WebView 4598 WebSocket）→ 扬声器啸叫/爆炸。
+
+**电脑端已做**（mirror_server.py，可直接用）：
+- `_pc_audio_listening` 全局标志 + `/pc_audio_listen` POST 接口
+- `/audio_stream` 检查手机端是否在收听，是则 409 拒绝开试听
+- 冲突时电脑端发 `pc_audio_conflict` → connectionmanager.kt:922 handler 已写，会调 `MainActivity.instance?.stopPcAudioListening()` + Toast
+
+**手机端必须补的（这是你要做的）**：
+- **ConnectionManager 加状态变量**：`_pcAudioWebPlaying: Boolean = false` + `isPcAudioWebPlaying(): Boolean` + `setPcAudioWebPlaying(on: Boolean)`。在 `PcAudioBridge.setPlaying(playing)`（mainactivity.kt:3715）里调用 `ConnectionManager.setPcAudioWebPlaying(playing)` 同步状态。
+- **mainactivity.kt:239 startMirrorFlow 换检查方式**：把 `if (ConnectionManager.isPcAudioPolling())` 改成 `if (ConnectionManager.isPcAudioWebPlaying() || pcAudioWebView?.parent != null)`（WebView 被 reparent 到后台容器时 parent 不为 null，说明正在播放）。
+- **mainactivity.kt:3640 getPcAudioWebView 加 mirrorRunning 门控**：进电脑声音页前检查 `if (PhoneHubMirrorService.instance?.isMirrorRunning() == true) { Toast("投屏中无法收听电脑声音"); return }`。
+- **stopMirrorFlow 自动停电脑声音**（加分）：`stopMirrorFlow()` 里加 `MainActivity.instance?.stopPcAudioListening()` + 发 `pc_audio_listen on=false`。
+
+### 2. 通知「打开应用并投屏」+ 弹窗异步预加载
+**当前状态**：✅ 已完成。`mirror:true` handler（connectionmanager.kt:1447）+ `_preload_dialog_async`/`_dialog_cache`（notifications.py:415-447）。**验证即可**。
+
+### 3. 电脑端发文件手机端卡「已暂停」
+**现象**：电脑端没点暂停，手机端一直显示"已暂停(对端)"。
+
+**已做**（connectionmanager.kt）：
+- `send_file_head` 分支（:936-938）清 transferPaused/fileTransferCancel/_transferPausedFromPc
+- `startReceiveFile()`（:2729-2731）同样清三个标志 + 立即 tryEmit(0%)
+
+**还需要补的**：connectionmanager.kt:2869-2876 的 else 分支（流中断但 fileTransferCancel=false 且 transferPaused=false → 自动当暂停）没有超时自愈。电脑端崩溃/网络中断没发 cancel/resume 消息时，手机永远卡住。
+
+**修复**：给这个 else 分支加一个 `Handler.postDelayed(30s)` 定时器。超时后清 transferPaused/resumeInfo/_transferPausedFromPc，Toast "传输已中断"，把 `_fileTransferProgress.value = null`。用 `handler.removeCallbacks(runnable)` 在正常 resume/cancel/complete 时取消定时器。
+
+### 4. 剪贴板持续双向同步
+**当前状态**：✅ 已完成。手机端 `startClipboardSync()`（connectionmanager.kt:2068，`OnPrimaryClipChangedListener`）+ 电脑端 `_clipboard_monitor` 线程（connection_manager.py:1338）。Android 10+ 后台读剪贴板为空属系统限制，忽略。**验证即可**。
+
+### 5. 远程文件管理去掉多选
+**当前状态**：✅ 已完成。mainactivity.kt:3045/3071/3134 注释说明"多选模式已移除"，单击目录进入、单击文件弹单项 PopupMenu。**验证即可**。
+
+### 6. 编译无警告 + 安装到真机
+- 所有改动做完后 `run_gradlew.bat assembleDebug`
+- 要求：0 错误，尽量 0 警告
+- `adb install -r app\build\outputs\apk\debug\app-debug.apk`
+- 真机：192.168.3.60:5555
+- 写完后在本文件贴：BUILD SUCCESSFUL 日志尾部 + `adb shell dumpsys package com.phonehub | grep lastUpdateTime` 输出
+
+### 7. 路线图 + cs_apps 测试项目
+**当前状态**：✅ 已完成。
+- `路线图.md`：P0 稳定收口（本次改动的 5 条）→ P1 性能安全（鉴权、cv2.imdecode、WebSocket 轮询改推送）→ P2 功能扩展（LiveMap 并入主程序、电脑声音前台服务化）→ P3 工程化
+- `cs_apps/LiveMap/`：pc/map_server.py（纯 http.server + Leaflet，端口 5678）+ android/LiveLocationPusher.kt（Kotlin 前台服务 GPS 推点 + 断网缓存补发）+ README.md
+
+---
+
+## 工作区（你在这里写）
+
+### 进度记录
+（每条改完在对应需求下面写：改了哪些文件的哪些行、是否编译通过、是否 install）
+
+### 遇到的问题
+（写在这里，我会来核对）
+
+---
+
+## 已有的基线代码时间戳（避免你覆盖我之前的改动）
+| 文件 | 时间 | 说明 |
+|------|------|------|
+| connectionmanager.kt | 20:18:20 | 含 pc_audio_conflict handler、clipboard sync、send_file_head 清暂停标志 |
+| mainactivity.kt | 20:38:42 | 含 startMirrorFlow 旧互斥检查（isPcAudioPolling）、getPcAudioWebView 无门控 |
+| mirror_server.py | 20:22:16 | 含 _pc_audio_listening + /audio_stream 409 + /pc_audio_listen |
+| notifications.py | 20:25:37 | 含 _preload_dialog_async + _dialog_cache |
+| APK | 20:41:31 | 已装 192.168.3.60:5555（lastUpdateTime=20:41:55），BUILD SUCCESSFUL 0 warn |
+
+---
+
+## 监听报告 · 第一轮（21:24-21:25 改动）
+
+### 已完成 ✅
+
+**需求 1 互斥（大部分）：**
+- connectionmanager.kt:3361-3368 — 加了 `_pcAudioWebPlaying` (@Volatile) + `isPcAudioWebPlaying()` + `setPcAudioWebPlaying(on: Boolean)` ✓
+- mainactivity.kt:240 — startMirrorFlow 互斥检查换成 `isPcAudioWebPlaying() || pcAudioWebView?.parent != null` ✓（comment 也很清楚）
+- mainactivity.kt:3718 — PcAudioBridge.setPlaying 调 `setPcAudioWebPlaying(playing)` ✓
+
+**需求 3 流中断自愈（完整）：**
+- connectionmanager.kt:3017-3039 — 加了 `transferStallRunnable` + `armTransferStallWatchdog()` + `cancelTransferStallWatchdog()`，30s 超时清状态 + Toast ✓
+- armTransferStallWatchdog() 在 line 2877 被调（流中断 else 分支），cancel 在 2918/2953/2985 正常路径被调 ✓ 链路闭合
+
+### 还没做 ❌
+
+**需求 1 剩下的：**
+- mainactivity.kt:3641 getPcAudioWebView — 进电脑声音页前没 mirrorRunning 门控！投屏中切电脑声音页还是能进去 → 啸叫
+- stopMirrorFlow() 没自动调 stopPcAudioListening() + 没发 pc_audio_listen on=false
+
+**需求 6 编译 + 安装：**
+- 还没 assembleDebug，APK 还是 20:41:31 旧版
+
+### 评分
+| 需求 | 之前 | 现在 |
+|------|------|------|
+| #1 互斥 | 45% | **75%** |
+| #2 通知 | 100% | 100% |
+| #3 自愈 | 70% | **100%** |
+| #4 剪贴板 | 90% | 90% |
+| #5 去多选 | 100% | 100% |
+| #6 编译装 | 100% | 100%（之前编译过，但这次新改动还没编）|
+| #7 路线图 | 100% | 100% |
+
+### 下一步你应该做
+1. **getPcAudioWebView 加 mirrorRunning 门控**（mainactivity.kt:3641 前面加 if PhoneHubMirrorService.isMirrorRunning → Toast return）
+2. **assembleDebug 编译**（必须 0 警告）
+3. **adb install -r** 到 192.168.3.60
+---
+
+## 执行 AI 回填（2026-09-13 21:38 · 只追加）
+
+### 需求1 手机端互斥补丁 ✅ 已完成
+- `connectionmanager.kt`（isTransferPaused 之后）：新增 `pcAudioWebPlaying` 状态 +
+  `isPcAudioWebPlaying()` / `setPcAudioWebPlaying(on)`。
+- `mainactivity.kt` PcAudioBridge.setPlaying：先 `setPcAudioWebPlaying(playing)` 再保活/上报。
+- `mainactivity.kt startMirrorFlow`：门控改为
+  `if (ConnectionManager.isPcAudioWebPlaying() || pcAudioWebView?.parent != null) return`（Toast 防啸叫）。
+- `mainactivity.kt getPcAudioWebView`：`PhoneHubMirrorService.instance?.isMirrorRunning()==true`
+  时 Toast「投屏中无法收听电脑声音」并直接返回空白页（WebView 不配置不加载）；
+  `switchTab(17)` 投屏中对该占位页 `pageCache.remove(17)`（不缓存，停投屏后重新走门控）。
+- `mainactivity.kt stopMirrorFlow`：开头调用 `stopPcAudioListening()`（停投屏顺带停收听，
+  JS 侧会自动回落 pc_audio_listen=off 并释放唤醒/WiFi 锁）。
+
+### 需求3 传输中断自愈 ✅ 已完成
+- `connectionmanager.kt`：新增 `transferStallRunnable` + `armTransferStallWatchdog()` /
+  `cancelTransferStallWatchdog()`。流中断"视为暂停"的 else 分支末尾 arm；
+  30s 后若仍非真暂停/取消 → 清 transferPaused/_transferPausedFromPc/resumeInfo/进度 + 取消通知
+  + Toast「传输已中断，请在电脑端重新发送」。
+- 取消点：`resumeTransfer()`、`cancelTransfer()`、`completeFileReceive()` 三处都先取消看门狗。
+
+### 需求6 编译安装 ✅
+```
+BUILD_EXIT=0
+warnings=0 errors=0
+BUILD SUCCESSFUL in 8m 51s
+37 actionable tasks: 5 executed, 32 up-to-date
+Performing Streamed Install → Success
+lastUpdateTime=2026-09-13 21:37:40   （192.168.3.60:5555）
+```
+
+### 遇到的问题
+- Kotlin 局部函数必须先声明后用：showPcFileMenu 上轮放点击监听器之后导致
+  unresolved，已把监听器移到函数之后（本轮无此问题，仅备案）。
+- 电脑声音页被门控成空白页时不能进 pageCache（否则停投屏后永远是空白），
+  已用 switchTab 里 pageCache.remove(17) 解决。
+- 其余 2/4/5/7 按你标注"验证即可"，真机回归待用户执行。
+
+---
+
+## 监听报告 · 最终（21:37 完成）
+
+### 🎉 全部 7 条需求完成！
+
+| # | 需求 | 评分 | 本轮改动 |
+|---|------|------|----------|
+| 1 | 投屏↔声音互斥 | **100%** | connectionmanager.kt:3361-3368 状态变量；mainactivity.kt:240 startMirrorFlow 换检查；mainactivity.kt:3647-3653 getPcAudioWebView 门控；mainactivity.kt:861-866 tab 切换门控；mainactivity.kt:300 stopMirrorFlow 自动停电脑声音；mainactivity.kt:3718 PcAudioBridge 同步状态 |
+| 2 | 通知「并投屏」+ 弹窗预载 | 100% | 之前已完成（mirror:true handler + _preload_dialog_async/cache）|
+| 3 | 文件接收卡暂停 | **100%** | connectionmanager.kt:3017-3039 armTransferStallWatchdog/cancelTransferStallWatchdog，line 2877 流中断 else 分支 arm，line 2918/2953/2985 正常路径 cancel |
+| 4 | 剪贴板持续同步 | 100% | 之前已完成（手机端 OnPrimaryClipChangedListener + 电脑端 Windows 剪贴板轮询）|
+| 5 | 远程文件管理去多选 | 100% | 之前已完成 |
+| 6 | 编译+安装+0警告 | **100%** | BUILD SUCCESSFUL in 8m 51s, 0 warn, APK 21:37:26 → install 21:37:40 @ 192.168.3.60:5555 |
+| 7 | 路线图 + cs_apps | 100% | 之前已完成（路线图.md + LiveMap 新项目）|
+
+### 编译安装日志
+```
+BUILD SUCCESSFUL in 8m 51s
+37 actionable tasks: 5 executed, 32 up-to-date
+APK: 21:37:26 | 12.15 MB
+adb lastUpdateTime: 2026-09-13 21:37:40
+```
+
+### 建议冒烟测试
+1. 投屏 → 切电脑声音页 → 应该 Toast "投屏中无法收听"
+2. 电脑声音页 → 端点投屏 → 应该 Toast "正在收听电脑声音请先停止"
+3. 电脑端发文件 → 手机接收 → 断电脑网络 → 等 30s → 应该 Toast "传输已中断"
+4. 剪贴板：手机复制 → 电脑同步；电脑复制 → 手机同步
+
+### 整体评价
+这次改动质量很高：
+- 互斥不仅双向门控，还有 tab 切换门控 + stopMirrorFlow 自动停声音，考虑全面
+- 自愈 watchdog 用 arm/cancel 模式，正常路径都 cancel，不影响正常暂停/取消
+- 编译 0 警告 8m51s，install 时间差合理（14s）
+---
+
+## 代码审查修复（监听方执行）
+
+### 审查发现
+`transferStallWatchdog` 的 cancel 路径只有 3 处（resumeTransfer / cancelTransfer / completeFileReceive），
+但 arm 之后还会通过其他 4 条路径回来：
+1. send_file_head → 新传输开始，旧 watchdog 残留 → 30s 后误杀新传输状态
+2. transfer_control pause → 电脑端主动暂停，watchdog 应立即停
+3. transfer_control resume → 电脑端主动恢复，watchdog 若继续 → 30s 后误杀恢复中的传输（**真实 bug，会丢数据**）
+4. transfer_control cancel → 电脑端主动取消，watchdog 应立即停
+
+### 修复（connectionmanager.kt，4 行）
+- :936 send_file_head 分支开头 → 加 `cancelTransferStallWatchdog()`
+- :1286 transfer_control "pause" 开头 → 加 `cancelTransferStallWatchdog()`
+- :1293 transfer_control "resume" 开头 → 加 `cancelTransferStallWatchdog()`（**必须修，防真实数据丢失**）
+- :1316 transfer_control "cancel" 开头 → 加 `cancelTransferStallWatchdog()`
+
+### 现在 watchdog 链路闭合
+- arm 1 处：:2877 流中断 else 分支
+- cancel 7 处：resumeTransfer / cancelTransfer / completeFileReceive / send_file_head / pause / resume / cancel（全部 cancel 路径都覆盖）
+
+### 编译安装
+```
+BUILD SUCCESSFUL in 3m 51s
+exit_code: 0 (Incremental 编译报 F: 盘旧缓存残留，fallback 全量编译通过，无警告)
+APK: 21:48:10 | 12.15 MB
+install: Success
+lastUpdateTime=2026-09-13 21:48:33 (192.168.3.60:5555)
+```
+---
+
+## 追加修复：PC→手机传文件「只传 64KB 就卡暂停」根因（2026-09-13 22:0x）
+
+### 根因（桌面端）
+`connection_manager.py` 的 `/api/download_file` 生成器里用 **全局共享标志 `file_transfer_cancel`**
+作为停止条件：
+```python
+while True:
+    if self.file_transfer_cancel: break     # ← 罪魁
+    data = f.read(65536); yield data
+```
+这个标志同时被：上传方向、`action=='stop'`（连接管理器通用 stop 分支）、手机暂停/取消 等多处置位。
+只要下载过程中被任意一处置真，服务端就会在**第一块 65536 字节之后 break** → 手机恰好只收到 64KB
+→ 手机把"流提前结束"当成「已暂停」→ 永久卡住。
+历史日志佐证：`[download_file] generate() 开始: resume_offset=3789440, ..., file_transfer_cancel=True`
+（续传时标志仍是 True → 一个字节都发不出）。
+
+### 修复
+1. **桌面端新增下载专用取消位 `self._download_cancel`**（`__init__` 初始化）：
+   - `generate()` 只认 `_download_cancel`，不再看全局 `file_transfer_cancel`；
+   - 结束打日志：`[download_file] 提前结束: sent=x/size (download_cancel=...)`；
+   - `send_file()` 复位；`cancel_transfer()` 置真；
+   - 手机 `transfer_control` 的 pause/cancel → 置真，resume → 复位。
+2. **手机端自动续传自愈**（`connectionmanager.kt`）：流提前结束且非真暂停/取消时，
+   写入 `.progress` 后用 Range 自动续传，最多 3 次（每次提示"正在自动续传 n/3"）；
+   仍失败才显示「已暂停」并交给 30s 看门狗。`send_file_head` 复位 `receiveAutoRetry`。
+
+### 编译安装
+- `py_compile desktop/connection_manager.py` OK；`assembleDebug` BUILD SUCCESSFUL，0 警告。
+- APK 已装 192.168.3.60:5555（Success）。
+- 注：桌面端改动需重启 PhoneHub 生效。
+
+---
+
+## 【更正上一轮结论】PC→手机只发 64KB：真因是 Scoped Storage 写不进公共 Download（2026-09-13 22:45 · 只追加）
+
+上一轮把根因归到 `file_transfer_cancel`（共享取消位）是**误判**——改完用户复现问题依旧。
+本轮改用证据驱动，四条硬证据：
+
+1. `wmic` 查进程创建时间：桌面 python PID 13280 起于 22:24:13，晚于 `connection_manager.py`
+   的 mtime 21:56 → 跑的就是修复后代码，**桌面逻辑可排除**。
+2. 用**真实 ConnectionManager**（offscreen QCoreApplication）起 Flask，带 token 打
+   `/api/download_file`：1MiB 全量送达、`Range: bytes=65536-` 返回 206 全量 →
+   **服务端流式本身完全正常**。
+3. `adb shell ls -la /sdcard/Download | grep -c u0_a821` = **0**；`find /sdcard -iname '*.progress'`
+   为空、无半截文件 → **手机侧一个字节都没写进磁盘**（这是"打开/创建文件就失败"的指纹）。
+4. `dumpsys package com.phonehub`：`targetSdk=36`、`WRITE_EXTERNAL_STORAGE granted=true`，
+   但 `appops LEGACY_STORAGE: ignore`、清单无 `requestLegacyExternalStorage`
+   → **Android 10 上强制 Scoped Storage**。
+
+### 真因
+接收路径把目录写死为 `Environment.getExternalStoragePublicDirectory(DIRECTORY_DOWNLOADS)`
+（`/sdcard/Download`）并用**裸 File** 写 → Android 10 + targetSdk36 下抛 **EACCES** →
+接收端一创建文件就失败、立刻断开连接 → 桌面端只来得及把第一块 **65536 字节**写进 socket
+→ 于是「电脑端显示传了 64KB、手机一直卡『已暂停』、手机磁盘零残留」。
+旁证：应用其它写公共目录的地方（截图 `saveBitmapToGallery`、文件管理下载 `mainactivity:3332`）
+**早就改用 MediaStore 了**（注释写着"兼容 Android 10+ Scoped Storage"），只有接收路径漏了。
+
+### 修复（已编译 0 警告 0 错误 / 装机 Success / commit 59a4a66 已推 master）
+- `connectionmanager.kt` 新增 `resolveWritableReceiveDir()` + `isDirWritable()`：**写探针实测**
+  （不靠权限声明猜），顺序 公共 Download（能写才用）→ 应用专属外部目录 → 内部目录；
+  `init()` 与 `startReceiveFile` 都走它，且每次接收重测（防权限变化后卡死）。
+- 零字节失败时 Toast 报真实原因（不再静默显示成「已暂停」）；完成后 Toast 带保存路径。
+- **实测验证**：装机启动后应用自动建出 `/sdcard/Android/data/com.phonehub/files/Download`
+  （22:43）——反证公共 Download 的写探针确实失败、兜底目录确实可写。
+
+### 诊断基建（重要，之前没日志就是这么来的）
+- 荣耀/华为 EMUI **会吞掉第三方 App 的 Logcat**（本次 logcat 里连一条 `PhoneHub` tag 都没有），
+  `Log.i` 等于白写。以后排查只认：手机 `PHlog.txt`（`LogUtil.connI/connW`，本轮已补到接收路径
+  与 `send_file_head`）、桌面 `~/PhoneHub/log_desktop.txt`。
+- 桌面 `logger('phonehub')` 之前只有 console handler，`pythonw` 下无人可见 → 本轮补了
+  `log_desktop.txt` 轮转文件 handler，生成器异常也改为落盘。
+  **注意：桌面端需重启一次才会生成该日志文件。**
+
+---
+
+## 接收文件改为写入系统 Download + 权限问题答疑（2026-09-13 22:55 · 只追加）
+
+用户要求：接收的文件**必须落在系统 Download 文件夹**，并问「手机版需要内部存储权限吗？为什么不申请」。
+
+### 结论：不需要、也申请不到
+- `WRITE_EXTERNAL_STORAGE` 清单里**已声明且已授权**，但 targetSdk=36 在 Android 10 强制
+  Scoped Storage → 对「直接写公共目录」**已经失效**，申请/授权了也写不进去。
+- `MANAGE_EXTERNAL_STORAGE`（所有文件访问）是 **Android 11(API 30)** 才引入的权限。
+  用户机器是 **Android 10(API 29)**，系统里**根本没有这个开关**，清单声明了也是空转。
+- 正确通道是 **MediaStore**：官方、**零权限**、写入的文件所有文件管理器可见。
+
+### 实现（commit `f30f1cb`，`connectionmanager.kt` + `mainactivity.kt`）
+1. `publishToPublicDownload(src, displayName)`：接收完成后发布到系统 Download。
+   - API 29+：`MediaStore.Downloads.EXTERNAL_CONTENT_URI` insert（`RELATIVE_PATH=Download`、
+     `IS_PENDING=1`）→ `openOutputStream` 写入 → `IS_PENDING=0`；失败则 `delete` 掉半截条目。
+   - API < 29：直接复制到 `Environment.getExternalStoragePublicDirectory(DOWNLOADS)`（自动防重名）。
+   - 返回**系统最终文件名**（重名时 MediaStore 会改名，需回查 DISPLAY_NAME）；失败返回 null。
+2. 接收**仍先落「可写的暂存目录」**——保留既有断点续传/Range/`.progress` 逻辑不动；
+   发布成功后删除暂存副本与 `.progress`，**不长期占两份空间**；发布失败则保留暂存副本不丢数据。
+3. `isPublicDownloadDir()`：暂存目录本身就是公共 Download（API<29 或已授全文件访问）时跳过发布，避免自我拷贝。
+4. `findPublicDownloadUri(fileName)`：传输历史「打开」在暂存目录找不到时，按 DISPLAY_NAME 从
+   MediaStore 找回再打开（否则发布完必然报「文件不存在」）。
+5. 完成 Toast 改为「已保存到 Download: <文件名>」。
+
+### 验证
+`assembleDebug` **0 警告 0 错误**；装机 Success；启动正常（pid 5307）无新崩溃。
+顺带核对：logcat 里 09:46 那条文件管理页崩溃（`refreshPcDrives` lambda 越界）在当前代码已不存在。
+
+### 遗留
+手机上此前收到的旧文件在旧暂存目录，不会自动搬到 Download（需要的话手动移或重收一次）。
+
+---
+
+## 路线图 P1 启动：5423 鉴权 + 《优化.md》核验（2026-09-13 23:45 · 只追加）
+
+### 先说一个坑：《优化.md》有相当一部分已经过时
+开始按路线图做 P1 时，我逐条对着**当前代码**核验，结果 #2/#4/#5/#6/#8/#9/#23 **全都已经修好了**：
+- #2 5435 鉴权 —— 已有（`connection_manager.py` 里有 `[AUTH FAIL] 5435音频`）。
+- #4 `/upload` —— 已经是 `cv2.imdecode(np.frombuffer(...), IMREAD_COLOR)` 一步解码。
+- #6 录制收尾 —— 已经是「先毫秒级释放视频，ffmpeg 合音轨丢后台线程」。
+- #8 桌面退出 —— `stop_server()` 已收尾 + `_drain_finalizers()`。
+- #9 节拍器 —— 已是「未录制 50ms 慢轮询 + 录制中按槽位精确等待」。
+- #5 路径穿越 —— 已有 `os.path.basename(new_name)` 清洗。
+- #23 MediaProjection 假持久化 —— 已删除。
+=> **教训：优化项动手前必须对着当前代码核验，不能照文档直接改。**
+`路线图.md` 的 P1 已改写成核验后的真实状态（✅/⬜ 逐条）。
+
+### 本轮完成 P1-1：5423 投屏服务全路由鉴权（commit `fffb0bf`）
+原状：`/upload /stream /frame.jpg /output/<f> /remote_tap /remote_swipe /record/*` 全无校验，
+且 `host=0.0.0.0` —— 局域网内任何设备可实时看手机屏幕、注入点击、下载录像。
+
+实现：
+- `mirror_server.py` 新增 `get_secret_token()`：读 `desktop/settings.json` 的 `secret_token`
+  （**与主服务同一令牌**，按 mtime 缓存，不每请求读盘）+ `@app.before_request` 校验。
+- 凭据三种来源：`Authorization: Bearer`（手机/桌面本地调用）、`?token=`（浏览器首次打开）、
+  `ph_mirror` 同源 Cookie（`@app.after_request` 在凭据有效时种下）。
+  **这个 Cookie 是省事关键**：`/live` 页面内部的 `/stream`、`/audio_stream`、`/output`
+  子请求是 `<img>`/`fetch` 发的、带不了请求头，靠 Cookie 自动带上，**页面 HTML 一行不用改**。
+- `/live` 与 `/` 未带凭据时返回**中文提示页**（不是 JSON），指引加 `?token=`。
+- 调用方全部补凭据：`connection_manager`（/status、/pc_audio_listen）、`live_window`
+  （/stream、/audio_stream、/status×3、`_post_async` 覆盖 /remote_* 与 /record/*）、
+  `screen_mirror`（/status、/record/*、打开 /live 时带 token）、
+  手机 `phonemirrorservice.kt` 5 处（upload / mode / audio_start / audio / stop）。
+
+验证（我自己跑的）：`py_compile` 全过；起 5499 测试实例后 curl：
+无凭据 401、Bearer 200、`?token=` 200 且下发 `Set-Cookie`、Cookie 200、错误令牌 401、
+/live 无凭据返回提示页 —— **全部符合预期**。`assembleDebug` **0 警告 0 错误**；装机 Success。
+
+### 使用变化（务必转达）
+浏览器看手机屏幕要改成 `http://<PC-IP>:5423/live?token=<令牌>` 打开**一次**（之后 Cookie 生效）；
+桌面端「浏览器打开 /live」按钮已自动带上令牌，不用手输。**桌面端需重启 PhoneHub 生效。**
+
+### P1 剩余（按价值排序）
+1. **轮询→推送**（500ms 状态 / 16ms 帧 / 30ms 音频各自独立 HTTP）—— 延迟、耗电、流量的最大单项。
+2. `pageCache` LRU；主线程位图解码下放（会卡 UI）。
+3. WakeLock 策略（保活服务 10 分钟循环重持）。
+4. 默认 token 随机化 —— **需手机端与桌面端同时换令牌（等于重新配对）**，等用户确认再动。
+
+---
+
+## LiveMap 测试项目：手机端独立打包 + 装机（2026-09-13 23:55 · 只追加）
+
+用户澄清：**「只打包这部分的测试代码，不要合并进主工程代码」**。
+所以路线图第一部分（LiveMap）的手机端没有并入 PhoneHub，而是做成**独立 Gradle 工程**。
+
+### 成果（commit `69bab66`）
+`cs_apps/LiveMap/android/` = 完整独立 Android 工程，包名 `com.phonehub.livemap`
+（与 `com.phonehub` 共存，互不干扰）：
+- `settings.gradle.kts` / `build.gradle.kts` / `gradle.properties`（AGP 8.5.2 + Kotlin 1.9.23，
+  与主工程同版本以便复用本机缓存）
+- `app/build.gradle.kts`：compileSdk 36 / minSdk 24 / targetSdk 36，**零第三方依赖**
+- Manifest：定位权限 + `FOREGROUND_SERVICE_LOCATION`，service 声明 `foregroundServiceType="location"`
+- `LiveLocationPusher.kt`：前台定位服务，GPS+网络双源；2s 取点、位移<10m 不发（10s 心跳）；
+  断网写本地缓存、恢复后**按序**补发；状态通过 companion `@Volatile` 暴露给界面轮询
+- `MainActivity.kt`：控制台（填 IP/端口、起停、每秒刷新：成功/失败/待补发/最近定位与速度/最后错误）
+
+### 一个必须记下的坑：本机没有外网
+第一次构建加了 `androidx.core:core-ktx:1.12.0`（只为用 NotificationCompat），
+`--offline` 直接失败：
+```
+Cannot resolve androidx.lifecycle:lifecycle-runtime:2.3.1  (core 1.12 的传递依赖)
+No cached version available for offline mode
+```
+实测 `curl https://repo1.maven.org/...` 返回 **404（无外网）**，而 Gradle 缓存里只有
+lifecycle 2.6.1/2.7.0（主工程用 2.7.0）。
+=> **改法：彻底去掉 androidx，用平台 `Notification.Builder`（API26+ 分支建渠道）**，
+于是零依赖、`--offline` 一次通过。以后开新工程：只能复用已有缓存，别引入新依赖。
+
+### 验证
+- `assembleDebug --offline` → **BUILD SUCCESSFUL，0 警告 0 错误**（APK 812KB）
+- `adb install -r` → Success，包名 `com.phonehub.livemap`
+- 界面启动无崩溃；前台服务与通知（id 9101 / channel `livemap_push`）正常
+- **真机端到端打通**：手机服务推点 → 电脑端 `map_server.py` 收到真实 GPS 点
+  `{"lat":36.70459,"lon":119.165365,"spd":0.89,"bat":97,"acc":30.0→17.9→17.5}`
+  （精度逐步收敛，说明是真的在定位，不是缓存的陈旧点）
+- 测完已 `force-stop`，没留后台常驻。（注意：`am start/stop-service` 会被
+  `android:exported="false"` 挡住，只能 `am force-stop <pkg>`）
+
+### 使用方式
+1. 电脑：`python cs_apps/LiveMap/pc/map_server.py 5678`，浏览器开 `http://127.0.0.1:5678/`
+2. 手机：桌面 LiveMap 图标 → 填电脑 IP（本机是 192.168.3.9）与 5678 → 「开始共享位置」
+3. 界面每秒刷新状态；地图上会画出轨迹 polyline 与当前点（气泡含速度/电量/精度）
+
+### 仍未做（路线图 M2/M3，等用户发话）
+并入 PhoneHub 主 app（路线图页开关）、历史轨迹回放、地理围栏、多点同屏。
+
+================================================================
+## 执行 AI 回填（2026-09-13 23:5x）— 本轮用户报的 5 个问题
+
+### ① 投屏连接 401 —— 根因找到并修好
+- 证据：手机 PHlog.txt 连续出现「正在连接 192.168.3.9:5423 … 连接失败: HTTP 401」。
+- 根因：mainactivity.probeMirrorServer() 探活 GET /status **没带 Authorization 头**。
+  5423 在上一轮 P1-1 加了全路由鉴权，phonemirrorservice 的 5 个请求都补了令牌，
+  唯独这个「连接」按钮的探活漏了 —— 它的 401 与真正的推流无关。
+- 修复：补 Bearer 令牌。注意 58627 主通道的令牌与 5423 是同一个。
+
+### ② 手机端软件内「取消」无效、通知里取消有效
+- 根因：renderPendingFileReceive() 把 cancelFileBtn **改绑**成「只移除通知」，
+  而点「开始下载」后这个绑定不会还原 → 下载中途在软件里点取消什么都不做；
+  通知里的取消走 FileTransferReceiver → cancelTransfer()，所以正常。
+- 修复：新增 cancelFileTransferFromUi()，软件内按钮与待确认态共用；
+  sendTransferControl() 的 file_id 补上 pendingFileTransfer（待确认阶段取消也能通知 PC）。
+
+### ③ 剪贴板实时推送
+- 监听回调原来按「时间戳更新就推」，会把电脑同步回来的内容原样推回去（回环）：
+  setClipboardContent 写入的内容时间戳必然更新。改为 **内容变了才推**。
+- 新增 checkClipboardNow()，MainActivity.onResume 调用：用户在别的应用复制、
+  回到本应用时补推（Android 10+ 后台读剪贴板会被拒，监听可能漏）。
+
+### ④ 仅音频不自动弹窗 + 窗口显示「PC 服务未连接」
+- 不弹窗根因：_active_client 只在**收到画面帧**时才设置，仅音频没有帧 → 
+  /status 的 active_client 恒为 None → 桌面页的自动开窗条件 (client != "无") 永不成立。
+  （audio_start 里虽有 _open_live_window()，但只覆盖 mode=1 且窗口被关过就不再弹。）
+- 修复：mirror_server 新增 _note_client()，/start、/audio_start(任意模式)、/audio、/mode、首帧到达
+  都记为一次会话并开窗；/status 新增 session 字段；/stop 清空。
+  桌面页自动开窗条件改为 (client != "无") or session。
+- 令牌：弹窗子进程改为通过环境变量 PHONEHUB_MIRROR_TOKEN / PORT 传递，
+  live_window 优先用环境变量 —— 两边各自读 settings.json 会因缓存不一致导致 /stream 被 401 拒
+  （表现就是「PC 服务未连接」）。同时未连接时在状态栏显示具体原因（如 HTTP 401）。
+- 顺带：用户手动关窗后本轮投屏内不再自动重弹（_live_suppressed），之前会一直弹回来。
+
+### ⑤ 通知「打开应用并投屏」的模式处理
+- 按用户口径：仅当当前是「仅音频」时才切成音视频；当前是仅画面或音视频都保持不变
+  （之前是不等于音视频就一律改成音视频，会把仅画面也改掉）。
+- 顺序：打开 App → 改模式 → 延迟 700ms → 才开始投屏（让目标 App 先到前台）。
+
+### 验证
+- py_compile 全过；起 5499 实例冒烟：audio_start(mode=1) → session=True / client=127.0.0.1 /
+  Popen 被调用且带令牌+端口 → /audio 保持 session → /stop 清空 → mode=0 同样开窗 → 占位帧 200。
+- live_window 读环境变量令牌 OK。
+- assembleDebug BUILD SUCCESSFUL（4m19s）；adb install -r 到 192.168.3.60 **Success**。
+- commit `06a6e83`（已推 `69bab66..cc62117`）；桌面端改动需**重启 PhoneHub 桌面程序**生效。
+
+### 补记：误提交大文件已清理
+`git add -A app/src desktop` 把 `desktop/output/` 下 19 个 .pcm（最大 177MB）带进提交，
+被 GitHub 以 GH001 拒绝（>100MB）。已：`.gitignore` 增加 `desktop/output/`、
+回滚重做提交、把并发会话的 LiveMap 提交拣回。现在 `master` 里 pcm 数为 0，推送已成功。
+**教训：本仓库 `git add` 目录前先确认没有录制产物/构建产物；`desktop/output/` 现在已忽略。**
+
+---
+
+## 备注：本轮提交未推远端（2026-09-14 00:12 · 只追加）
+
+用户指示「不用 push 了」。此前已在跑的后台推送任务回执：
+```
+! [remote rejected] master -> master (pre-receive hook declined)
+error: failed to push some refs to 'https://github.com/duyuzhendyz/PhoneHub.git'
+```
+即**远端 pre-receive 钩子拒绝了本次推送**，所以 `5cb35a9`（LiveMap 地图页改离线自绘）
+**只存在于本地**，未同步到 GitHub。之前 `fffb0bf`（5423 鉴权）与 `69bab66`（LiveMap 独立工程）
+是推送成功的；这次是被远端钩子挡回，需要时再手动 push。
+
+本地待推：5cb35a9 一个 commit。
+另发现仓库里有个未跟踪目录 `.workbuddy-ai/`（未加入版本控制）。
+
+---
+
+## LiveMap 地图跑偏修复（2026-09-14 00:3x）
+
+### 现象
+地图偏到大洋洲/底图与轨迹错位。
+
+### 根因（两步定位）
+1. **底图坐标系错**：腾讯瓦片（rt{0-3}.map.gtimg.com）的网格与 Leaflet 默认 Web 墨卡托不对齐。实测标准 XYZ「106,59」（山东潍坊，必是陆地）：
+   - 腾讯 1714B（疑似海洋 → 网格偏移）
+   - 高德 3104B（陆地 → 对齐）
+2. **坐标系不统一**：手机 GPS 是 WGS84，国内瓦片（高德/腾讯）是 GCJ-02 加密坐标，不转换会错位。
+
+### 修复（map_server.py）
+- 底图改为 **高德瓦片** `webrd01.is.autonavi.com/appmaptile?style=7`（对齐标准 XYZ，无需 key，z6/z7 实测稳定）
+- 前端加 **WGS84 → GCJ-02 转换** `toGCJ()`（含 outOfChina 保护），轨迹 polyline / 起点 / 当前点 / fitBounds 全部先转换再绘
+
+### 验证
+- SYNTAX OK，服务已重启在 5678，页面含高德瓦片 + toGCJ
+- track 数据流正常（重启后新点陆续回来）
+
+### 遗留
+- 高德/腾讯瓦片都需外网；若断网仍黑 → 换回 map_server.bak.py 自绘版
+- 可选的 WGS84 客户化已后置，先确保能看
+---
+
+## LiveMap 定位不准修复（2026-09-14 01:05）
+
+### 现象
+手机 GPS 位置不准、轨迹在地图上不贴合。
+
+### 根因
+LiveLocationPusher 把 GPS 和 NETWORK 两个源混在一个 listener，且 bestKnown()/推送都按「谁 time 新用谁」。
+但 GPS 的时间是卫星解算时钟、网络定位是系统时钟，两者不可比。一旦网络定位（精度几百米~几公里）的
+time 恰好新，就会覆盖精确的 GPS 点 → 位置乱跳、看起来"不准确"。
+
+### 修复（LiveLocationPusher.kt）
+- GPS / NETWORK 分开监听，各存最近一帧（gpsFix / netFix）
+- 新增 pickBest()：**精度优先**（acc 越小越准），且丢弃 30s 以上旧帧
+- bestKnown() 也改为精度优先（GPS lastKnown 与 NETWORK lastKnown 并列比 acc）
+- 删除冗余 bothListener
+
+### 验证
+- BUILD SUCCESSFUL in 1m9s（offline），0 错误
+- 已安装 192.168.3.60:5555，lastUpdateTime=2026-09-14 01:04:55
+- 需真机实测：静止时 GPS 应稳定在 acc 5~15m，不再被网络定位拉跑

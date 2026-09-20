@@ -1,7 +1,7 @@
 import os
 import json
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
-                               QMessageBox, QFileDialog)
+                               QMessageBox, QFileDialog, QApplication)
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
 from styles import get_theme, set_theme, apply_dark_title_bar, _c, dark_msg_box
@@ -118,25 +118,14 @@ class SettingsPage(QWidget):
         token_row = QHBoxLayout()
         token_row.addWidget(BodyLabel("连接令牌:"))
         self.paw_token_input = LineEdit()
-        # 从 settings.json 加载实际 token，默认值统一取 ConnectionManager 常量（单一数据源）
-        _token = self.settings_data.get("paw_token", self.manager.DEFAULT_SECRET_TOKEN)
-        self.paw_token_input.setText(_token)
+        # 令牌只有一个权威来源：ConnectionManager（读 desktop/settings.json 的 secret_token）。
+        # 旧版这里读的是 paw_token 这个已废弃的副本键，会出现"界面显示 A、实际用 B"。
+        self.paw_token_input.setText(self.manager.secret_token or self.manager.DEFAULT_SECRET_TOKEN)
         self.paw_token_input.setEchoMode(LineEdit.Password)
         self.paw_token_input.setMinimumWidth(200)
         token_row.addWidget(self.paw_token_input)
         token_row.addStretch()
         conn_layout.addLayout(token_row)
-
-        paw_url_row = QHBoxLayout()
-        paw_url_row.addWidget(BodyLabel("Cloudflare 隧道:"))
-        self.paw_url_input = LineEdit()
-        _paw_url = self.settings_data.get("paw_url", "")
-        self.paw_url_input.setText(_paw_url)
-        self.paw_url_input.setPlaceholderText("https://xxx.trycloudflare.com")
-        self.paw_url_input.setMinimumWidth(300)
-        paw_url_row.addWidget(self.paw_url_input)
-        paw_url_row.addStretch()
-        conn_layout.addLayout(paw_url_row)
 
         self.auto_start_cb = CheckBox("开机自动启动")
         conn_layout.addWidget(self.auto_start_cb)
@@ -146,6 +135,44 @@ class SettingsPage(QWidget):
         conn_layout.addWidget(self.save_conn_btn)
 
         scroll_layout.addWidget(conn_card)
+
+        # ===== 公网地址（Cloudflare 隧道）=====
+        tunnel_card = CardWidget()
+        tl = QVBoxLayout(tunnel_card)
+        tl.setContentsMargins(16, 16, 16, 16)
+        tl.setSpacing(10)
+
+        tl.addWidget(SubtitleLabel("公网地址（Cloudflare 隧道）"))
+        tunnel_desc = BodyLabel(
+            "由你自己填写电脑当前的公网地址（例如 https://xxx.trycloudflare.com），填好点下方\n"
+            "「保存连接设置」保存。本程序不会去任何地方自动获取地址。\n"
+            "访问规则：<公网地址>/<端口>/  →  本机该端口，所以手机端填「公网地址」即可，端口由 App 拼接。\n"
+            "主服务（58627）与电脑声音（4598 + 音频 4599）都能走隧道；投屏（5423）仍限局域网。"
+        )
+        tunnel_desc.setWordWrap(True)
+        tl.addWidget(tunnel_desc)
+
+        tunnel_url_row = QHBoxLayout()
+        tunnel_url_row.addWidget(BodyLabel("公网地址:"))
+        self.tunnel_url_input = LineEdit()
+        self.tunnel_url_input.setText(self.manager.get_tunnel_url())
+        self.tunnel_url_input.setPlaceholderText("https://xxx.trycloudflare.com")
+        self.tunnel_url_input.setMinimumWidth(320)
+        tunnel_url_row.addWidget(self.tunnel_url_input, 1)
+        tl.addLayout(tunnel_url_row)
+
+        self.tunnel_effective = BodyLabel("手机端实际访问：--")
+        tl.addWidget(self.tunnel_effective)
+
+        self.tunnel_copy_btn = PushButton("复制公网地址")
+        self.tunnel_copy_btn.setFixedHeight(36)
+        tl.addWidget(self.tunnel_copy_btn)
+
+        scroll_layout.addWidget(tunnel_card)
+
+        self.tunnel_copy_btn.clicked.connect(self._copy_tunnel_url)
+        self.tunnel_url_input.textChanged.connect(self._update_effective_tunnel)
+        self._update_effective_tunnel()
 
         # ===== 手机端设置 =====
         phone_card = CardWidget()
@@ -277,6 +304,28 @@ class SettingsPage(QWidget):
                       f"已切换到{theme_name} Fluent Design 主题。\n"
                       f"部分页面可能需要重新打开才能完全应用。")
 
+    # ==================== 公网地址（Cloudflare 隧道）====================
+
+    def _update_effective_tunnel(self):
+        """显示手机端真正要访问的地址（隧道根 + 本机端口）。"""
+        root = self.tunnel_url_input.text().strip().rstrip("/")
+        if root:
+            self.tunnel_effective.setText(f"手机端实际访问：{root}/{self.manager.port}/")
+        else:
+            self.tunnel_effective.setText("手机端实际访问：--")
+
+    def _copy_tunnel_url(self):
+        """只是把你填的地址复制到剪贴板，便于粘到手机端；不做任何获取。"""
+        url = self.tunnel_url_input.text().strip()
+        if not url:
+            InfoBar.warning("没有地址", "请先在上面填写公网地址。",
+                            parent=self, duration=3000, position=InfoBarPosition.TOP)
+            return
+        QApplication.clipboard().setText(url)
+        self.manager.set_tunnel_url(url)
+        InfoBar.success("已复制", url, parent=self,
+                        duration=3000, position=InfoBarPosition.TOP)
+
     def _save_conn_settings(self):
         try:
             port_text = self.port_input.text().strip()
@@ -289,9 +338,11 @@ class SettingsPage(QWidget):
             paw_token = self.paw_token_input.text().strip()
             if paw_token:
                 self.manager.secret_token = paw_token
-                self.settings_data["paw_token"] = paw_token
-            # 同步到 ConnectionManager 实际读取的配置缓存
+            # 令牌只存一处（desktop/settings.json 的 secret_token），不再另存 paw_token 副本，
+            # 避免两个键不同步导致"界面显示 A、实际用 B"。
             self.manager._save_settings_cache(secret_token=paw_token or None)
+            # 隧道地址：由「刷新公网地址」自动填入，也可以手动粘贴
+            self.manager.set_tunnel_url(self.tunnel_url_input.text())
             self.settings_data["auto_start"] = self.auto_start_cb.isChecked()
             self.settings_data["auto_sync"] = self.auto_sync_cb.isChecked()
             self.settings_data["auto_open"] = self.auto_open_cb.isChecked()

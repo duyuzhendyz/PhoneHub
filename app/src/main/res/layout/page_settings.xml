@@ -30,7 +30,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="PAW 云端中转"
+                android:text="Cloudflare 隧道（异地访问）"
                 android:textColor="#ffffff"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -39,7 +39,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="PAW 服务器地址"
+                android:text="公网地址（自己填写；端口由 App 拼接）"
                 android:textColor="#b0b0b0"
                 android:textSize="12sp"
                 android:layout_marginBottom="4dp" />
@@ -82,7 +82,7 @@
                 android:id="@+id/btnSavePaw"
                 android:layout_width="match_parent"
                 android:layout_height="40dp"
-                android:text="保存 PAW 设置" />
+                android:text="保存隧道设置" />
         </LinearLayout>
 
         <LinearLayout

@@ -18,11 +18,16 @@
     -webkit-user-select:none;user-select:none}
   input{-webkit-user-select:auto;user-select:auto}             /* 输入框仍可正常选中/输入 */
   button:focus,button:active,canvas:focus,canvas:active{outline:none;-webkit-tap-highlight-color:transparent}
-  #app{position:fixed;inset:0;display:flex;flex-direction:column}
+  /* ⚠️ 内置浏览器是 QtWebEngine 5.15.2 → Chromium 83，以下新语法**不可用**，必须写老写法：
+       · `inset:0`            → Chrome 87+ ；写了等于没写，#app 不铺满视口 → 大片空白
+       · flex 的 `gap`        → Chrome 84+ ；写了间距失效
+     用 top/right/bottom/left 和「相邻兄弟 margin」代替，手机端 WebView 也一样正常。 */
+  #app{position:fixed;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column}
   #bar{background:var(--panel);border-bottom:1px solid var(--line);padding:6px 10px;flex:0 0 auto}
-  .row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .row{display:flex;align-items:center;flex-wrap:wrap}
+  .row > * + *{margin-left:6px}
   .row + .row{margin-top:5px}
-  .title{font-weight:600;color:var(--ok);margin-right:6px;font-size:14px}
+  .title{font-weight:600;color:var(--ok);font-size:14px}
   button{background:#23272e;color:var(--fg);border:1px solid var(--line);border-radius:6px;
     padding:5px 10px;font-size:12.5px;cursor:pointer;white-space:nowrap}
   button:hover{background:#2c313a}
@@ -37,13 +42,15 @@
   canvas{display:block;width:100%;height:100%;background:#0b0d0f;cursor:grab;
     touch-action:none;-webkit-tap-highlight-color:transparent}
   canvas.drag{cursor:grabbing}
-  #zoomBtns{position:absolute;right:10px;bottom:14px;display:flex;flex-direction:column;gap:6px}
+  #zoomBtns{position:absolute;right:10px;bottom:14px;display:flex;flex-direction:column}
   #zoomBtns button{width:34px;height:34px;padding:0;font-size:18px;background:#23272ee6}
+  #zoomBtns button + button{margin-top:6px}     /* 代替 flex gap（Chrome 83 不支持） */
   #legend{position:absolute;left:10px;bottom:14px;background:#0f1113d9;border:1px solid var(--line);
     border-radius:8px;padding:6px 9px;font-size:11.5px;color:var(--dim);line-height:1.9}
   #legend i{display:inline-block;width:16px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px}
-  #empty{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+  #empty{position:absolute;top:0;right:0;bottom:0;left:0;display:none;align-items:center;justify-content:center;
     text-align:center;color:var(--dim);font-size:14px;pointer-events:none;padding:20px}
+  #customBox > * + *{margin-left:4px}           /* 代替 flex gap（Chrome 83 不支持） */
   #tip{position:absolute;display:none;background:#0f1113f2;border:1px solid var(--line);
     border-radius:8px;padding:8px 10px;font-size:12px;max-width:260px;pointer-events:none;
     box-shadow:0 4px 18px #0009;z-index:5}
@@ -61,7 +68,7 @@
       <button data-range="yesterday" class="rng">昨天</button>
       <button data-range="7d" class="rng">最近7天</button>
       <button id="customBtn">自定义</button>
-      <span id="customBox" style="display:none;gap:4px;align-items:center">
+      <span id="customBox" style="display:none;align-items:center">
         <input id="dt1" type="datetime-local"><span>→</span><input id="dt2" type="datetime-local">
         <button id="goCustom">查询</button>
       </span>

@@ -4181,7 +4181,6 @@
     <public type="layout" name="page_files" id="0x7f0b0075" />
     <public type="layout" name="page_full_keyboard" id="0x7f0b0076" />
     <public type="layout" name="page_home" id="0x7f0b0077" />
-    <public type="layout" name="page_location" id="0x7f0b0078" />
     <public type="layout" name="page_notifications" id="0x7f0b0079" />
     <public type="layout" name="page_pc_process" id="0x7f0b007a" />
     <public type="layout" name="page_power" id="0x7f0b007b" />

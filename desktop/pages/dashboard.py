@@ -194,7 +194,7 @@ class DashboardPage(QWidget):
             self.conn_status_label.setText("已连接")
             self.conn_status_label.setStyleSheet(f"color:{c['success']};font-weight:500;")
             self.conn_dot.setConnected(True)
-            names = {"wifi": "WiFi 直连", "paw": "PAW 中转", "adb": "USB 数据线"}
+            names = {"wifi": "WiFi 直连", "cloudflare": "Cloudflare 隧道", "adb": "USB 数据线"}
             self.channel_label.setText(names.get(channel, channel))
         else:
             self.conn_status_label.setText("未连接")

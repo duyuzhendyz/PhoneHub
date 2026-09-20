@@ -198,7 +198,7 @@ class PushWebPage(QWidget):
                                        "文字已发送到手机（文字互传），请查看手机的文字互传页面。")
                 except Exception as e:
                     self._show_message(QMessageBox.Warning, "失败", str(e))
-        elif ch == "wifi":
+        elif self.manager.is_http_channel(ch):
             if is_url:
                 # URL: 通过 open_url action 让手机打开
                 url = self._normalize_url(text)
@@ -218,7 +218,7 @@ class PushWebPage(QWidget):
                 except Exception as e:
                     self._show_message(QMessageBox.Warning, "失败", str(e))
         else:
-            self._show_message(QMessageBox.Warning, "未连接", "请先连接手机 (ADB 或 WiFi)。")
+            self._show_message(QMessageBox.Warning, "未连接", "请先连接手机（ADB / WiFi / Cloudflare 隧道）。")
         self.send_input.clear()
 
     def _on_command_received(self, msg_data):

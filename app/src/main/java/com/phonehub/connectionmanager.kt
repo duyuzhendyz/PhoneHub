@@ -78,6 +78,9 @@ object ConnectionManager {
     // 重连参数
     private const val RECONNECT_FAIL_THRESHOLD = 3
     private const val ACK_TIMEOUT_MS = 10000L
+    /** /api/poll 连续失败多少次即判定电脑端已关闭/掉线（把连接状态改回「未连接」）。
+     *  失败退避为 1s/2s/3s…，3 次约 6 秒即可识别，恢复后又自动变回已连接。 */
+    private const val POLL_FAIL_DISCONNECT = 3
 
     // 剪贴板历史与收藏上限
     private const val CLIPBOARD_HISTORY_MAX = 500
@@ -109,22 +112,64 @@ object ConnectionManager {
             .apply()
     }
 
+    /**
+     * 把令牌写入统一存储键（KEY_PAW_TOKEN）。
+     * 直连页 / 隧道页都是同一个 secretToken，所以只保留这一份，避免多处副本不同步。
+     */
+    private fun persistSecretToken(token: String) {
+        if (token.isBlank()) return
+        secretToken = token
+        val ctx = context ?: return
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_PAW_TOKEN, token)
+            .apply()
+    }
+
+    /**
+     * 把「隧道地址」根拼上本机端口，得到真正可用的 base：
+     *   <隧道地址>/<端口>   →  反代转发到本机 <端口>
+     * 若用户已经粘了带端口结尾的地址，就不再重复拼接。
+     */
+    private fun pawBaseWithPort(): String {
+        val root = pawRoot()
+        if (root.isEmpty()) return ""
+        if (root.substringAfterLast('/') == connectPort.toString()) return root
+        return "$root/$connectPort"
+    }
+
+    /** 用户填的隧道根地址（不带末尾斜杠），如 https://xxx.trycloudflare.com */
+    private fun pawRoot(): String = pawUrl.trim().trimEnd('/')
+
+    /** 当前生效的隧道 base = <隧道根>/<端口>（地址已带该端口结尾则不重复拼）。 */
+    private fun pawBase(): String = pawBaseWithPort()
+
     private fun loadPawConfig() {
         val ctx = context ?: return
         val prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        // 从 SharedPreferences 加载 secretToken，无缓存时使用默认值
-        secretToken = prefs.getString(KEY_PAW_TOKEN, DEFAULT_SECRET_TOKEN) ?: DEFAULT_SECRET_TOKEN
-        // 清理旧的 paw_token 和 cached_token 缓存
         val editor = prefs.edit()
-        if (prefs.contains("paw_token")) {
-            editor.remove("paw_token")
-            Log.i(TAG, "已清理旧的 paw_token 缓存")
+
+        // 兼容旧版本：早期隧道配置分散在 cached_paw_url / cached_paw_token 里（UI 写，
+        // 本类读不到），现在统一为 KEY_PAW_URL / KEY_PAW_TOKEN。首次启动迁移一次。
+        if (!prefs.contains(KEY_PAW_URL)) {
+            prefs.getString("cached_paw_url", null)?.takeIf { it.isNotBlank() }
+                ?.let { editor.putString(KEY_PAW_URL, it) }
         }
-        // 清理旧的 cached_token（用户之前手动输入的值可能与新默认 token 不匹配）
-        val cachedToken = prefs.getString("cached_token", "")
-        if (!cachedToken.isNullOrEmpty() && cachedToken != DEFAULT_SECRET_TOKEN) {
-            editor.remove("cached_token")
-            Log.i(TAG, "已清理旧的 cached_token 缓存: $cachedToken")
+        if (!prefs.contains(KEY_PAW_TOKEN)) {
+            prefs.getString("cached_paw_token", null)?.takeIf { it.isNotBlank() }
+                ?.let { editor.putString(KEY_PAW_TOKEN, it) }
+        }
+
+        // 读取（迁移后的）配置。
+        // 注意两个曾经的 bug：
+        //  1) 旧版读完 KEY_PAW_TOKEN 后又把它 remove 掉（当成"旧缓存"清理），而它正是存储键本身，
+        //     导致自定义 token 只能活一个进程，再启动就回落默认值 → 认证 403 且没有提示；
+        //  2) 旧版从不回读 KEY_PAW_URL，重启后 pawUrl 变空字符串 → PAW 通道地址为空。
+        pawUrl = prefs.getString(KEY_PAW_URL, DEFAULT_PAW_URL) ?: DEFAULT_PAW_URL
+        secretToken = prefs.getString(KEY_PAW_TOKEN, DEFAULT_SECRET_TOKEN) ?: DEFAULT_SECRET_TOKEN
+
+        // 清掉历史遗留键，避免以后又读出旧值
+        for (legacy in listOf("cached_paw_url", "cached_paw_token", "cached_token")) {
+            if (prefs.contains(legacy)) editor.remove(legacy)
         }
         editor.apply()
     }
@@ -722,7 +767,9 @@ object ConnectionManager {
     fun connect(ip: String = DEFAULT_IP, port: Int = DEFAULT_PORT, token: String = DEFAULT_SECRET_TOKEN) {
         userConnectedIntent = true
         lastConnectFailReason = null
-        secretToken = token
+        // 持久化令牌（统一键 paw_token）：否则用户在连接页输入的自定义 token 只活在内存里，
+        // 重启后回落默认值，直连/隧道都会 403。
+        persistSecretToken(token)
         _connectionState.value = ConnectionState.CONNECTING
         _connectionMessage.value = "正在连接..."
         Log.i(TAG, "connect() called with ip=$ip, port=$port, adbAvailable=${isAdbAvailable()}")
@@ -834,7 +881,9 @@ object ConnectionManager {
                 if (!userConnectedIntent) continue
                 val adb = isAdbAvailable()
                 val cur = _currentChannel.value
-                if (adb && cur != ChannelType.ADB) {
+                // PAW（Cloudflare 隧道）是用户手动选择的异地通道，不能被 ADB 自动抢走：
+                // 同一局域网下 adb 往往可用，但改道后请求会打到 127.0.0.1，异地直接失效。
+                if (adb && cur != ChannelType.ADB && cur != ChannelType.PAW) {
                     switchChannelImmediate(ChannelType.ADB)
                 } else if (!adb && cur == ChannelType.ADB) {
                     downgradeFromAdb()
@@ -958,6 +1007,16 @@ object ConnectionManager {
                 } catch (e: Exception) {
                     failCount++
                     Log.w(TAG, "轮询异常: ${e.message}, failCount=$failCount")
+                }
+                // 连续失败达到阈值 → 判定电脑端已关闭/掉线，把状态改回「未连接」。
+                // （原来失败只计数、从不改状态，电脑端退出后手机一直显示「已连接」。）
+                // 电脑端恢复后，下一轮轮询成功会在此分支之后自动置回 CONNECTED。
+                if (failCount >= POLL_FAIL_DISCONNECT &&
+                    _connectionState.value != ConnectionState.DISCONNECTED
+                ) {
+                    LogUtil.connI("连续 $failCount 次轮询失败，判定电脑端已断开")
+                    _connectionState.value = ConnectionState.DISCONNECTED
+                    _connectionMessage.value = "未连接（电脑端无响应）"
                 }
                 // 锁屏/Doze 模式下网络受限，失败时退避等待再重试，而不是直接退出
                 if (failCount >= 5) {
@@ -1169,12 +1228,19 @@ object ConnectionManager {
                 }
             }
             "get_active_notifications" -> {
-                // 功能10：电脑端请求获取手机当前所有活动通知
-                NotificationListener.instance?.reportAllActiveNotifications()
+                // 功能10：电脑端请求获取手机当前所有活动通知。
+                // 电脑端点了「刷新」却还没授予通知监听权限 → 直接把手机跳到系统授权页，
+                // 否则用户只会看到"刷不出通知"，不知道差在哪一步。
+                if (isNotificationListenerEnabled()) {
+                    NotificationListener.instance?.reportAllActiveNotifications()
+                } else {
+                    Log.i(TAG, "通知监听权限未开启 → 跳转系统授权页")
+                    context?.let { openNotificationSettings(it) }
+                }
             }
             "request_notif_permission" -> {
-                // 不再自动处理：通知权限由用户在手机端通知页手动点击按钮开启
-                Log.i(TAG, "收到 request_notif_permission，忽略（需用户手动开启）")
+                // 电脑端明确要求授权 → 同样跳转系统授权页（用户要求：直接跳过去）
+                context?.let { openNotificationSettings(it) }
             }
             "cancel_notification" -> {
                 // 功能10：电脑端删除手机上的通知
@@ -1474,19 +1540,76 @@ object ConnectionManager {
         }
     }
 
+    /**
+     * 测试用户手填的公网地址是否可用。
+     *
+     * 地址完全由用户填写，本类**不做任何自动获取/自动改写**：只在必要时补上端口段
+     * （用户那侧是「本地端口代理」，`<隧道地址>/<端口>/<路径>` 才会转发到本机该端口；
+     * 若用户已经填了以该端口结尾的完整地址，则原样使用）。
+     */
     private suspend fun testPawConnection(): Boolean {
+        lastConnectFailReason = null
+        if (pawUrl.isBlank()) {
+            lastConnectFailReason = "未填写公网地址"
+            return false
+        }
+        val code = probePawStatus(pawBaseWithPort())
+        return when (code) {
+            200 -> true
+            403 -> {
+                lastConnectFailReason = "令牌不匹配（HTTP 403）—— 手机与电脑端 token 要一致"
+                false
+            }
+            // 反代会把 403 改写成 404，所以 404 既可能是地址错、也可能是 token 不一致
+            404 -> {
+                lastConnectFailReason = "地址或令牌不对（HTTP 404）—— 地址可能填错/已失效，或 token 不一致"
+                false
+            }
+            -1 -> {
+                lastConnectFailReason = "连不上（网络不通或地址不对）"
+                false
+            }
+            else -> {
+                lastConnectFailReason = "电脑端返回 HTTP $code"
+                false
+            }
+        }
+    }
+
+    /**
+     * 探测一次隧道 `/api/status`，返回：
+     *   200 = 真的打到了电脑端服务；403 = 路由对但令牌不对；404 = 路由/地址不对；-1 = 连不上。
+     *
+     * 两个坑必须处理（实测于用户那侧的「本地端口代理」）：
+     *  1) 它会把后端的 403 改写成 404，所以"令牌不对"看起来也像 404；
+     *  2) 路径不对时它返回 **200 + 一个 HTML「无法访问」页**，纯看状态码会被当成成功。
+     * 所以 200 必须再确认响应体是真正的 API JSON，否则按"路由不对"处理。
+     */
+    private fun probePawStatus(base: String): Int {
+        var conn: HttpURLConnection? = null
         return try {
-            val conn = URL("$pawUrl/api/status").openConnection() as HttpURLConnection
+            conn = URL("$base/api/status").openConnection() as HttpURLConnection
             conn.requestMethod = "GET"
             conn.setRequestProperty("Authorization", "Bearer $secretToken")
+            // 必须带 X-Channel：桌面端用它与「adb reverse 的 127.0.0.1」区分隧道请求
+            // （两者 remote_addr 都是 127.0.0.1，桌面端有 adb 设备时会误判成 USB 通道）
+            conn.setRequestProperty("X-Channel", "cloudflare")
             conn.readTimeout = 5000
             conn.connectTimeout = 5000
-            val ok = conn.responseCode == 200
-            conn.disconnect()
-            ok
+            val code = conn.responseCode
+            if (code != 200) {
+                code
+            } else {
+                val body = try {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } catch (_: Exception) { "" }
+                if (body.contains("\"status\"")) 200 else 404   // 200 但不是真服务 → 当作走错路由
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "PAW connection test failed: ${e.message}", e)
-            false
+            Log.e(TAG, "PAW probe failed ($base): ${e.message}", e)
+            -1
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
@@ -2660,9 +2783,11 @@ object ConnectionManager {
                 }
 
                 when (_currentChannel.value) {
-                    ChannelType.ADB -> sendFileWifi(fileId, file, fileSize)  // ADB 反向转发走相同 HTTP 接口
-                    ChannelType.WIFI -> sendFileWifi(fileId, file, fileSize)
-                    // ChannelType.PAW -> sendFilePaw(fileId, file, fileSize)  // 【禁止删除】PAW 文件发送
+                    // ADB / WiFi / Cloudflare 现在都走同一套流式 HTTP 接口（/api/upload_file），
+                    // 只有 base 地址不同（见 uploadStreamInternal → getBaseUrl()）。
+                    // 旧版 PAW 分支被注释掉，落到 else -> {} 静默丢弃文件（电脑端一直等上传）。
+                    ChannelType.ADB, ChannelType.WIFI, ChannelType.PAW ->
+                        sendFileWifi(fileId, file, fileSize)
                     else -> {}
                 }
             } catch (e: Exception) {
@@ -2754,8 +2879,9 @@ object ConnectionManager {
                 }
 
                 when (_currentChannel.value) {
-                    ChannelType.ADB -> sendFileWifiFromUri(fileId, uri, fileName, fileSize)
-                    ChannelType.WIFI -> sendFileWifiFromUri(fileId, uri, fileName, fileSize)
+                    // 同 sendFile：Cloudflare 通道也走同一套流式上传
+                    ChannelType.ADB, ChannelType.WIFI, ChannelType.PAW ->
+                        sendFileWifiFromUri(fileId, uri, fileName, fileSize)
                     else -> {}
                 }
             } catch (e: Exception) {
@@ -2783,9 +2909,9 @@ object ConnectionManager {
         inputStream: java.io.InputStream,
         resumeOffset: Long
     ) {
-        val ip = pcIp ?: DEFAULT_IP
-        val base = if (_currentChannel.value == ChannelType.ADB)
-            "http://127.0.0.1:$connectPort" else "http://$ip:$connectPort"
+        // 统一用 getBaseUrl()：ADB→127.0.0.1、WiFi→电脑IP、Cloudflare→隧道地址。
+        // 旧写法只特判了 ADB，Cloudflare 会误用局域网 IP（异地不可达）。
+        val base = getBaseUrl()
         Log.i(TAG, "uploadStreamInternal: 开始上传 $fileId, size=$fileSize, base=$base, offset=$resumeOffset")
         _transferCompleted.value = false
         var conn: HttpURLConnection? = null
@@ -3025,9 +3151,9 @@ object ConnectionManager {
                     if (outFile.exists()) outFile.delete()
                 }
 
-                val ip = pcIp ?: DEFAULT_IP
-                val base = if (_currentChannel.value == ChannelType.ADB)
-                    "http://127.0.0.1:$connectPort" else "http://$ip:$connectPort"
+                // 同 uploadStreamInternal：统一走 getBaseUrl()，
+                // 否则 Cloudflare 通道会去连局域网 IP（异地取不到文件）。
+                val base = getBaseUrl()
                 val url = URL("$base/api/download_file/$fileId")
                 Log.i(TAG, "startReceiveFile: 开始下载 $url, offset=$resumeOffset")
                 LogUtil.connI("PC→手机 接收开始: $fileName($fileSize B) → ${dir.absolutePath}, offset=$resumeOffset")
@@ -4422,7 +4548,7 @@ object ConnectionManager {
     }
 
     /**
-     * 批量补传本地缓存的位置点（用于离线期间产生的位置，由 LocationService 上传按钮触发）。
+     * 批量补传本地缓存的位置点（用于离线期间产生的位置，由 TrackService 的补传逻辑触发）。
      * @param arr JSONArray，元素为 {lat,lon,timestamp,uploaded}
      */
     fun uploadLocationBatch(arr: org.json.JSONArray) {
@@ -4863,8 +4989,10 @@ object ConnectionManager {
     private fun getBaseUrl(): String {
         return when (_currentChannel.value) {
             ChannelType.ADB -> "http://127.0.0.1:$connectPort"
-            // PAW 现为 Cloudflare 隧道：手机直连该公网地址，即可访问电脑全部 /api/*
-            ChannelType.PAW -> pawUrl.trimEnd('/')
+            // PAW = Cloudflare 隧道。注意电脑那侧是「本地端口代理」：
+            //   <隧道地址>/<端口>/<路径> → 本机 <端口>/<路径>
+            // 所以 base 必须带上端口（<隧道地址>/<端口>），见 pawBase()。
+            ChannelType.PAW -> pawBase()
             else -> "http://${pcIp ?: DEFAULT_IP}:$connectPort"
         }
     }
@@ -4878,7 +5006,13 @@ object ConnectionManager {
      *   - LAN/WiFi 直连：http://<电脑IP>:4598/
      *   - PAW 隧道：隧道只转发 58627，音频页不可达（本地收听特性，远端无意义）
      */
-    fun getPcAudioWebUrl(): String {
+    fun getPcAudioWebUrl(): String? {
+        // 隧道访问：用户那侧是「本地端口代理」，任意端口都能按 <隧道地址>/<端口>/ 访问，
+        // 所以音频网页就是 <隧道根>/4598/（页面里的 WebSocket 会自己拼 /4599/audio）。
+        if (_currentChannel.value == ChannelType.PAW) {
+            val root = pawRoot()
+            return if (root.isEmpty()) null else "$root/$AUDIO_HTTP_PORT/"
+        }
         return try {
             val u = java.net.URL(getBaseUrl())
             "${u.protocol}://${u.host}:$AUDIO_HTTP_PORT/"
@@ -4954,164 +5088,190 @@ object ConnectionManager {
 
     // ============================== PC 文件浏览 ==============================
 
+    // ==================== PC 端文件访问：走常驻 FTP（5430）====================
+    //
+    // 以前走 58627 的 /api/pc_files 等接口，两个硬伤：
+    //   ① 请求体是**手拼 JSON 字符串**（"{\"path\":\"...\"}"），路径里出现引号或特殊字符就废，
+    //      电脑端直接解析失败 → 界面永远停在"正在加载"；
+    //   ② 依赖手机↔电脑那条自定义通道 + 电脑端那套接口。
+    // 现在统一改用 PC 上**常驻的 pyftpdlib**（F:\python_code\super_island\file_share\ftp_server.pyw）：
+    // 协议标准、能直接拉大文件，也不用电脑端配合改任何东西。
+    private const val FTP_PORT = 5430
+    private const val FTP_USER = "duyuzhen"
+    private const val FTP_PASS = "1q2w3e4r5t6y7u8i9o0p"
+
+    /**
+     * FTP 目标主机：优先当前 PC 地址；ADB(adb reverse) 通道下 pcIp 会是 127.0.0.1，
+     * 而 FTP 走不了 reverse 转发，这种情况退回缓存的局域网 IP（FTP 只在局域网可用）。
+     */
+    private fun ftpHost(): String {
+        val p = pcIp
+        if (!p.isNullOrBlank() && p != "127.0.0.1" && p != "localhost") return p
+        val cached = getCachedIp()
+        if (!cached.isNullOrBlank()) return cached
+        return DEFAULT_IP
+    }
+
+    /** Windows 路径 → FTP 路径："C:\\Windows\\x" → "/C:/Windows/x"（服务端虚拟根用带冒号的盘符） */
+    private fun toFtpPath(winPath: String): String {
+        val p = winPath.trim().replace('\\', '/')
+        if (p.isEmpty()) return "/"
+        val withSlash = if (p.startsWith("/")) p else "/$p"
+        return withSlash.replace("//", "/")
+    }
+
+    /** 开一条 FTP 连接跑一段逻辑，用完即关（LAN 握手很快，不做连接池） */
+    private fun <T> withFtp(block: (FtpClient) -> T): T {
+        val c = FtpClient(ftpHost(), FTP_PORT, FTP_USER, FTP_PASS)
+        try {
+            c.connect()
+            return block(c)
+        } finally {
+            c.closeQuietly()
+        }
+    }
+
+    /** 下载 PC 文件写进 out（供手机保存到 Download 目录）。 */
+    fun ftpDownload(path: String, out: java.io.OutputStream): Long =
+        withFtp { it.retrieve(toFtpPath(path), out) }
+
+    /** 列磁盘：FTP 虚拟根 "/" 就是各盘符。FTP 拿不到容量，total/free 记 0（界面按 0 不显示容量）。 */
     fun fetchPcDrives(callback: (List<PcDriveInfo>) -> Unit) {
         scope.launch {
-            try {
-                val baseUrl = getBaseUrl()
-                val response = client?.get("$baseUrl/api/pc_drives") {
-                }
-                if (response?.status == HttpStatusCode.OK) {
-                    val body = response.bodyAsText()
-                    val json = Json.parseToJsonElement(body).jsonObject
-                    val drivesArr = json["drives"]?.jsonArray ?: emptyList()
-                    val drives = drivesArr.map { d ->
-                        val obj = d.jsonObject
-                        PcDriveInfo(
-                            name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "",
-                            label = obj["label"]?.jsonPrimitive?.contentOrNull ?: "",
-                            total = obj["total"]?.jsonPrimitive?.longOrNull ?: 0L,
-                            used = obj["used"]?.jsonPrimitive?.longOrNull ?: 0L,
-                            free = obj["free"]?.jsonPrimitive?.longOrNull ?: 0L
-                        )
+            val drives = withContext(Dispatchers.IO) {
+                try {
+                    withFtp { c ->
+                        c.list("/")
+                            .filter { it.isDir }
+                            .map { e ->
+                                val letter = e.name.trim().trimEnd(':')
+                                PcDriveInfo(
+                                    name = "$letter:\\", label = "FTP",
+                                    total = 0L, used = 0L, free = 0L
+                                )
+                            }
                     }
-                    withContext(Dispatchers.Main) { callback(drives) }
+                } catch (e: Exception) {
+                    Log.e(TAG, "FTP 列磁盘失败", e)
+                    emptyList()
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "fetchPcDrives failed", e)
             }
+            withContext(Dispatchers.Main) { callback(drives) }
         }
     }
 
     fun fetchPcFiles(path: String, callback: (List<PcFileInfo>, String) -> Unit) {
         scope.launch {
-            try {
-                val baseUrl = getBaseUrl()
-                val response = client?.post("$baseUrl/api/pc_files") {
-                    contentType(ContentType.Application.Json)
-                    setBody("{\"path\":\"${path.replace("\\", "\\\\")}\"}")
-                }
-                if (response?.status == HttpStatusCode.OK) {
-                    val body = response.bodyAsText()
-                    val json = Json.parseToJsonElement(body).jsonObject
-                    val filesArr = json["files"]?.jsonArray ?: emptyList()
-                    val files = filesArr.map { f ->
-                        val obj = f.jsonObject
-                        PcFileInfo(
-                            name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "",
-                            isDir = obj["is_dir"]?.jsonPrimitive?.booleanOrNull ?: false,
-                            size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L,
-                            modified = obj["modified"]?.jsonPrimitive?.longOrNull ?: 0L
-                        )
+            val files = withContext(Dispatchers.IO) {
+                try {
+                    withFtp { c ->
+                        c.list(toFtpPath(path)).map { e ->
+                            PcFileInfo(
+                                name = e.name, isDir = e.isDir,
+                                size = e.size, modified = e.modified
+                            )
+                        }
                     }
-                    withContext(Dispatchers.Main) { callback(files, path) }
+                } catch (e: Exception) {
+                    Log.e(TAG, "FTP 列目录失败: $path", e)
+                    emptyList()
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "fetchPcFiles failed", e)
             }
+            withContext(Dispatchers.Main) { callback(files, path) }
         }
     }
 
-    // W1: 电脑文件操作（删除/重命名/复制/属性）
+    // W1: 电脑文件操作（属性/删除/重命名/复制）—— 同样全部改走 FTP
     fun pcFileInfo(path: String, callback: (Map<String, String>?) -> Unit) {
         scope.launch {
-            try {
-                val baseUrl = getBaseUrl()
-                val response = client?.post("$baseUrl/api/pc_file_info") {
-                    contentType(ContentType.Application.Json)
-                    setBody("{\"path\":\"${path.replace("\\", "\\\\")}\"}")
+            val map = withContext(Dispatchers.IO) {
+                try {
+                    withFtp { c ->
+                        val e = c.stat(toFtpPath(path)) ?: return@withFtp null
+                        mutableMapOf(
+                            "name" to e.name,
+                            "is_dir" to e.isDir.toString(),
+                            "size" to e.size.toString(),
+                            // 界面按「秒」再乘 1000 格式化，这里统一给秒
+                            "created" to "0",
+                            "modified" to (e.modified / 1000).toString(),
+                            "ext" to e.name.substringAfterLast('.', "")
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "FTP 属性失败: $path", e)
+                    null
                 }
-                if (response?.status == HttpStatusCode.OK) {
-                    val body = response.bodyAsText()
-                    val json = Json.parseToJsonElement(body).jsonObject
-                    val map = mutableMapOf<String, String>()
-                    map["name"] = json["name"]?.jsonPrimitive?.contentOrNull ?: ""
-                    map["is_dir"] = json["is_dir"]?.jsonPrimitive?.booleanOrNull?.toString() ?: "false"
-                    map["size"] = json["size"]?.jsonPrimitive?.longOrNull?.toString() ?: "0"
-                    map["created"] = json["created"]?.jsonPrimitive?.longOrNull?.toString() ?: "0"
-                    map["modified"] = json["modified"]?.jsonPrimitive?.longOrNull?.toString() ?: "0"
-                    map["ext"] = json["ext"]?.jsonPrimitive?.contentOrNull ?: ""
-                    withContext(Dispatchers.Main) { callback(map) }
-                } else {
-                    withContext(Dispatchers.Main) { callback(null) }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "pcFileInfo failed", e)
-                withContext(Dispatchers.Main) { callback(null) }
             }
+            withContext(Dispatchers.Main) { callback(map) }
         }
     }
 
     fun pcFileDelete(path: String, callback: (Boolean, String) -> Unit) {
         scope.launch {
-            try {
-                val baseUrl = getBaseUrl()
-                val response = client?.post("$baseUrl/api/pc_file_delete") {
-                    contentType(ContentType.Application.Json)
-                    setBody("{\"path\":\"${path.replace("\\", "\\\\")}\"}")
+            val r = withContext(Dispatchers.IO) {
+                try {
+                    withFtp { it.delete(toFtpPath(path)) }
+                    Pair(true, "")
+                } catch (e: Exception) {
+                    Log.e(TAG, "FTP 删除失败: $path", e)
+                    Pair(false, e.message ?: "删除失败")
                 }
-                val ok = response?.status == HttpStatusCode.OK
-                var msg = "删除失败"
-                if (!ok && response != null) {
-                    try {
-                        val body = response.bodyAsText()
-                        val json = Json.parseToJsonElement(body).jsonObject
-                        msg = json["error"]?.jsonPrimitive?.contentOrNull ?: msg
-                    } catch (_: Exception) {}
-                }
-                withContext(Dispatchers.Main) { callback(ok, msg) }
-            } catch (e: Exception) {
-                Log.e(TAG, "pcFileDelete failed", e)
-                withContext(Dispatchers.Main) { callback(false, e.message ?: "删除失败") }
             }
+            withContext(Dispatchers.Main) { callback(r.first, r.second) }
         }
     }
 
     fun pcFileRename(path: String, newName: String, callback: (Boolean, String) -> Unit) {
         scope.launch {
-            try {
-                val baseUrl = getBaseUrl()
-                val response = client?.post("$baseUrl/api/pc_file_rename") {
-                    contentType(ContentType.Application.Json)
-                    setBody("{\"path\":\"${path.replace("\\", "\\\\")}\",\"new_name\":\"${newName.replace("\"", "\\\"")}\"}")
+            val r = withContext(Dispatchers.IO) {
+                try {
+                    // FTP 的重命名要给"新路径"，所以拼上原目录
+                    val sep = if (path.contains('\\')) "\\" else "/"
+                    val parent = path.substringBeforeLast(sep, "")
+                    val target = if (parent.isEmpty()) newName else "$parent$sep$newName"
+                    withFtp { it.rename(toFtpPath(path), toFtpPath(target)) }
+                    Pair(true, "")
+                } catch (e: Exception) {
+                    Log.e(TAG, "FTP 重命名失败: $path", e)
+                    Pair(false, e.message ?: "重命名失败")
                 }
-                val ok = response?.status == HttpStatusCode.OK
-                var msg = "重命名失败"
-                if (!ok && response != null) {
-                    try {
-                        val body = response.bodyAsText()
-                        msg = Json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.contentOrNull ?: msg
-                    } catch (_: Exception) {}
-                }
-                withContext(Dispatchers.Main) { callback(ok, msg) }
-            } catch (e: Exception) {
-                Log.e(TAG, "pcFileRename failed", e)
-                withContext(Dispatchers.Main) { callback(false, e.message ?: "重命名失败") }
             }
+            withContext(Dispatchers.Main) { callback(r.first, r.second) }
         }
     }
 
+    /**
+     * 复制：FTP 协议没有服务端复制，这里"下载到手机临时文件再传回去"。
+     * 大文件会慢（等于走了一遍来回），但功能是对的；失败会明确报错。
+     */
     fun pcFileCopy(path: String, destDir: String, callback: (Boolean, String) -> Unit) {
         scope.launch {
-            try {
-                val baseUrl = getBaseUrl()
-                val response = client?.post("$baseUrl/api/pc_file_copy") {
-                    contentType(ContentType.Application.Json)
-                    setBody("{\"path\":\"${path.replace("\\", "\\\\")}\",\"dest_dir\":\"${destDir.replace("\\", "\\\\")}\"}")
+            val r = withContext(Dispatchers.IO) {
+                var tmpFile: java.io.File? = null
+                try {
+                    val name = path.substringAfterLast('\\').substringAfterLast('/')
+                    val cacheDir = context?.cacheDir
+                        ?: return@withContext Pair(false, "没有可用的缓存目录")
+                    val tmp = java.io.File(cacheDir, "ftp_copy_${System.currentTimeMillis()}_$name")
+                    tmpFile = tmp
+                    java.io.FileOutputStream(tmp).use { fos ->
+                        withFtp { it.retrieve(toFtpPath(path), fos) }
+                    }
+                    val sep = if (destDir.contains('\\')) "\\" else "/"
+                    val target = destDir.trimEnd('\\', '/') + sep + name
+                    java.io.FileInputStream(tmp).use { fis ->
+                        withFtp { it.store(toFtpPath(target), fis) }
+                    }
+                    Pair(true, "复制成功")
+                } catch (e: Exception) {
+                    Log.e(TAG, "FTP 复制失败: $path", e)
+                    Pair(false, e.message ?: "复制失败")
+                } finally {
+                    try { tmpFile?.delete() } catch (_: Exception) {}
                 }
-                val ok = response?.status == HttpStatusCode.OK
-                var errMsg = "复制失败"
-                if (!ok && response != null) {
-                    try {
-                        val body = response.bodyAsText()
-                        errMsg = Json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.contentOrNull ?: errMsg
-                    } catch (_: Exception) {}
-                }
-                val finalMsg = if (ok) "复制成功" else errMsg
-                withContext(Dispatchers.Main) { callback(ok, finalMsg) }
-            } catch (e: Exception) {
-                Log.e(TAG, "pcFileCopy failed", e)
-                withContext(Dispatchers.Main) { callback(false, e.message ?: "复制失败") }
             }
+            withContext(Dispatchers.Main) { callback(r.first, r.second) }
         }
     }
 
@@ -5173,6 +5333,9 @@ object ConnectionManager {
         // 取消正在进行的自动连接，防止其失败后覆盖隧道的 CONNECTED 状态
         connectJob?.cancel()
         connectJob = scope.launch {
+            // 记下当前通道：隧道失败时若原本还有可用通道，要恢复成"已连接"，
+            // 否则状态会永久停在 CONNECTING（旧逻辑只在 currentChannel == NONE 时才改回未连接）。
+            val prevChannel = _currentChannel.value
             _connectionState.value = ConnectionState.CONNECTING
             _connectionMessage.value = "正在通过 Cloudflare 隧道连接..."
             Log.i(TAG, "connectPaw() called")
@@ -5180,9 +5343,15 @@ object ConnectionManager {
                 _connectionMessage.value = "Cloudflare 隧道连接成功"
                 startChannel(ChannelType.PAW)
             } else {
-                _connectionMessage.value = "隧道连接失败，请检查地址与电脑端隧道是否在线"
-                if (isActive && _currentChannel.value == ChannelType.NONE) {
+                val reason = lastConnectFailReason ?: "未知错误"
+                showToast("Cloudflare 隧道连接失败：$reason")
+                if (isActive && prevChannel != ChannelType.NONE) {
+                    _connectionState.value = ConnectionState.CONNECTED
+                    _connectionMessage.value =
+                        "已连接 - ${channelName(prevChannel)}（隧道失败：$reason）"
+                } else if (isActive) {
                     _connectionState.value = ConnectionState.DISCONNECTED
+                    _connectionMessage.value = "隧道连接失败：$reason"
                 }
             }
         }

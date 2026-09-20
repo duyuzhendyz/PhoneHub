@@ -1,5 +1,6 @@
 import sys
 import os
+import threading
 from PyQt5.QtCore import Qt, qInstallMessageHandler  # 使用 qInstallMessageHandler
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -16,12 +17,28 @@ def message_handler(msgtype, msgcontext, msg):
 
 
 def main():
+    import time
+    t_start = time.time()
+
     from PyQt5.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QAction, QInputDialog
     from PyQt5.QtGui import QFont, QIcon
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import Qt, QTimer
 
-    # 必须在导入任何 qfluentwidgets 模块之前创建 QApplication
+    # 必须在导入任何 qfluentwidgets 模块之前创建 QApplication。
+    #
+    # ⚠️ QtWebEngine（「移动路线图」页的内嵌地图）有个硬性要求：**必须在 QApplication
+    #    创建之前**设置 AA_ShareOpenGLContexts（或在此之前 import QtWebEngineWidgets）。
+    #    否则之后再去 import 会直接抛：
+    #      ImportError: QtWebEngineWidgets must be imported or Qt.AA_ShareOpenGLContexts
+    #                   must be set before a QCoreApplication instance is created
+    #    那一句以前被 location_map.py 的 except 静默吞掉，表现为「路线图页永远不显示地图」。
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    # 内嵌地图只是 2D canvas，用不到 GPU 加速；关掉 GPU 进程能省掉驱动/GPU 初始化那段开销
+    # （Chromium 会因此少起一个子进程，慢机器上差别很明显），也顺手绕开一类"白屏/卡住"问题。
+    # 想用 GPU 就自己设 QTWEBENGINE_CHROMIUM_FLAGS 覆盖，这里不硬覆盖已有值。
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
     app = QApplication(sys.argv)
+    t_app = time.time()
     
     # ⭐ 添加：设置消息过滤器，屏蔽不需要的 Qt 警告输出
     qInstallMessageHandler(message_handler)
@@ -38,6 +55,16 @@ def main():
     from main_window import MainWindow
 
     window = MainWindow()
+    t_win = time.time()
+    # 启动耗时落盘：用户反馈"卡很久才出现界面"时，靠这几行数字定位到底卡在哪一段
+    try:
+        window.manager.log(
+            f"[启动] QApplication {int((t_app - t_start) * 1000)} ms | "
+            f"MainWindow(含全部页面) {int((t_win - t_app) * 1000)} ms | "
+            f"合计 {int((t_win - t_start) * 1000)} ms"
+        )
+    except Exception:
+        pass
     # 启动后不显示主窗口，最小化到托盘
     window.hide()
 
@@ -80,9 +107,23 @@ def main():
     """)
 
     def _show_window():
+        t0 = time.time()
         window.showNormal()
         window.activateWindow()
         window.raise_()
+        t_shown = time.time()
+
+        def _after():
+            # showNormal() 只是"请求显示"，真正绘制要等回到事件循环；
+            # 这段差值能直接暴露"点托盘后卡很久才出界面"的耗时。
+            try:
+                window.manager.log(
+                    f"[启动] 托盘点击→主窗口: showNormal {int((t_shown - t0) * 1000)} ms | "
+                    f"回到事件循环累计 {int((time.time() - t0) * 1000)} ms")
+            except Exception:
+                pass
+
+        QTimer.singleShot(0, _after)
 
     action_show = QAction("显示主窗口", app)
     action_show.triggered.connect(_show_window)
@@ -100,12 +141,75 @@ def main():
 
     tray_menu.addSeparator()
 
+    def _quit_app():
+        """托盘「退出」：停掉后台服务与子窗口，再退事件循环，最后兜底强制结束。
+
+        原来的写法是 `lambda: (window.manager.stop(), app.quit())`：一旦 stop() 里
+        任何一步卡住/抛错，app.quit() 就永远执行不到，表现为"右键退出关不掉程序"。
+        这里逐步 try 隔离 + 加 1.2s 兜底 os._exit，保证一定能退出。
+        """
+        # 1) 先隐藏托盘图标，避免进程结束后任务栏残留幽灵图标
+        try:
+            tray_icon.hide()
+        except Exception:
+            pass
+        # 2) 停投屏服务 + 关掉「手机屏幕」子窗口进程（它是独立进程，否则会残留）
+        try:
+            m = sys.modules.get("mirror_server")   # 只有用过投屏才 import 过，避免无谓加载 cv2
+            if m is not None:
+                m.stop_server()
+        except Exception:
+            pass
+        # 3) 停主服务（Flask / 移动路线图 / 音频网页等）
+        try:
+            window.manager.stop()
+        except Exception:
+            pass
+        # 4) 退出 Qt 事件循环
+        try:
+            app.quit()
+        except Exception:
+            pass
+        # 5) 兜底：1.2s 内没退干净就强制结束进程，确保「退出」一定生效
+        QTimer.singleShot(1200, lambda: os._exit(0))
+
     action_quit = QAction("退出", app)
-    action_quit.triggered.connect(lambda: (window.manager.stop(), app.quit()))
+    action_quit.triggered.connect(_quit_app)
     tray_menu.addAction(action_quit)
 
     tray_icon.setContextMenu(tray_menu)
     tray_icon.show()
+    try:
+        window.manager.log(
+            f"[启动] 托盘图标就绪（程序已可用），总用时 {int((time.time() - t_start) * 1000)} ms")
+    except Exception:
+        pass
+
+    # 启动 3 秒后在后台预热内嵌地图（不占启动关键路径）：
+    # 提前把 QtWebEngine + 地图页拉起来，第一次点「移动路线图」几乎秒开。
+    try:
+        QTimer.singleShot(3000, window.location_map_page.warmup)
+    except Exception:
+        pass
+
+    # 自动拉起「手机→电脑投屏」的接收服务（5423）：手机上一点"开始投屏"，电脑这边已经在听了，
+    # 不用先进投屏页手动点「启动投屏服务」。
+    # 必须放后台线程 + 延迟 2 秒：mirror_server 顶层就 import cv2/numpy（很重），
+    # 不能让它的加载挡住主窗口/托盘出现；start_server_thread() 本身幂等，投屏页再点一次也无害。
+    def _auto_start_mirror_receiver():
+        try:
+            time.sleep(2.0)
+            import mirror_server
+            ok = mirror_server.start_server_thread()
+            window.manager.log(f"[投屏] 开机自动启动接收服务(5423)：{'成功' if ok else '失败'}")
+        except Exception as e:
+            try:
+                window.manager.log(f"[投屏] 自动启动接收服务失败: {type(e).__name__}: {e}")
+            except Exception:
+                pass
+
+    threading.Thread(target=_auto_start_mirror_receiver, daemon=True,
+                     name="auto-mirror-recv").start()
 
     sys.exit(app.exec_())
 

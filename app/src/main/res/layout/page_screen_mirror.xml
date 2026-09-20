@@ -30,11 +30,8 @@
     <TextView android:textSize="13.0sp" android:textColor="#ffb0b0b0" android:id="@+id/mirStatus" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="2.0dip" android:text="未开始" />
     <TextView android:textSize="11.0sp" android:textColor="#ff808080" android:id="@+id/mirFps" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="6.0dip" android:text="" />
 
-    <!-- 开始 / 停止 -->
-    <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="4.0dip">
-        <Button android:textSize="13.0sp" android:id="@+id/mirBtnStart" android:layout_width="0.0dip" android:layout_height="44.0dip" android:layout_weight="1.0" android:layout_marginEnd="4.0dip" android:text="开始投屏" />
-        <Button android:textSize="13.0sp" android:id="@+id/mirBtnStop" android:layout_width="0.0dip" android:layout_height="44.0dip" android:layout_weight="1.0" android:layout_marginStart="4.0dip" android:text="停止投屏" />
-    </LinearLayout>
+    <!-- 投屏开关：一个按钮，默认「启动投屏」，投屏中显示「停止投屏」 -->
+    <Button android:textSize="13.0sp" android:id="@+id/mirBtnStart" android:layout_width="fill_parent" android:layout_height="44.0dip" android:layout_marginBottom="4.0dip" android:text="启动投屏" />
 
     <!-- 无障碍 / 清除授权 / 断开所有 -->
     <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="8.0dip">

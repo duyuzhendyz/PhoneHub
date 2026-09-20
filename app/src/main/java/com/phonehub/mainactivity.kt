@@ -104,6 +104,16 @@ class MainActivity : AppCompatActivity() {
     companion object {
         // 供电脑声音媒体通知的「播放/暂停」按钮回调到当前 Activity
         var instance: MainActivity? = null
+
+        // 系统「开始录制/投屏」授权框上"授权"按钮的坐标（用户实测：1080x2340 屏幕）。
+        // 换机型/分辨率对不上时改这两个数即可；无障碍没授权时根本不会用到它。
+        private const val MIRROR_CONSENT_TAP_X = 792f
+        private const val MIRROR_CONSENT_TAP_Y = 2199f
+        /**
+         * 授权框弹出来需要一点时间，点太早会点空。
+         * 实测 0.1s 太短（系统对话框还没画出来就点了 → 白点一下），改成 1 秒。
+         */
+        private const val MIRROR_CONSENT_TAP_DELAY_MS = 1000L
     }
     private var mirrorImageView: android.widget.ImageView? = null  // save.md 功能7 电脑画面显示
     private var cameraImageView: android.widget.ImageView? = null  // save.md 功能8 电脑摄像头显示
@@ -119,6 +129,7 @@ class MainActivity : AppCompatActivity() {
     private var mirrorPendingIp = ""            // 授权回来后要用的目标地址
     private var mirrorPendingPort = 5423
     private var mirrorUiStatus: TextView? = null
+    private var mirrorUiBtn: android.widget.Button? = null
     private var mirrorUiFps: TextView? = null
 
     private var isMirrorFullscreen = false
@@ -230,7 +241,23 @@ class MainActivity : AppCompatActivity() {
     /** 状态栏文案（页面可能还没创建，判空处理） */
     private fun setMirrorStatus(msg: String) {
         mirrorUiStatus?.text = msg
+        // 开关按钮文案永远跟实际状态走：默认「启动投屏」，服务在跑就显示「停止投屏」
+        val running = try {
+            isMirrorRunningActual()
+        } catch (_: Exception) {
+            mirrorRunning
+        }
+        mirrorUiBtn?.post { mirrorUiBtn?.text = if (running) "停止投屏" else "启动投屏" }
         LogUtil.scrI("[投屏][UI] $msg")
+    }
+
+    /**
+     * 以投屏服务自身的状态为准。界面里的 mirrorRunning 可能不准
+     * （Activity 重建、电脑端下发启动等都可能绕过它）。
+     */
+    private fun isMirrorRunningActual(): Boolean {
+        val svc = PhoneHubMirrorService.instance
+        return if (svc != null) svc.isMirrorRunning() else mirrorRunning
     }
 
     /** 目标电脑 IP 默认值：优先用主工程已知的电脑地址，其次参考工程的默认值 */
@@ -242,8 +269,13 @@ class MainActivity : AppCompatActivity() {
     /** 手机端点「开始投屏」和电脑端下发 mirror_start 都汇到这里 */
     private fun startMirrorFlow(ip: String?, port: Int?) {
         // 互斥（防啸叫）：正在收听电脑声音时拒绝启动投屏——
-        // 投屏内录的是手机扬声器正在放的声音（含电脑声音），再被电脑试听回放就成回路了
-        if (ConnectionManager.isPcAudioWebPlaying() || pcAudioWebView?.parent != null) {
+        // 投屏内录的是手机扬声器正在放的声音（含电脑声音），再被电脑试听回放就成回路了。
+        //
+        // 注意：以前这里还判了 `pcAudioWebView?.parent != null`，那是**致命**的——
+        // 离开电脑声音页时 WebView 会被移进后台容器继续存活（保持连接），parent 从此永远非空，
+        // 于是只要进过一次声音页，投屏就被永久挡住（"明明已经停止收听了还是不能投屏"）。
+        // 正确做法只看"是否真的在播放"。
+        if (ConnectionManager.isPcAudioWebPlaying()) {
             Toast.makeText(this, "正在收听电脑声音，请先停止后再投屏（防止啸叫）", Toast.LENGTH_LONG).show()
             return
         }
@@ -273,10 +305,36 @@ class MainActivity : AppCompatActivity() {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
                 as android.media.projection.MediaProjectionManager
             mirrorConsentLauncher.launch(mpm.createScreenCaptureIntent())
+            // 系统授权框弹出来后，若无障碍已授权就自动点掉它（省一次手点）
+            autoApproveMirrorConsent()
         } catch (e: RuntimeException) {
             LogUtil.scrE("[投屏] 请求屏幕录制授权失败", e)
             setMirrorStatus("请求屏幕录制授权失败: ${e.message}")
         }
+    }
+
+    /**
+     * 自动点掉系统的「开始录制/投屏」授权框。
+     *
+     * 条件：用户已在系统设置里给本应用授予无障碍权限（[PhoneHubAccessibilityService.isEnabled]）。
+     * 已授权 → 等 [MIRROR_CONSENT_TAP_DELAY_MS]（让对话框真正显示出来）→ 无障碍模拟点击授权按钮。
+     * 未授权 → 什么都不做，让用户手点（绝不硬点，免得点到别的东西上）。
+     */
+    private fun autoApproveMirrorConsent() {
+        if (!PhoneHubAccessibilityService.isEnabled(this)) {
+            LogUtil.scrI("[投屏] 无障碍未授权，跳过自动授权，请手动点授权框")
+            return
+        }
+        Handler(Looper.getMainLooper()).postDelayed({
+            val acc = PhoneHubAccessibilityService.instance
+            if (acc == null) {
+                LogUtil.scrW("[投屏] 无障碍已授权但服务还没连上，跳过自动授权")
+            } else {
+                acc.performTap(MIRROR_CONSENT_TAP_X, MIRROR_CONSENT_TAP_Y)
+                LogUtil.scrI("[投屏] 已模拟点击授权按钮 " +
+                    "($MIRROR_CONSENT_TAP_X, $MIRROR_CONSENT_TAP_Y)")
+            }
+        }, MIRROR_CONSENT_TAP_DELAY_MS)
     }
 
     private fun launchMirrorService(ip: String, port: Int) {
@@ -403,30 +461,27 @@ class MainActivity : AppCompatActivity() {
         if (ipInput.text.isBlank()) ipInput.setText("192.168.3.9")
         val cachedPort = prefs.getInt("cached_port", 0)
         if (cachedPort > 0) portInput.setText(cachedPort.toString()) else portInput.setText("58627")
-        val cachedToken = prefs.getString("cached_token", "")
-        if (!cachedToken.isNullOrEmpty()) tokenInput.setText(cachedToken) else tokenInput.setText("541881452418845")
+        // 令牌统一从 ConnectionManager 读（唯一存储键 paw_token），不再另存 cached_token
+        tokenInput.setText(ConnectionManager.getSecretToken())
 
-        // Cloudflare 隧道配置（临时隧道地址每次会变，交给用户手动填写）
-        val cachedPawUrl = prefs.getString("cached_paw_url", "")
-        if (!cachedPawUrl.isNullOrEmpty()) pawUrlInput.setText(cachedPawUrl)
+        // Cloudflare 隧道配置（临时隧道地址每次会变，交给用户手动填写）。
+        // 统一从 ConnectionManager 读取——它负责持久化并做旧键(cached_paw_*)迁移，
+        // 之前这里另存一套 cached_paw_url/cached_paw_token，两边容易不同步。
+        val cachedPawUrl = ConnectionManager.getPawUrl()
+        if (cachedPawUrl.isNotBlank()) pawUrlInput.setText(cachedPawUrl)
         if (pawUrlInput.text.isBlank()) {
             pawUrlInput.setText("")
             pawUrlInput.hint = "例如 https://xxx.trycloudflare.com"
         }
-        val cachedPawToken = prefs.getString("cached_paw_token", "")
-        if (!cachedPawToken.isNullOrEmpty()) pawTokenInput.setText(cachedPawToken)
-        if (pawTokenInput.text.isBlank()) pawTokenInput.setText("541881452418845")
+        pawTokenInput.setText(ConnectionManager.getSecretToken())
 
         // Cloudflare 配置保存按钮
         findViewById<Button>(R.id.savePawBtn)?.setOnClickListener {
             val url = pawUrlInput.text.toString().trim()
             val token = pawTokenInput.text.toString().trim()
             if (url.isNotEmpty() && token.isNotEmpty()) {
+                // setPawConfig 内部已持久化到统一键，这里不再另存 cached_paw_*
                 ConnectionManager.setPawConfig(url, token)
-                prefs.edit()
-                    .putString("cached_paw_url", url)
-                    .putString("cached_paw_token", token)
-                    .apply()
                 Toast.makeText(this, "Cloudflare 隧道设置已保存", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "隧道地址和令牌不能为空", Toast.LENGTH_SHORT).show()
@@ -444,10 +499,6 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             ConnectionManager.setPawConfig(url, token)
-            prefs.edit()
-                .putString("cached_paw_url", url)
-                .putString("cached_paw_token", token)
-                .apply()
             // 显示加载遮罩，隐藏表单
             pawLoadingOverlay.visibility = View.VISIBLE
             findViewById<TextView>(R.id.pawLoadingText).text = "正在通过 Cloudflare 隧道连接..."
@@ -527,6 +578,9 @@ class MainActivity : AppCompatActivity() {
                 onBackPressedDispatcher.onBackPressed()
             }
         })
+
+        // 运行时自动启动轨迹记录：打开 App 即自动尝试连接电脑并上传（除非已运行）
+        autoStartTrackService()
     }
 
     override fun onDestroy() {
@@ -639,9 +693,8 @@ class MainActivity : AppCompatActivity() {
             runtimePermissions.add(android.Manifest.permission.READ_EXTERNAL_STORAGE)
             runtimePermissions.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
-        // 位置信息
-        runtimePermissions.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
-        runtimePermissions.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+        // 位置信息：不在批量请求里申请，改由「移动路线图」自动启动 / 手动开始时单独申请，
+        // 避免与下面的自动启动逻辑重复弹窗（见 autoStartTrackService）
         // 相机、麦克风
         runtimePermissions.add(android.Manifest.permission.CAMERA)
         runtimePermissions.add(android.Manifest.permission.RECORD_AUDIO)
@@ -2139,10 +2192,12 @@ class MainActivity : AppCompatActivity() {
         // 说明
         val note = TextView(this).apply {
             text = "说明：\n" +
-                    "· 定位只用 GPS，不联网也能出经纬度；没网时点存本地，恢复后按时间顺序补传。\n" +
-                    "· 移动 3 秒一次、静止 1 分钟一次；速度连续 2 次>0.5m/s 判移动，连续 3 次<0.3m/s 判静止。\n" +
+                    "· 定位只用 GPS（硬件定位），不联网也能出经纬度；没网时点存本地，恢复后按时间顺序补传。\n" +
+                    "· 移动 2 秒一次、静止 30 秒一次；速度连续 2 次>0.5m/s 判移动，连续 3 次<0.3m/s 判静止。\n" +
                     "· 单段速度>500km/分钟的点判为漂移，直接丢弃。\n" +
-                    "· 与上一个记录点距离 ≤50m 不打点（不落库、不上传）。\n" +
+                    "· 与上一个记录点距离 ≤25m 不打点（不落库、不上传）。\n" +
+                    "· 切后台/进隧道期间系统批量补发的位置会按真实时间补进轨迹，不再出现空白段。\n" +
+                    "· 记录期间持有 WakeLock 让 CPU 不睡，保证后台持续采点。\n" +
                     "· 电脑端只保留最近 7 天，按天整表清理。"
             setTextColor(0xFF808080.toInt())
             textSize = 11f
@@ -2185,11 +2240,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startLocationRecord() {
-        val base = locationBaseEt?.text.toString().trim().trimEnd('/')
-        if (base.isBlank()) {
+        val raw = locationBaseEt?.text.toString().trim()
+        if (raw.isBlank()) {
             Toast.makeText(this, "请先填电脑端地址", Toast.LENGTH_SHORT).show()
             return
         }
+        // 规范化：只填 IP:端口 时自动补 http://，并把规范后的值回填输入框（免得下次又存成没协议的）
+        val base = SyncApi.normalizeBase(raw)
+        locationBaseEt?.setText(base)
         getSharedPreferences(SyncApi.PREF, MODE_PRIVATE).edit()
             .putString(SyncApi.KEY_BASE, base).apply()
         if (androidx.core.content.ContextCompat.checkSelfPermission(
@@ -2210,6 +2268,29 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(it) else startService(it)
         Toast.makeText(this, "开始记录轨迹", Toast.LENGTH_SHORT).show()
         locationUiHandler?.postDelayed({ renderLocationStatus() }, 500)
+    }
+
+    /**
+     * 运行时自动启动轨迹记录：满足「打开 App 即自动连电脑并上传」。
+     * - 已授权定位：直接 startForegroundService 启动 TrackService（其内置每点 + 30s 定时自动上传，
+     *   有网即向电脑端推送，无网本地暂存，恢复后补传），无需手动点「开始记录」。
+     * - 未授权：单独申请定位权限（与批量权限申请解耦，避免重复弹窗），授权后由
+     *   routeMapPermLauncher 回调 doStartLocation() 启动。
+     * 若服务已在运行（如 Activity 重建），直接跳过，不重复启动。
+     */
+    private fun autoStartTrackService() {
+        if (TrackService.running) return
+        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                this, android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            doStartLocation()
+        } else {
+            routeMapPermLauncher.launch(arrayOf(
+                android.Manifest.permission.ACCESS_FINE_LOCATION,
+                android.Manifest.permission.ACCESS_COARSE_LOCATION
+            ))
+        }
     }
 
     // ============================== 移动路线图：查看轨迹 ==============================
@@ -2257,7 +2338,7 @@ class MainActivity : AppCompatActivity() {
         sb.append(if (TrackService.running) "● 记录中" else "○ 已停止").append('\n')
         sb.append("电脑   ").append(locationBaseEt?.text.toString().trim()).append('\n')
         sb.append("模式   ").append(
-            if (TrackService.mode == "move") "移动（3 秒/点）" else "静止（1 分钟/点）"
+            if (TrackService.mode == "move") "移动（2 秒/点）" else "静止（30 秒/点）"
         ).append('\n')
         if (TrackService.lastFixMs > 0) {
             sb.append("定位   ").append("%.6f, %.6f".format(TrackService.lastLat, TrackService.lastLng)).append('\n')
@@ -2612,10 +2693,17 @@ class MainActivity : AppCompatActivity() {
         v.findViewById<Button>(R.id.mirBtnConnect)?.setOnClickListener {
             connectMirrorPc(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull() ?: 5423)
         }
-        v.findViewById<Button>(R.id.mirBtnStart)?.setOnClickListener {
-            startMirrorFlow(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull())
+        // 一个按钮当开关用（原来是"开始投屏/停止投屏"两个并排按钮）
+        mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
+        // 进页面先按实际状态校准一次文案（投屏可能还在跑，或刚从电脑端发起）
+        mirrorUiBtn?.text = if (isMirrorRunningActual()) "停止投屏" else "启动投屏"
+        mirrorUiBtn?.setOnClickListener {
+            if (isMirrorRunningActual()) {
+                stopMirrorFlow()
+            } else {
+                startMirrorFlow(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull())
+            }
         }
-        v.findViewById<Button>(R.id.mirBtnStop)?.setOnClickListener { stopMirrorFlow() }
         v.findViewById<Button>(R.id.mirBtnClearCache)?.setOnClickListener {
             PhoneHubMirrorService.clearHeldProjection()
             Toast.makeText(this, "已清除授权缓存，下次投屏需要重新授权", Toast.LENGTH_SHORT).show()
@@ -2644,6 +2732,10 @@ class MainActivity : AppCompatActivity() {
         // ===== 电脑→手机投屏：自动启动（S7）=====
         // Auto-start PC screen mirroring when page is loaded, removing redundant btnFullscreen button per S7
         status.text = "正在连接电脑画面..."
+        // 光轮询是不够的：电脑端那边的"采集+编码"线程得先开起来，否则 /api/frame 一直返回 204，
+        // 页面就卡在"正在查看电脑画面"却什么都没。这里直接告诉电脑端开始推流
+        // （电脑端 connection_manager 已支持 pc_stream_start 命令，等价于点它界面上那个按钮）。
+        ConnectionManager.sendMediaCommand("pc_stream_start")
         ConnectionManager.startPcFramePolling(controlMode = true)
         mirrorFrame.visibility = View.VISIBLE
         status.text = "已连接 - 正在查看电脑画面..."
@@ -3481,9 +3573,14 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     empty.visibility = View.GONE
                     val displays = drives.map {
-                        val totalGb = it.total / (1024.0 * 1024.0 * 1024.0)
-                        val freeGb = it.free / (1024.0 * 1024.0 * 1024.0)
-                        "${it.name}  [磁盘]\n总计: %.1f GB  可用: %.1f GB".format(totalGb, freeGb)
+                        // 走 FTP 拿不到容量（total=0）时只显示盘符，别显示"总计 0.0 GB"误导人
+                        if (it.total > 0) {
+                            val totalGb = it.total / (1024.0 * 1024.0 * 1024.0)
+                            val freeGb = it.free / (1024.0 * 1024.0 * 1024.0)
+                            "${it.name}  [磁盘]\n总计: %.1f GB  可用: %.1f GB".format(totalGb, freeGb)
+                        } else {
+                            "${it.name}  [磁盘]"
+                        }
                     }
                     list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
                     list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
@@ -3509,7 +3606,9 @@ class MainActivity : AppCompatActivity() {
             val sel = listOf(file)
             val destDir = pcCurPath
 
-            val popup = android.widget.PopupMenu(this, btnOp)
+            // 锚点挂在列表上：btnOp 已经 setVisibility(GONE)，拿一个隐藏控件当锚点
+            // 在部分 ROM 上会让弹窗位置错乱甚至弹不出来
+            val popup = android.widget.PopupMenu(this, list)
             popup.menu.add("打开（下载后自动打开）")
             popup.menu.add("下载")
             popup.menu.add("删除")
@@ -3671,67 +3770,57 @@ class MainActivity : AppCompatActivity() {
     private fun downloadPcFile(filePath: String, fileName: String, openAfter: Boolean = false) {
         Thread {
             try {
-                val baseUrl = ConnectionManager.getBaseUrlPublic()
-                val url = URL("$baseUrl/api/pc_file_download")
-                val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.doOutput = true
-                conn.connectTimeout = 5000
-                conn.readTimeout = 60000
-                val jsonBody = "{\"path\":\"${filePath.replace("\\", "\\\\")}\"}"
-                conn.outputStream.write(jsonBody.toByteArray())
-                conn.outputStream.flush()
-                conn.outputStream.close()
-
-                if (conn.responseCode == 200) {
-                    // 使用 MediaStore 写入 Download 目录（兼容 Android 10+）
-                    val resolver = contentResolver
-                    val values = android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                        put(android.provider.MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                // 走 PC 上常驻的 FTP（5430）直接拉文件 —— 不再用 58627 那套手拼 JSON 的接口，
+                // 那条路只要路径里有特殊字符就会失败，而且下载要经过电脑端接口中转
+                val resolver = contentResolver
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    put(android.provider.MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }
+                val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri == null) {
+                    runOnUiThread {
+                        Toast.makeText(this, "下载失败: 无法创建文件", Toast.LENGTH_SHORT).show()
                     }
-                    val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (uri != null) {
-                        resolver.openOutputStream(uri)?.use { output ->
-                            conn.inputStream.use { input ->
-                                input.copyTo(output)
-                            }
-                        }
+                    return@Thread
+                }
+
+                var saved = false
+                try {
+                    resolver.openOutputStream(uri)?.use { output ->
+                        ConnectionManager.ftpDownload(filePath, output)
+                        saved = true
+                    }
+                } finally {
+                    // 半截文件别留在 Download 里
+                    if (!saved) {
+                        try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                    }
+                }
+
+                if (saved) {
+                    runOnUiThread {
+                        Toast.makeText(this, "已下载到 Download: $fileName", Toast.LENGTH_SHORT).show()
+                    }
+                    if (openAfter) {
                         runOnUiThread {
-                            Toast.makeText(this, "已下载到 Download: $fileName", Toast.LENGTH_SHORT).show()
-                        }
-                        if (openAfter) {
-                            runOnUiThread {
-                                try {
-                                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(uri, resolver.getType(uri))
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    startActivity(intent)
-                                } catch (e: Exception) {
-                                    Toast.makeText(this, "无法打开文件: ${e.message}", Toast.LENGTH_SHORT).show()
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, resolver.getType(uri))
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
+                                startActivity(intent)
+                            } catch (e: Exception) {
+                                Toast.makeText(this, "无法打开文件: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
-                        }
-                    } else {
-                        runOnUiThread {
-                            Toast.makeText(this, "下载失败: 无法创建文件", Toast.LENGTH_SHORT).show()
                         }
                     }
                 } else {
-                    val errorMsg = when (conn.responseCode) {
-                        403 -> "无权限下载（系统保护文件或文件被锁定）"
-                        404 -> "文件不存在"
-                        else -> "HTTP ${conn.responseCode}"
-                    }
                     runOnUiThread {
-                        Toast.makeText(this, "下载失败: $errorMsg", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "下载失败: 无法写入 Download", Toast.LENGTH_SHORT).show()
                     }
                 }
-                conn.disconnect()
             } catch (e: Exception) {
                 runOnUiThread {
                     Toast.makeText(this, "下载失败: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -4036,7 +4125,14 @@ class MainActivity : AppCompatActivity() {
         web.addJavascriptInterface(PcAudioBridge(), "PcAudioBridge")
         web.setBackgroundColor(0xFF1e1e1e.toInt())
         // 打开即加载电脑声音网页（网页内 WebSocket 自动连、AudioContext 自动播放）
-        web.loadUrl(ConnectionManager.getPcAudioWebUrl())
+        // Cloudflare 隧道下音频网页端口（4598）不可达，此时返回 null，明确提示而不是白屏等超时
+        val audioUrl = ConnectionManager.getPcAudioWebUrl()
+        if (audioUrl == null) {
+            Toast.makeText(this, "当前隧道方式不支持电脑声音（根地址直连主端口，无法访问 4598）",
+                Toast.LENGTH_LONG).show()
+        } else {
+            web.loadUrl(audioUrl)
+        }
     }
 
     /** 创建常驻后台容器（置于 mainContainer 之下被遮挡，但 WebView 仍挂载在窗口上继续出声） */
@@ -4071,6 +4167,11 @@ class MainActivity : AppCompatActivity() {
     /** 通知栏「停止播放」→ 手机端停止收听（网页 AudioContext 静音/挂起） */
     fun stopPcAudioListening() {
         pcAudioWebView?.evaluateJavascript("if(window.pcAudioStop)pcAudioStop();") { _ -> }
+        // 互斥标志**直接清掉**，不能只指望网页回调 setPlaying(false)：
+        // 网页没回调（页面被回收/JS 没跑）时 isPcAudioWebPlaying() 会一直 true，
+        // 投屏就被永久挡住。这里兜底，保证"停止收听 = 解除互斥"。
+        ConnectionManager.setPcAudioWebPlaying(false)
+        ConnectionManager.setPcAudioKeepAlive(false)
     }
 
     /** 通知栏「开启播放」→ 手机端恢复收听 */
@@ -4139,12 +4240,10 @@ class MainActivity : AppCompatActivity() {
         val etPawToken = v.findViewById<EditText>(R.id.etPawToken)
         val btnSavePaw = v.findViewById<Button>(R.id.btnSavePaw)
 
-        // 加载已保存的隧道配置
-        val prefs = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
-        prefs.getString("cached_paw_url", "")?.let { etPawUrl.setText(it) }
-        prefs.getString("cached_paw_token", "")?.let { etPawToken.setText(it) }
-        if (etPawUrl.text.isBlank()) etPawUrl.setText("")
-        if (etPawToken.text.isBlank()) etPawToken.setText("541881452418845")
+        // 加载已保存的隧道配置（与开始页共用 ConnectionManager 的同一份存储）
+        val pawUrlNow = ConnectionManager.getPawUrl()
+        if (pawUrlNow.isNotBlank()) etPawUrl.setText(pawUrlNow)
+        etPawToken.setText(ConnectionManager.getSecretToken())
 
         btnSavePaw?.applyDarkTheme(primary = true)
         btnSavePaw?.setOnClickListener {
@@ -4152,10 +4251,6 @@ class MainActivity : AppCompatActivity() {
             val token = etPawToken.text.toString().trim()
             if (url.isNotEmpty() && token.isNotEmpty()) {
                 ConnectionManager.setPawConfig(url, token)
-                prefs.edit()
-                    .putString("cached_paw_url", url)
-                    .putString("cached_paw_token", token)
-                    .apply()
                 Toast.makeText(this, "Cloudflare 隧道设置已保存", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "隧道地址和令牌不能为空", Toast.LENGTH_SHORT).show()
@@ -4248,11 +4343,10 @@ class MainActivity : AppCompatActivity() {
         val port = if (portStr.isNotEmpty()) portStr.toIntOrNull() ?: 58627 else 58627
         val token = tokenInput.text.toString().trim().ifEmpty { "541881452418845" }
 
-        // 保存到 SharedPreferences
+        // 只缓存端口；令牌由 ConnectionManager.connect() 统一持久化到 paw_token
         val prefs = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
         prefs.edit()
             .putInt("cached_port", port)
-            .putString("cached_token", token)
             .apply()
 
         connectBtn.isEnabled = false

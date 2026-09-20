@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont
 from qfluentwidgets import (CardWidget, SubtitleLabel, BodyLabel,
-                            PushButton, PrimaryPushButton,
+                            PushButton, PrimaryPushButton, IconWidget,
                             TextEdit, setFont, FluentIcon as FIF)
 from styles import _c, dark_dialog_style, apply_dark_title_bar
 
@@ -45,13 +45,25 @@ class ReceivePopupWindow(QWidget):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
 
+        # 标题行：图标 + 标题（原来只有一行干巴巴的字，一眼看不出是"收到文件/文字"）
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.icon_label = IconWidget(FIF.DOWNLOAD)
+        head.addWidget(self.icon_label, 0, Qt.AlignVCenter)
         self.title_label = SubtitleLabel()
         setFont(self.title_label, 16, QFont.Bold)
-        layout.addWidget(self.title_label)
+        head.addWidget(self.title_label, 0, Qt.AlignVCenter)
+        head.addStretch(1)
+        layout.addLayout(head)
 
         self.body_label = BodyLabel()
         self.body_label.setWordWrap(True)
-        self.body_label.setStyleSheet("color: #b0b0b0;")
+        # 跟着主题走：以前写死 #b0b0b0，在浅色主题下会灰得看不清
+        try:
+            fg = _c()["text"]
+        except Exception:
+            fg = "#b0b0b0"
+        self.body_label.setStyleSheet(f"color: {fg};")
         layout.addWidget(self.body_label)
 
         # 文字内容预览（仅文字弹窗显示）

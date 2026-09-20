@@ -29,7 +29,10 @@ logger.propagate = False
 console_handler = logging.StreamHandler()
 console_handler.setLevel(logging.INFO)
 
-log_format = logging.Formatter('%(asctime)s - %(message)s')
+# 日志格式：只留时间（时分秒）+ 消息，去掉长日期串，控制台更清爽。
+# 例行高频请求走 DEBUG（见 _QUIET_* 白名单），控制台/文件默认 INFO 级不会显示它们，
+# 于是日志里只剩「关键操作」：进入页面、连接/断开、文件传输、投屏、截图、错误等。
+log_format = logging.Formatter('%(asctime)s  %(message)s', datefmt='%H:%M:%S')
 console_handler.setFormatter(log_format)
 
 if not logger.handlers:
@@ -48,15 +51,19 @@ if not logger.handlers:
 
 
 def _load_settings_from_file():
-    """从配置文件加载设置，返回字典"""
+    """从配置文件加载设置，返回字典（desktop/settings.json，与 mirror_server 同源）"""
     settings_file = os.path.join(os.path.dirname(__file__), "settings.json")
+    data = {}
     if os.path.exists(settings_file):
         try:
             with open(settings_file, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f) or {}
         except Exception:
-            pass
-    return {}
+            data = {}
+    # 令牌只有一个（secret_token）；老的 paw_token 副本从没被读过，顺手清掉。
+    # 注意：paw_url 是用户自己填的公网地址，不要在这里做任何改写/过滤。
+    data.pop("paw_token", None)
+    return data
 
 
 def _save_settings_to_file(settings):
@@ -101,6 +108,17 @@ class ConnectionManager(QObject):
     PROBE_WAIT = 5
     MEDIA_KEY_DELAY = 0.05
     DELAYED_MEDIA_CHECK_DELAY = 0.6
+
+    # 例行/高频请求：只写 DEBUG，不进控制台与日志文件（否则每秒数条把日志刷满）。
+    # 保留在 INFO 的才是「关键操作」：文件传输、连接、截图、投屏、命令等。
+    QUIET_PHONE_ACTIONS = {
+        "获取电脑状态", "合并轮询(status+msg)", "获取消息", "ping",
+        "获取电脑画面帧", "获取电脑摄像头帧",
+        "获取电脑驱动器列表", "下载文件分块", "上传文件分块",
+    }
+    # 电脑→手机方向的高频消息同样降级
+    QUIET_PC_ACTIONS = {"status", "ping", "media_info", "cpu"}
+
     # ==================== 信号定义 ====================
     connection_status_changed = pyqtSignal(bool, str)
     connection_message_changed = pyqtSignal(str)
@@ -241,6 +259,8 @@ class ConnectionManager(QObject):
         # 升降级计数器
         self.upgrade_confirm = {}  # channel -> count
         self.downgrade_fail = {}   # channel -> count
+        # Cloudflare 隧道降级确认计数（从 ADB/WiFi 降到隧道需连续多次，见 _update_phone_connection）
+        self._cf_confirm = 0
         self.transfer_in_progress = False  # 传输期间暂停通道切换
 
         # IP缓存文件
@@ -265,22 +285,32 @@ class ConnectionManager(QObject):
     # ==================== 日志方法 ====================
 
     def log(self, msg):
-        """统一的日志方法"""
+        """统一的日志方法（关键信息/错误，INFO）"""
         logger.info(msg)
 
+    def log_debug(self, msg):
+        """细节/排查用（默认不显示在控制台，需要时把日志级别调到 DEBUG）"""
+        logger.debug(msg)
+
     def log_phone_request(self, action, detail=""):
-        """记录手机请求日志"""
+        """记录手机请求：例行轮询/取帧等高频动作只写 DEBUG，避免刷屏。"""
         msg = f"手机请求 {action}"
         if detail:
             msg += f" - {detail}"
-        logger.info(msg)
+        if action in self.QUIET_PHONE_ACTIONS:
+            logger.debug(msg)
+        else:
+            logger.info(msg)
 
     def log_pc_send(self, action, detail=""):
-        """记录PC发送日志"""
+        """记录电脑发送：高频内部消息只写 DEBUG。"""
         msg = f"电脑发送 {action}"
         if detail:
             msg += f" - {detail}"
-        logger.info(msg)
+        if action in self.QUIET_PC_ACTIONS:
+            logger.debug(msg)
+        else:
+            logger.info(msg)
 
     # ==================== 设置缓存 ====================
 
@@ -288,11 +318,43 @@ class ConnectionManager(QObject):
         """加载并缓存设置文件"""
         self._settings_cache = _load_settings_from_file()
 
-    def _save_settings_cache(self, secret_token=None):
-        """保存设置到缓存和文件"""
+    def _save_settings_cache(self, secret_token=None, paw_url=None):
+        """保存设置到缓存和文件（desktop/settings.json 为唯一权威来源）"""
         if secret_token is not None:
             self._settings_cache["secret_token"] = secret_token
+        if paw_url is not None:
+            self._settings_cache["paw_url"] = paw_url
         _save_settings_to_file(self._settings_cache)
+
+    def get_tunnel_url(self):
+        """当前记录的 Cloudflare 隧道地址（供手机端填写，不是本机监听地址）。"""
+        return (self._settings_cache.get("paw_url") or "").strip()
+
+    def set_tunnel_url(self, url):
+        """记录 Cloudflare 隧道地址（桌面端自己不消费，只作为给用户/手机看的配置）。"""
+        self._settings_cache["paw_url"] = (url or "").strip()
+        _save_settings_to_file(self._settings_cache)
+
+    def is_http_channel(self, channel=None):
+        """当前通道是否走 HTTP 数据通道（WiFi 直连 或 Cloudflare 隧道）。
+
+        WiFi 与 Cloudflare 隧道在协议上是**同一套**：手机轮询 /api/* 拉数据、POST 上传/下载。
+        页面里凡是要判断「能不能做数据操作」的地方都应该用这个判断，别再写 `== "wifi"` ——
+        接入 Cloudflare 通道后，那些分支会全部落到「未连接」，误报「请先连接手机」，
+        甚至因为模态弹窗阻塞事件循环而让界面看起来卡死。
+        """
+        ch = self.current_channel if channel is None else channel
+        return ch in (CHANNEL_WIFI, CHANNEL_CLOUDFLARE)
+
+    def channel_display(self, channel=None):
+        """通道的中文显示名（页面标签统一用它，别再各自拼字符串）。"""
+        ch = self.current_channel if channel is None else channel
+        return {
+            CHANNEL_ADB: "USB 数据线",
+            CHANNEL_WIFI: "WiFi 直连",
+            CHANNEL_CLOUDFLARE: "Cloudflare 隧道",
+            CHANNEL_NONE: "未连接",
+        }.get(ch, str(ch))
 
     def _get_local_ip(self):
         s = None
@@ -365,9 +427,22 @@ class ConnectionManager(QObject):
             phone_channel = request.headers.get('X-Channel', '').lower()
             self.last_phone_seen = time.time()
             if phone_channel == CHANNEL_CLOUDFLARE:
-                if not self.phone_connected or self.current_channel != CHANNEL_CLOUDFLARE:
+                if not self.phone_connected or self.current_channel == CHANNEL_NONE:
+                    # 首次连接：立即建立
+                    self._cf_confirm = 0
                     self._set_channel(CHANNEL_CLOUDFLARE)
+                elif self.current_channel == CHANNEL_CLOUDFLARE:
+                    self._cf_confirm = 0
+                else:
+                    # 从更高优先级通道（ADB/WiFi）降到隧道：连续确认，避免一发带头的请求
+                    # 就把已建立的直连通道顶掉（ADB 升级本来就要连续 3 次确认，降级同理）
+                    self._cf_confirm = getattr(self, '_cf_confirm', 0) + 1
+                    if self._cf_confirm >= self.UPGRADE_CONFIRM_COUNT:
+                        self._cf_confirm = 0
+                        self._set_channel(CHANNEL_CLOUDFLARE)
                 return
+            # 非隧道通道的请求：清掉隧道确认计数
+            self._cf_confirm = 0
             if remote_ip != '127.0.0.1':
                 if self.phone_ip != remote_ip:
                     self.phone_ip = remote_ip
@@ -416,7 +491,7 @@ class ConnectionManager(QObject):
                     try:
                         for m in msgs:
                             _action = m.get('data', {}).get('action', '未知')
-                            self.log(f"[poll] 返回消息: action={_action}")
+                            self.log_debug(f"[poll] 返回消息: action={_action}")
                     except Exception:
                         pass
                 else:
@@ -1170,6 +1245,19 @@ class ConnectionManager(QObject):
     # ==================== 通道管理 ====================
 
     def _set_channel(self, channel):
+        """对外入口：套一层，只在「连接↔断开」真正切换时记一条关键日志。"""
+        was_connected = self.phone_connected
+        old_channel = self.current_channel
+        self._apply_channel(channel)
+        if was_connected != self.phone_connected:
+            names = {CHANNEL_ADB: "USB数据线", CHANNEL_WIFI: "WiFi直连",
+                     CHANNEL_CLOUDFLARE: "Cloudflare隧道"}
+            if self.phone_connected:
+                self.log(f"手机已连接（{names.get(self.current_channel, self.current_channel)}）")
+            else:
+                self.log(f"手机已断开（原通道 {names.get(old_channel, old_channel)}）")
+
+    def _apply_channel(self, channel):
         old = self.current_channel
         # 从未连接变为已连接，直接设置，无需累积确认
         if old == CHANNEL_NONE and channel != CHANNEL_NONE:
@@ -1283,27 +1371,21 @@ class ConnectionManager(QObject):
             time.sleep(self.PROBE_INTERVAL)
 
     def _reconnect(self):
-        """断线重连：重试原方式3次，失败降级"""
-        channel = self.current_channel
-        for _ in range(self.RECONNECT_RETRY):
-            if channel == CHANNEL_ADB and self._check_adb():
-                return True
-            elif channel in (CHANNEL_WIFI, CHANNEL_CLOUDFLARE):
-                # WiFi / Cloudflare 通道无法主动探测手机（手机无回连 HTTP 服务），
-                # 循环内重试无意义，直接进入降级判断，避免一直 return True 导致"已连接"状态卡死
-                break
-            time.sleep(self.RECONNECT_WAIT)
-        # 降级
-        if channel == CHANNEL_ADB:
-            self._set_channel(CHANNEL_WIFI)
-            return True
-        if channel == CHANNEL_WIFI:
-            self._set_channel(CHANNEL_NONE)
+        """手机长时间未向电脑发任何请求 → 判定为断开（手机端软件已关闭 / 掉线）。
+
+        关键修复：不能再以「adb 设备仍在」为由保持连接。手机 App 关掉后，adb 设备
+        照样在列表里（尤其无线 adb），旧的 `if channel == CHANNEL_ADB and self._check_adb(): return True`
+        会让电脑端一直显示「已连接」。手机是否在线，唯一可靠信号是它有没有在发请求
+        （last_phone_seen），所以这里统一按「无请求」判定断开。
+        通道会在手机重新发起请求时由 _update_phone_connection 自动重建。
+        """
+        if not self.phone_connected:
             return False
-        if channel == CHANNEL_CLOUDFLARE:
-            self._set_channel(CHANNEL_NONE)
-            return False
-        self._set_channel(CHANNEL_NONE)
+        idle = int(time.time() - self.last_phone_seen)
+        names = {CHANNEL_ADB: "USB数据线", CHANNEL_WIFI: "WiFi直连",
+                 CHANNEL_CLOUDFLARE: "Cloudflare隧道"}
+        self.log(f"手机已断开（{names.get(self.current_channel, self.current_channel)} · {idle}s 无响应）")
+        self._apply_channel(CHANNEL_NONE)
         return False
 
     # ==================== 启动 ====================
@@ -2299,6 +2381,13 @@ class ConnectionManager(QObject):
             print("推流需要 mss 和 Pillow: pip install mss Pillow")
             self._pc_stream_running = False
             return
+        # 去掉 mss 的 CAPTUREBLT：它每次抓屏前会先隐藏鼠标光标、抓完再显示，
+        # 60fps 连抓就是用户看到的"电脑屏幕里的鼠标一直在闪"。详见 screengrab.py
+        try:
+            import screengrab
+            screengrab.patch_mss_no_captureblt()
+        except Exception:
+            pass
         sct = mss.mss()
         while self._pc_stream_running:
             try:

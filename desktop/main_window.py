@@ -135,6 +135,23 @@ class MainWindow(FluentWindow):
         # 默认选中仪表盘
         self.switchTo(self.dashboard_page)
 
+        # 记录「进入页面」——属于关键操作日志（回看用户都去了哪些界面）。
+        # 放在 switchTo 之后连接，避免启动时把默认页也记一条。
+        try:
+            self.stackedWidget.currentChanged.connect(self._on_page_changed)
+        except Exception:
+            pass
+
+    def _on_page_changed(self, index):
+        """切页时记一条「进入页面：X」"""
+        try:
+            w = self.stackedWidget.widget(index)
+            name = w.objectName() if w is not None else ""
+            if name:
+                self.manager.log(f"进入页面：{name}")
+        except Exception:
+            pass
+
     def _create_status_widget(self):
         """创建导航底部状态栏"""
         self.status_label = BodyLabel("等待连接...")

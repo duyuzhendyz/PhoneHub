@@ -117,11 +117,12 @@ class ScreenMirrorPage(QWidget):
 
         svc_btn_flow = FlowLayout()
         svc_btn_flow.setSpacing(10)
-        self.btn_svc_start = PrimaryPushButton("启动投屏服务")
-        self.btn_svc_stop = PushButton("停止投屏服务")
+        # 一个按钮当开关用：默认"启动投屏服务"，运行中显示"停止投屏服务"
+        # （原来是"启动/停止"两个按钮并排显示，状态看着乱）
+        self.btn_svc = PrimaryPushButton("启动投屏服务")
         self.btn_live_window = PushButton("打开手机屏幕窗口")
         self.btn_live_web = PushButton("浏览器打开 /live")
-        for b in (self.btn_svc_start, self.btn_svc_stop, self.btn_live_window, self.btn_live_web):
+        for b in (self.btn_svc, self.btn_live_window, self.btn_live_web):
             b.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             b.setMinimumHeight(33)
             svc_btn_flow.addWidget(b)
@@ -138,7 +139,7 @@ class ScreenMirrorPage(QWidget):
 
         run_btn_flow = FlowLayout()
         run_btn_flow.setSpacing(10)
-        self.phone_to_pc_btn = PrimaryPushButton("手机投屏到电脑")
+        self.phone_to_pc_btn = PrimaryPushButton("启动手机投屏")
         self.rec_btn = PushButton("● 开始录制")
         self.btn_open_output = PushButton("打开录制目录")
         for b in (self.phone_to_pc_btn, self.rec_btn, self.btn_open_output):
@@ -204,10 +205,10 @@ class ScreenMirrorPage(QWidget):
         self.pc_label = SubtitleLabel("电脑→手机")
         self.pc_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         pc_layout.addWidget(self.pc_label)
-        self.pc_stream_btn = PushButton("推流电脑画面到手机")
+        self.pc_stream_btn = PushButton("启动电脑画面推流")
         self.pc_stream_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         pc_layout.addWidget(self.pc_stream_btn)
-        self.audio_btn = PushButton("开始声音传输")
+        self.audio_btn = PushButton("启动声音传输")
         self.audio_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         pc_layout.addWidget(self.audio_btn)
         layout.addWidget(pc_frame)
@@ -224,8 +225,7 @@ class ScreenMirrorPage(QWidget):
     # ==================== 信号 ====================
 
     def _connect_signals(self):
-        self.btn_svc_start.clicked.connect(lambda: self._ensure_service())
-        self.btn_svc_stop.clicked.connect(self._stop_service)
+        self.btn_svc.clicked.connect(self._toggle_service)
         self.btn_live_window.clicked.connect(self._open_live_window)
         self.btn_live_web.clicked.connect(self._open_live_web)
         self.phone_to_pc_btn.clicked.connect(self._toggle_phone_mirror)
@@ -274,7 +274,7 @@ class ScreenMirrorPage(QWidget):
     def _update_button_states(self):
         try:
             ch = self.manager.current_channel
-            self.channel_label.setText(f"当前通道: {ch}")
+            self.channel_label.setText(f"当前通道: {self.manager.channel_display(ch)}")
         except Exception:
             pass
 
@@ -283,6 +283,40 @@ class ScreenMirrorPage(QWidget):
     @property
     def _port(self):
         return getattr(self._svc_module, "PORT", DEFAULT_MIRROR_PORT)
+
+    def _toggle_service(self):
+        """投屏服务开关：没起就起，起着就停（文案永远跟着实际状态走）。"""
+        if self._svc_ok:
+            self._stop_service()
+        else:
+            self._ensure_service()
+        self._refresh_svc_button()
+
+    def _refresh_svc_button(self):
+        """开关按钮文案 = 下一步动作（默认"启动…"，运行中"停止…"）。"""
+        try:
+            self.btn_svc.setText("停止投屏服务" if self._svc_ok else "启动投屏服务")
+        except Exception:
+            pass
+
+    def _sync_toggle_labels(self):
+        """把开关型按钮的文案同步成**实际状态**。
+
+        这些服务不只有本页能启停：开机时 main.py 会自动拉起 5423；
+        手机端也能发起"电脑画面推流"。只靠点击时改文案会与实际脱节
+        （手机开了推流，电脑这边还写着"启动…"）。所以每秒刷状态时一起校准。
+        """
+        self._refresh_svc_button()
+        try:
+            self.pc_stream_btn.setText(
+                "停止电脑画面推流" if self.manager._pc_stream_running else "启动电脑画面推流")
+        except Exception:
+            pass
+        try:
+            self.audio_btn.setText(
+                "停止声音传输" if self.manager._pc_audio_running else "启动声音传输")
+        except Exception:
+            pass
 
     def _ensure_service(self):
         """启动 5423 服务。延迟 import mirror_server：cv2 只在真要用时才加载。"""
@@ -316,11 +350,13 @@ class ScreenMirrorPage(QWidget):
             InfoBar.error("投屏服务启动失败",
                           f"{msg}\n若 5423 被占用，可在启动前设置环境变量 PHONEHUB_MIRROR_PORT 换端口。",
                           parent=self, duration=6000, position=InfoBarPosition.TOP)
+        self._refresh_svc_button()
 
     def _stop_service(self):
         if self._svc_module is None:
             self._svc_ok = False
             self.svc_state_label.setText("服务状态：未启动")
+            self._refresh_svc_button()
             return
 
         def work():
@@ -340,6 +376,7 @@ class ScreenMirrorPage(QWidget):
         self.rec_btn.setText("● 开始录制")
         self.svc_state_label.setText(f"服务状态：未启动（{msg}）")
         self.svc_stat_label.setText("等待画面…")
+        self._refresh_svc_button()
 
     def _open_live_window(self):
         """打开参考工程那个「手机屏幕」窗口（tkinter，独立进程）"""
@@ -401,6 +438,11 @@ class ScreenMirrorPage(QWidget):
     def _on_status(self, d):
         self._status_busy = False
         self._check_live_window_closed()
+        # 以**真实状态**校准开关按钮：服务可能不是在本页启动的
+        # （开机时 main.py 会自动拉起 5423；电脑画面推流也可能是手机端发起的）。
+        # 能读到 /status 就说明服务在跑；读不到就当没在跑（点按钮即可重新拉起）。
+        self._svc_ok = bool(d)
+        self._sync_toggle_labels()
         try:
             if not d:
                 if not self._svc_ok:
@@ -458,7 +500,7 @@ class ScreenMirrorPage(QWidget):
                 if self._no_client_polls >= 3:
                     self._no_client_polls = 0
                     self._mirror_on = False
-                    self.phone_to_pc_btn.setText("手机投屏到电脑")
+                    self.phone_to_pc_btn.setText("启动手机投屏")
             else:
                 self._no_client_polls = 0
         except Exception:
@@ -489,7 +531,7 @@ class ScreenMirrorPage(QWidget):
             except Exception:
                 pass
             self._mirror_on = False
-            self.phone_to_pc_btn.setText("手机投屏到电脑")
+            self.phone_to_pc_btn.setText("启动手机投屏")
             InfoBar.info("已停止投屏",
                          "手机屏幕窗口已关闭，已自动停止投屏。",
                          parent=self, duration=3000, position=InfoBarPosition.TOP)
@@ -502,7 +544,7 @@ class ScreenMirrorPage(QWidget):
             if self._mirror_on:
                 self.manager.send_action("mirror_stop")
                 self._mirror_on = False
-                self.phone_to_pc_btn.setText("手机投屏到电脑")
+                self.phone_to_pc_btn.setText("启动手机投屏")
                 return
 
             # 先把服务拉起来，否则手机开始推帧时没人收
@@ -698,11 +740,11 @@ class ScreenMirrorPage(QWidget):
             if self.manager._pc_stream_running:
                 self.manager.stop_pc_stream()
                 self.manager.send_action("pc_stream_stop")
-                self.pc_stream_btn.setText("推流电脑画面到手机")
+                self.pc_stream_btn.setText("启动电脑画面推流")
             else:
                 self.manager.start_pc_stream()
                 self.manager.send_action("pc_stream_start")
-                self.pc_stream_btn.setText("停止推流")
+                self.pc_stream_btn.setText("停止电脑画面推流")
         except Exception as e:
             dark_msg_box(self, QMessageBox.Warning, "操作失败", f"推流操作出错: {e}")
 
@@ -712,7 +754,7 @@ class ScreenMirrorPage(QWidget):
             if self.manager._pc_audio_running:
                 self.manager.stop_pc_audio()
                 self.manager.send_action("audio_stop")
-                self.audio_btn.setText("开始声音传输")
+                self.audio_btn.setText("启动声音传输")
             else:
                 self.manager.start_pc_audio()
                 self.manager.send_action("audio_start")
@@ -733,7 +775,7 @@ class ScreenMirrorPage(QWidget):
                 dark_msg_box(self, QMessageBox.Warning, "声音传输未启动",
                              "电脑端音频采集未能开始（可能 pyaudio 未安装、设备被占用或无输入设备）。\n"
                              "请查看电脑端日志。")
-                self.audio_btn.setText("开始声音传输")
+                self.audio_btn.setText("启动声音传输")
                 return
             src = getattr(self.manager, "_pc_audio_source", "unknown")
             if src == "loopback":
@@ -746,6 +788,6 @@ class ScreenMirrorPage(QWidget):
                              "请尝试：\n1. 确认电脑正在播放声音；\n"
                              "2. 在 Windows『声音设置 → 更多声音设置 → 录制』中启用『立体声混音』；\n"
                              "3. 或安装虚拟音频线 VB-Cable 并把它设为默认回环源。")
-                self.audio_btn.setText("开始声音传输")
+                self.audio_btn.setText("启动声音传输")
         except Exception:
             pass
