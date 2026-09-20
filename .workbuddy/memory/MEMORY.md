@@ -36,6 +36,11 @@
   fetch 报"已更新"但 `rev-parse` 读出来还是旧值（`git update-ref` 也报成功却不落盘），
   导致 `git status` 谎报 "ahead N"。解法：直接写松散引用文件
   `.git/refs/remotes/origin/master`（优先级高于 packed-refs）。
+- **⚠️ 绝不要用 Python 的文本模式重写 `.git/packed-refs`**：Windows 上 `io.open(p,'w')`
+  会把 `\n` 转成 `\r\n`，而 **git 的 packed-refs 解析器不认 `\r`** → 所有引用瞬间全废，
+  报 `fatal: git show-ref: bad ref refs/heads/master? (0000...)`、`origin/master: unknown revision`。
+  必须二进制写（`open(p,'wb')`）。踩过一次，修法是整文件用 LF 重写并补齐正确哈希。
+  其实更稳的做法是**别手工改引用文件**，优先用 `git fetch`/`update-ref` 让它自己维护。
 - **提交纪律（踩过坑）**：`git add -A` 前必须确认没有录制/构建产物 —— `desktop/output/`、
   `cs_apps/**/output/`、`cs_apps/**/decompiled/`、`*.hprof`、`desktop/livemap/data/`、
   根目录 `_*.txt` 已在 `.gitignore` 里；曾经因为把 19 个 .pcm（最大 177MB）带进提交被 GitHub 以 GH001 拒绝。
