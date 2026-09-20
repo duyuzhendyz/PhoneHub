@@ -91,6 +91,8 @@ class MainActivity : AppCompatActivity() {
     private var lastScreenshotToastAtMs = 0L
     private var lastScreenshotToastMsg = ""
     private var isKeyboardFullscreen = false
+    // 进入键盘全屏前的 requestedOrientation，退出时原样还原（否则会一直停在横屏）
+    private var keyboardPrevOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var savedTab = 0   // Remember previous tab before entering keyboard fullscreen
     private var currentTab = 0
     private var volumeReceiver: BroadcastReceiver? = null  // 音量变化广播接收器（onDestroy 注销防泄漏）
@@ -144,6 +146,16 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var cameraPreviewRunning = false
     private var cameraExecutor: java.util.concurrent.ExecutorService? = null
     private var cameraPreviewView: androidx.camera.view.PreviewView? = null
+    // 摄像头帧上传的「单飞」闸门：同一时刻只允许一帧在传，传不完就丢新帧。
+    // 之前每帧都 launch(Dispatchers.IO) 无上限并发，弱网下会堆积几十个请求互相拖慢，
+    // 表现为画面越来越滞后（延迟累积）。丢帧保实时是这类实时流的标准取舍。
+    private val cameraUploadInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    // 摄像头采集目标分辨率。原先写死 1920x1080：手机端要为每帧做 RGBA 转换 + 旋转/镜像 +
+    // JPEG 压缩，1080p 下这条链路成本很高，帧率上不去（用户反馈「两端都卡」）。
+    // 降到 720p 后帧率明显更稳，画面在电脑窗口里看也足够清晰。
+    private val CAMERA_TARGET_W = 1280
+    private val CAMERA_TARGET_H = 720
 
     private val SELECT_FILE_CODE = 1001
     private val SELECT_APK_CODE = 1002
@@ -1637,6 +1649,21 @@ class MainActivity : AppCompatActivity() {
         val modifierStatus = rootView.findViewById<TextView>(R.id.modifierStatus)
         val lockedModifiers = mutableSetOf<String>()   // 锁定的修饰键（点击切换）
 
+        // 文本输入：整段文本一次发送到电脑（电脑端写剪贴板 + Ctrl+V 落地，因此支持中文/emoji，
+        // 也不像逐键发送那样每敲一个字符就打一次 HTTP 请求）。
+        val textInput = rootView.findViewById<android.widget.EditText>(R.id.kbTextInput)
+        rootView.findViewById<Button>(R.id.kbTextSend)?.setOnClickListener {
+            val t = textInput?.text?.toString().orEmpty()
+            if (t.isNotEmpty()) {
+                ConnectionManager.sendTextInput(t)
+                textInput?.setText("")
+            }
+        }
+        // 「收起」退出键盘全屏（与系统返回键同效，内部会还原进入前的朝向）
+        rootView.findViewById<Button>(R.id.kbClose)?.setOnClickListener {
+            if (isKeyboardFullscreen) exitKeyboardFullscreen()
+        }
+
         fun updateModifierStatus() {
             val locked = lockedModifiers.joinToString("+") { "$it(锁)" }
             modifierStatus?.text = "修饰键: ${locked.ifEmpty { "无" }}"
@@ -1695,6 +1722,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterKeyboardFullscreen() {
         if (isKeyboardFullscreen) return
+        // 记住进入前的朝向，退出键盘全屏时还原（不能一律还原竖屏：用户可能本来就横着拿）
+        keyboardPrevOrientation = requestedOrientation
         requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         
         val win = window
@@ -1722,6 +1751,17 @@ class MainActivity : AppCompatActivity() {
     private fun exitKeyboardFullscreen() {
         if (!isKeyboardFullscreen) return
         isKeyboardFullscreen = false
+
+        // 关键修复：进入键盘全屏时强制了横屏，退出必须还原，否则界面会一直停在横屏。
+        // 还原为进入前的值（通常是 UNSPECIFIED，即跟随重力感应），而不是硬写竖屏。
+        requestedOrientation = keyboardPrevOrientation
+
+        // 收起可能仍显示的软键盘，避免退出后输入法浮在界面上
+        try {
+            val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                    as? android.view.inputmethod.InputMethodManager
+            imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+        } catch (_: Exception) {}
 
         val win = window
         androidx.core.view.WindowInsetsControllerCompat(win, win.decorView).apply {
@@ -2896,16 +2936,9 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // S8a: 收集摄像头推送命令（启动/停止推流），用于处理电脑端请求
-        lifecycleScope.launch {
-            ConnectionManager.cameraPushCommand.collect { command ->
-                when (command.action) {
-                    "start" -> startCameraPush()
-                    "stop" -> stopCameraPush()
-                    else -> {}
-                }
-            }
-        }
+        // 摄像头推流命令的接收器已提到全局（onCreate 里收集）。
+        // 原先挂在这里 → 手机没打开过本页就收不到电脑端的 camera_start，
+        // 于是「电脑端主动查看手机摄像头」永远不生效。
 
         // 本地切换摄像头
         fun doSwitchCamera() {
@@ -2917,7 +2950,7 @@ class MainActivity : AppCompatActivity() {
             // Restart preview to apply new lens facing
             if (cameraPreviewRunning && cameraInstance != null) {
                 stopCameraPreview()
-                startCameraPreview(1920, 1080, previewView)
+                startCameraPreview(CAMERA_TARGET_W, CAMERA_TARGET_H, previewView)
             }
             status.text = "镜头已切换: ${if (cameraLensFacing == androidx.camera.core.CameraSelector.LENS_FACING_BACK) "后置" else "前置"}"
         }
@@ -3062,9 +3095,16 @@ class MainActivity : AppCompatActivity() {
                             val baos = java.io.ByteArrayOutputStream()
                             orientedBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, baos)
                             val jpegData = baos.toByteArray()
-                            // 异步发送，避免阻塞分析线程
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                ConnectionManager.sendFrameToPc(jpegData, type = "camera")
+                            // 异步发送，避免阻塞分析线程。加「单飞」闸门：上一帧还没传完就丢掉本帧，
+                            // 宁可掉帧也不让请求堆积 —— 堆积会让画面延迟持续累积（越看越滞后）。
+                            if (cameraUploadInFlight.compareAndSet(false, true)) {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    try {
+                                        ConnectionManager.sendFrameToPc(jpegData, type = "camera")
+                                    } finally {
+                                        cameraUploadInFlight.set(false)
+                                    }
+                                }
                             }
                             orientedBitmap.recycle()
                             // 本地摄像头帧超时检测：2秒无新帧则停止推流
@@ -3073,7 +3113,8 @@ class MainActivity : AppCompatActivity() {
                             localFrameTimeoutRunnable = Runnable {
                                 if (cameraPreviewRunning) {
                                     stopCameraPreview()
-                                    ConnectionManager.sendMediaCommand("mirror_stop")
+                                    // 这里原本误发 mirror_stop（会顺带把投屏状态搞乱），应为 camera_stop
+                                    ConnectionManager.sendMediaCommand("camera_stop")
                                     runOnUiThread {
                                         pageCache[9]?.findViewById<Button>(R.id.btnCameraStart)?.text = "启动推流"
                                         pageCache[9]?.findViewById<TextView>(R.id.cameraStatus)?.text = "摄像头已断开"
@@ -3139,7 +3180,7 @@ class MainActivity : AppCompatActivity() {
     private fun startCameraPush() {
         if (cameraPreviewRunning) return
         // CameraX 预览视图存在于页面中
-        cameraPreviewView?.let { startCameraPreview(1920, 1080, it) }
+        cameraPreviewView?.let { startCameraPreview(CAMERA_TARGET_W, CAMERA_TARGET_H, it) }
         runOnUiThread { 
             pageCache[9]?.findViewById<Button>(R.id.btnCameraStart)?.text = "停止推流"
             pageCache[9]?.findViewById<TextView>(R.id.cameraStatus)?.text = "摄像头推流中..."
@@ -3192,7 +3233,7 @@ class MainActivity : AppCompatActivity() {
         if (cameraPreviewRunning) {
             // 正在推流：停止当前预览，用新镜头重新启动
             stopCameraPreview()
-            cameraPreviewView?.let { startCameraPreview(1920, 1080, it) }
+            cameraPreviewView?.let { startCameraPreview(CAMERA_TARGET_W, CAMERA_TARGET_H, it) }
         }
         val facing = if (cameraLensFacing == androidx.camera.core.CameraSelector.LENS_FACING_BACK) "back" else "front"
         ConnectionManager.sendCameraSwitch(facing)
@@ -4436,6 +4477,27 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             ConnectionManager.cameraSwitchRequest.collect {
                 performCameraSwitch(cameraPreviewRunning)
+            }
+        }
+
+        // 全局监听电脑端发来的摄像头推流命令（S8a）。
+        // 电脑端点「查看手机摄像头」会直接下发 camera_start，此时手机很可能从未打开过摄像头页，
+        // 所以先切到该页把视图建出来（switchTab 会同步创建并缓存 pageCache[9]）再启动推流；
+        // 整个过程不需要用户在手机上做任何确认 —— 与「电脑端可直接查看」的诉求一致。
+        lifecycleScope.launch {
+            ConnectionManager.cameraPushCommand.collect { command ->
+                when (command.action) {
+                    "start" -> {
+                        if (!cameraPreviewRunning) {
+                            if (cameraPreviewView == null) {
+                                getPageView(9)   // 先把视图建出来（会设置 cameraPreviewView）
+                                switchTab(9)     // 再切到该页：CameraX 预览需要 PreviewView 真正上屏
+                            }
+                            startCameraPush()
+                        }
+                    }
+                    "stop" -> stopCameraPush()
+                }
             }
         }
 

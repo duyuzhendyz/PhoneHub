@@ -156,7 +156,11 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
    （`mirror_server.py`，端口与协议照搬 `cs_apps/Screen_mirroring`，可用 `PHONEHUB_MIRROR_PORT` 覆盖）；
    另有 `web_pcscreen.py` 的 1845（电脑→浏览器）。三者互不相干，别把投屏流量接到 58627 上。
 4. **Secret token** is in `connection_manager.py` (default: `"541881452418845"`), loaded from `settings.json` if present.
-5. **No version control** is initialized. No CI/CD pipeline.
+5. **Version control**: this repo is a git repository — remote `https://github.com/duyuzhendyz/PhoneHub.git`,
+   branch `master`. Pushing over HTTPS requires a GitHub PAT (the locally cached credential expires).
+   Before `git add -A`, make sure no recording/build artifacts are staged: `desktop/output/`,
+   `cs_apps/**/output/`, `*.hprof` and `cs_apps/**/decompiled/` are already in `.gitignore`
+   (a previous commit was rejected by GitHub with GH001 because it contained a 177 MB `.pcm`).
 
 ---
 

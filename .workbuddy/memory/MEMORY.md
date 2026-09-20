@@ -24,7 +24,12 @@
 原则：**换引擎、留管道**；多 PC 扇出砍掉（主项目 1:1 配对）。
 
 ## 项目约定（沿用）
-- 无版本控制 → 动主项目大改前必须整目录/文件备份；
+- **有版本控制**：git 仓库，远端 `https://github.com/duyuzhendyz/PhoneHub.git`，分支 `master`。
+  HTTPS 推送需要 GitHub PAT（本机 GCM 缓存令牌会失效，失效时找用户要），推送命令
+  `git push origin master`。动主项目大改前仍建议先提交一次作为回滚点。
+- **提交纪律（踩过坑）**：`git add -A` 前必须确认没有录制/构建产物 —— `desktop/output/`、
+  `cs_apps/**/output/`、`*.hprof`、`cs_apps/**/decompiled/` 已在 `.gitignore` 里；
+  曾经因为把 19 个 .pcm（最大 177MB）带进提交被 GitHub 以 GH001 拒绝。
 - 桌面端数据目录 `~/PhoneHub/data/`；Flask 端口 58627 + token 鉴权；
 - 中文注释与文档；改完更新 `HISTORY.md` 与 `.workbuddy/memory/`。
 - **构建坑**：`C:\PhoneHub` 是指向 `F:\PhoneHub` 的装入点（junction）。从 `C:\PhoneHub` 跑 gradle

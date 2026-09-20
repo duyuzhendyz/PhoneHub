@@ -21,6 +21,16 @@ from flask.logging import default_handler
 from PyQt5.QtCore import QObject, pyqtSignal, QThread
 from collections import deque
 
+# 封面压缩+缓存（与 4599 音频网页链路共用同一份实现，见 desktop/media_cover.py）。
+# 桌面端以 desktop/ 为工作目录运行，直接 import；被当作包导入时退回 desktop.media_cover。
+try:
+    from media_cover import cover_base64 as _cover_base64
+except Exception:
+    try:
+        from desktop.media_cover import cover_base64 as _cover_base64
+    except Exception:
+        _cover_base64 = None
+
 
 logger = logging.getLogger('phonehub')
 logger.setLevel(logging.INFO)
@@ -206,6 +216,10 @@ class ConnectionManager(QObject):
         # PC→手机「下载」专用取消位：与全局 file_transfer_cancel 解耦，
         # 避免其它方向（上传/别的功能置位）把正在下载的流在第一块之后截断
         self._download_cancel = False
+        # 「文件管理」页发起手机文件下载时置真：收到该次 send_file_head 后自动回 file_accept。
+        # 原先必须切到「文件传输」页手动点接受，而浏览手机文件后点下载本身已是一次明确操作，
+        # 再要求二次确认会让「下载」看起来毫无反应（手机端等 120s 后自行放弃）。
+        self._auto_accept_receive = False
         # save.md：接收文件统一存到 F:\desk\手机上传
         self.receive_dir = r"F:\desk\手机上传"
         try:
@@ -527,6 +541,10 @@ class ConnectionManager(QObject):
             if action == 'cmd':
                 self._handle_remote_command(body)
                 self.command_received.emit(body)
+            elif action == 'text_input':
+                # 手机端「远程控制键盘」发来的整段文本：写剪贴板后 Ctrl+V 粘贴到电脑当前焦点窗口。
+                # 走剪贴板是为了支持中文/emoji —— SendInput 只能发虚拟键码，表达不了非 ASCII。
+                self._handle_text_input(body)
             elif action == 'pc_audio_listen':
                 # 手机端「电脑声音实时收听」开/关上报。与投屏「试听手机声音」互斥：
                 # 两者同开会形成 扬声器→拾音→扬声器 的反馈回路（啸叫），必须二选一。
@@ -578,7 +596,21 @@ class ConnectionManager(QObject):
                 
                 # Check for file conflict before starting receive
                 conflict_target = os.path.join(self.receive_dir, os.path.basename(file_name))
-                if os.path.exists(conflict_target):
+                if os.path.exists(conflict_target) and self._auto_accept_receive:
+                    # 「文件管理」页发起的下载：重名自动加序号后直接接收。
+                    # 不能走下面的冲突询问流程 —— 那条路要求用户切到文件传输页做决策，
+                    # 而下载是文件管理页里一步到位的操作，卡在这里等于「下载没反应」。
+                    _base, _ext = os.path.splitext(os.path.basename(file_name))
+                    _i = 1
+                    while os.path.exists(os.path.join(self.receive_dir, f"{_base}({_i}){_ext}")):
+                        _i += 1
+                    auto_name = f"{_base}({_i}){_ext}"
+                    self.log(f"[file] 目标重名，自动改名为 {auto_name} 后接收")
+                    self._start_file_receive(file_id, auto_name, file_size)
+                    self.file_receive_started.emit(auto_name, file_size, file_id)
+                    self._auto_accept_receive = False
+                    self.send_file_accept(file_id, auto_name)
+                elif os.path.exists(conflict_target):
                     # File exists - send conflict notification to phone instead of proceeding
                     self.log_phone_request("文件冲突", f"{file_name} 已存在，等待手机决策")
                     # Store conflict info temporarily
@@ -607,6 +639,10 @@ class ConnectionManager(QObject):
                 else:
                     self._start_file_receive(file_id, file_name, file_size)
                     self.file_receive_started.emit(file_name, file_size, file_id)
+                    # 由「文件管理」页发起的下载：自动确认，免去切到文件传输页手动点接受
+                    if self._auto_accept_receive:
+                        self._auto_accept_receive = False
+                        self.send_file_accept(file_id, os.path.basename(file_name))
             elif action == 'transfer_control':
                 # 手机端发来的传输控制消息（暂停/继续/取消）
                 ctrl = body.get('ctrl', '')
@@ -1616,6 +1652,17 @@ class ConnectionManager(QObject):
                "data": {"action": "file_complete", "file_id": file_id}}
         self._send_to_phone(msg)
 
+    def request_phone_file(self, path):
+        """请求把手机上的指定文件传到电脑（「文件管理」页的下载用）。
+
+        与直接 `send_action('send_file_request')` 的区别：会置 `_auto_accept_receive`，
+        使本次接收自动回 file_accept（重名时自动加序号），用户不必再切到「文件传输」页
+        手动点一次接受 —— 否则手机端会一直等确认，120 秒后自行放弃，看起来就是「下载无效」。
+        """
+        self._auto_accept_receive = True
+        self.send_action("send_file_request", {"path": path})
+        self.log(f"[手机→电脑] 请求下载手机文件: {path}")
+
     def send_file_accept(self, file_id, resolved_name=""):
         """PC端确认接收文件（手机发送前等待此确认）"""
         msg = {"token": self.secret_token, "activate": "send", "source": "pc",
@@ -2076,6 +2123,49 @@ class ConnectionManager(QObject):
         except Exception as e:
             print(f"[media_key] Exception: {e}")
 
+    def _handle_text_input(self, body):
+        """把手机端发来的一整段文本粘贴到电脑当前焦点窗口。
+
+        实现：写系统剪贴板 → 发 Ctrl+V。之所以不逐字符 SendInput，是因为 SendInput 只能发
+        虚拟键码，表达不了中文/emoji；走剪贴板天然支持任意 Unicode，一次请求就能落一整段。
+        """
+        try:
+            text = body.get('text') or ''
+            if not text:
+                return
+            try:
+                import pyperclip
+                pyperclip.copy(text)
+            except Exception:
+                self._set_clipboard_win(text)
+            time.sleep(0.05)   # 等剪贴板落地，避免粘贴到上一次的内容
+            self._send_keys('ctrl+v')
+            preview = text if len(text) <= 30 else text[:30] + '…'
+            self.log(f'[键盘] 已粘贴文本到电脑（{len(text)} 字）：{preview}')
+        except Exception as e:
+            print(f"[text_input] Exception: {e}")
+
+    @staticmethod
+    def _set_clipboard_win(text):
+        """pyperclip 不可用时的兜底：直接调 Win32 剪贴板 API 写入 Unicode 文本。"""
+        import ctypes
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        if not u32.OpenClipboard(None):
+            return
+        try:
+            u32.EmptyClipboard()
+            data = text.encode('utf-16-le') + b'\x00\x00'
+            h = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            p = k32.GlobalLock(h)
+            ctypes.memmove(p, data, len(data))
+            k32.GlobalUnlock(h)
+            u32.SetClipboardData(CF_UNICODETEXT, h)
+        finally:
+            u32.CloseClipboard()
+
     def _send_keys(self, key_name):
         """发送单个按键或组合键（如 ctrl+shift+esc），使用 SendInput（64位兼容）"""
         try:
@@ -2235,11 +2325,19 @@ class ConnectionManager(QObject):
                         if stream.size > 0:
                             reader = DataReader(stream)
                             await reader.load_async(stream.size)
-                            data = bytearray(stream.size)
+                            # unconsumed_buffer_length 才是真实可读字节数，stream.size 会误报导致读空
+                            data = bytearray(reader.unconsumed_buffer_length)
                             reader.read_bytes(data)
-                            thumbnail_b64 = base64.b64encode(bytes(data)).decode('ascii')
                             reader.detach_stream()
                             reader.close()
+                            # 压缩 + 按曲目缓存：同一首歌不再每秒重编一次原图。
+                            # 原先每次都对原图 base64，这是「封面加载慢」的主要来源。
+                            if _cover_base64 is not None:
+                                thumbnail_b64 = _cover_base64(
+                                    bytes(data), props.title or "", props.artist or "",
+                                    props.album_title or "")
+                            if not thumbnail_b64:
+                                thumbnail_b64 = base64.b64encode(bytes(data)).decode('ascii')
                         stream.close()
                     except Exception:
                         pass

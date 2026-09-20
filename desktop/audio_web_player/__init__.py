@@ -31,6 +31,16 @@ FRAME_MS = 20          # 每片时长，约 20ms 一片
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# 封面压缩+缓存（与 58627 主通道共用同一份实现）。
+# 桌面端以 desktop/ 为工作目录运行，直接 import；被当作包导入时退回 desktop.media_cover。
+try:
+    from media_cover import cover_data_url as _cover_data_url
+except Exception:
+    try:
+        from desktop.media_cover import cover_data_url as _cover_data_url
+    except Exception:
+        _cover_data_url = None
+
 
 # ----------------------------------------------------------------------------
 # 1) 采集 PC 系统声（WASAPI loopback，pyaudiowpatch，写法与桌面端一致）
@@ -192,9 +202,17 @@ def get_media_info():
                         reader.close()
                         stream.close()
                         data = bytes(data)
-                        mime = _img_mime(data)
-                        thumb_url = "data:%s;base64,%s" % (
-                            mime, base64.b64encode(data).decode("ascii"))
+                        # 统一走 media_cover：压缩到 256px 长边 + 按曲目缓存。
+                        # 原先每次都把封面原图 base64 编码后整段推送，同一首歌每 2 秒重编一次，
+                        # 是「封面加载慢」的主因之一。
+                        if _cover_data_url is not None:
+                            thumb_url = _cover_data_url(
+                                data, props.title or "", props.artist or "",
+                                props.album_title or "")
+                        if not thumb_url:
+                            mime = _img_mime(data)
+                            thumb_url = "data:%s;base64,%s" % (
+                                mime, base64.b64encode(data).decode("ascii"))
                 except Exception:
                     pass
             status = ("playing"

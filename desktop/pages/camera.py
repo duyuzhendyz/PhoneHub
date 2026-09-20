@@ -178,6 +178,25 @@ class CameraPage(QWidget):
         self._setup_ui()
         self._connect_signals()
         self._update_button_states()
+        # 每秒同步一次按钮文案：手机摄像头窗口可能被用户直接关掉（关窗会停推流），
+        # 按钮文案必须跟着变，否则会出现「显示可查看但其实窗口开着/已关」的错位。
+        self._state_timer = QTimer(self)
+        self._state_timer.setInterval(1000)
+        self._state_timer.timeout.connect(self._sync_cam_state)
+        self._state_timer.start()
+
+    def _sync_cam_state(self):
+        try:
+            vis = self._phone_cam_window is not None and self._phone_cam_window.isVisible()
+            want = "关闭手机摄像头窗口" if vis else "查看手机摄像头"
+            if self.view_phone_cam_btn.text() != want:
+                self.view_phone_cam_btn.setText(want)
+            pc_running = bool(getattr(self.manager, "_pc_camera_running", False))
+            pc_want = "停止电脑摄像头" if pc_running else "启动电脑摄像头"
+            if self.pc_camera_btn.text() != pc_want:
+                self.pc_camera_btn.setText(pc_want)
+        except Exception:
+            pass
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -245,20 +264,33 @@ class CameraPage(QWidget):
             pass
 
     def _switch_camera(self):
-        """发送切换摄像头指令到手机"""
+        """发送切换摄像头指令到手机（前置/后置）"""
         try:
             self.manager.send_action("camera_switch", {})
-        except Exception:
-            pass
+            self.hint_label.setText("已请求切换手机镜头（前置/后置），稍候画面会重新出现。")
+        except Exception as e:
+            dark_msg_box(self, QMessageBox.Warning, "操作失败", f"切换手机镜头失败: {e}")
 
     def _open_phone_cam_window(self):
-        """打开独立手机摄像头查看窗口"""
+        """打开独立手机摄像头查看窗口。
+
+        关键：打开窗口时**主动下发 camera_start**，让手机端自动开始推流 ——
+        否则必须由用户在手机上手动点「启动推流」才能看到画面。
+        手机端收到后会自行切到摄像头页并把预览挂上（不需要用户确认）。
+        """
         try:
+            # 已经是打开状态 → 再点一次即关闭（关窗会自动下发 camera_stop 停掉手机端推流）
+            if self._phone_cam_window is not None and self._phone_cam_window.isVisible():
+                self._phone_cam_window.close()
+                self.hint_label.setText("已关闭手机摄像头窗口，手机端推流已停止。")
+                return
+            self.manager.send_action("camera_start", {})
             if self._phone_cam_window is None or not self._phone_cam_window.isVisible():
                 self._phone_cam_window = CameraWindow(self.manager, mode="phone")
             self._phone_cam_window.show()
             self._phone_cam_window.raise_()
             self._phone_cam_window.activateWindow()
+            self.hint_label.setText("已请求手机开始推送摄像头画面；关闭此窗口会自动停止手机端推流。")
         except Exception as e:
             dark_msg_box(self, QMessageBox.Warning, "操作失败", f"打开手机摄像头窗口出错: {e}")
 

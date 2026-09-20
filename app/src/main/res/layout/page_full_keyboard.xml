@@ -11,6 +11,55 @@
         android:orientation="vertical"
         android:padding="6dp">
 
+        <!-- 文本输入行：整段文本一次发送（电脑端写剪贴板 + Ctrl+V 落地，因此支持中文）；
+             右侧「收起」用于退出键盘全屏（系统返回键同样有效） -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="6dp">
+
+            <EditText
+                android:id="@+id/kbTextInput"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_weight="1"
+                android:background="#2a2a2a"
+                android:hint="输入文本发送到电脑（支持中文）"
+                android:importantForAutofill="no"
+                android:inputType="text"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:singleLine="true"
+                android:textColor="#e0e0e0"
+                android:textColorHint="#707070"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/kbTextSend"
+                style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginStart="4dp"
+                android:background="@drawable/kb_key_bg"
+                android:minWidth="64dp"
+                android:text="发送"
+                android:textColor="#e0e0e0"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/kbClose"
+                style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginStart="4dp"
+                android:background="@drawable/kb_key_bg"
+                android:minWidth="64dp"
+                android:text="收起"
+                android:textColor="#e0e0e0"
+                android:textSize="13sp" />
+        </LinearLayout>
+
         <!-- 修饰键状态 -->
         <TextView
             android:id="@+id/modifierStatus"

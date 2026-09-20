@@ -2512,6 +2512,25 @@ object ConnectionManager {
     }
 
     /**
+     * 把一整段文本发送到电脑并粘贴（远程控制键盘用）。
+     *
+     * 与逐键 [sendMediaCommand] 的区别：文本走独立 action，电脑端用「写剪贴板 + Ctrl+V」落地，
+     * 因此支持中文、emoji 等 `_send_keys` 无法用虚拟键码表达的字符。
+     * 一次请求发完整段文本，也避免了逐字敲键盘的高延迟。
+     */
+    fun sendTextInput(text: String) {
+        if (text.isEmpty()) return
+        val msg = buildJsonMessage {
+            put("source", "phone")
+            putJsonObject("data") {
+                put("action", "text_input")
+                put("text", text)
+            }
+        }
+        scope.launch { sendRaw(msg.toString()) }
+    }
+
+    /**
      * 请求电脑端截图当前界面并传回手机（Task 15.3）。
      * 电脑端收到后应截取当前屏幕并以 JPEG 帧推送回手机显示。
      */
@@ -3605,6 +3624,37 @@ object ConnectionManager {
     private var pcMediaArtist = "正在播放电脑音频"
     private var pcMediaCover: ByteArray? = null
 
+    // 封面解码缓存：同一张封面只解码一次。
+    // 原先每次刷新通知都重新 decodeByteArray 一张**全尺寸**位图（封面可能有上千像素），
+    // 是通知栏封面出现慢、刷新时掉帧的直接原因。这里按内容 hash 判重 + 按需降采样。
+    private var pcMediaCoverBmp: android.graphics.Bitmap? = null
+    private var pcMediaCoverBmpKey = 0
+
+    /** 解码通知栏封面：命中缓存直接复用；未命中则降采样解码（最长边 ≤512px）。 */
+    private fun decodePcMediaCover(): android.graphics.Bitmap? {
+        val data = pcMediaCover ?: return null
+        if (data.isEmpty()) return null
+        val key = data.contentHashCode()
+        pcMediaCoverBmp?.let { if (pcMediaCoverBmpKey == key && !it.isRecycled) return it }
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+            var sample = 1
+            var longest = maxOf(bounds.outWidth, bounds.outHeight)
+            while (longest / sample > 512) sample *= 2
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, opts)
+            if (bmp != null) {
+                pcMediaCoverBmp?.recycle()
+                pcMediaCoverBmp = bmp
+                pcMediaCoverBmpKey = key
+            }
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * 启动轮询拉取电脑音频 PCM 数据并播放
      */
@@ -3703,12 +3753,9 @@ object ConnectionManager {
             .setPriority(NotificationCompat.PRIORITY_MAX)   // 强制置顶
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         // 有封面时显示为左侧小缩略图（非展开大图，保持简洁样式）
-        if (pcMediaCover != null) {
-            try {
-                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = false }
-                val bmp = android.graphics.BitmapFactory.decodeByteArray(pcMediaCover, 0, pcMediaCover!!.size, opts)
-                if (bmp != null) b.setLargeIcon(bmp)
-            } catch (_: Exception) {}
+        // 走 decodePcMediaCover()：同一张封面复用已解码位图，避免每次 notify 都全尺寸重解码
+        decodePcMediaCover()?.let { bmp ->
+            try { b.setLargeIcon(bmp) } catch (_: Exception) {}
         }
         b.addAction(android.R.drawable.ic_media_previous, "上一曲",
             mediaPi(MediaNotificationReceiver.ACTION_PREV, 88891))
@@ -3961,9 +4008,163 @@ object ConnectionManager {
     // ============================== 文件管理 ==============================
 
     /**
+     * 文件列表条目。
+     * - 真实文件（有 MANAGE_EXTERNAL_STORAGE 时）：`path` 是文件系统绝对路径；
+     * - MediaStore 虚拟目录：`path` 形如 `ms:image/DCIM/Camera`；
+     * - MediaStore 文件：`path` 形如 `ms:uri:content://media/external/file/1234`，
+     *   下载时据此用 ContentResolver 打开，避开 Scoped Storage 对直接路径的限制。
+     */
+    private data class FileEntry(
+        val name: String,
+        val path: String,
+        val size: Long,
+        val isDir: Boolean,
+        val modified: Long
+    )
+
+    /** MediaStore 虚拟根：图片 / 视频 / 音频 / 下载 / 文档。零权限即可枚举。 */
+    private fun mediaStoreRoots(): List<FileEntry> = listOf(
+        FileEntry("图片", "ms:image", 0, true, 0),
+        FileEntry("视频", "ms:video", 0, true, 0),
+        FileEntry("音频", "ms:audio", 0, true, 0),
+        FileEntry("下载", "ms:download", 0, true, 0),
+        FileEntry("文档 / 其他", "ms:doc", 0, true, 0)
+    )
+
+    /**
+     * 用 MediaStore 枚举某一层目录。
+     *
+     * 路径形态：`ms:<bucket>` 或 `ms:<bucket>/<相对路径>`，bucket ∈ image/video/audio/download/doc。
+     * 语义刻意做得很简单，避免出现「同一条目既像目录又像文件」的歧义：
+     * - 在分类根（`ms:image`）：只列出下一级**目录**（来自 RELATIVE_PATH 的首段，如 DCIM、Pictures）；
+     * - 在子目录（`ms:image/DCIM/Camera`）：列出该目录下的**文件**，以及更深一级的子目录。
+     */
+    private fun queryMediaStore(path: String): List<FileEntry> {
+        val ctx = context ?: return emptyList()
+        val out = ArrayList<FileEntry>()
+        val body = path.removePrefix("ms:")
+        val slash = body.indexOf('/')
+        val bucket = if (slash >= 0) body.substring(0, slash) else body
+        val sub = if (slash >= 0) body.substring(slash + 1).trim('/') else ""
+
+        val collection = android.provider.MediaStore.Files.getContentUri("external")
+        val proj = arrayOf(
+            android.provider.MediaStore.MediaColumns._ID,
+            android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+            android.provider.MediaStore.MediaColumns.SIZE,
+            android.provider.MediaStore.MediaColumns.DATE_MODIFIED,
+            android.provider.MediaStore.MediaColumns.RELATIVE_PATH
+        )
+        // 注意：MediaStore.Files.FileColumns 是 Java 嵌套接口，Kotlin 里不能把它当值赋给变量，
+        // 只能逐处用全限定名访问其静态常量。
+        val selection: String
+        val selectionArgs: Array<String>
+        when (bucket) {
+            "image" -> {
+                selection = "media_type=?"
+                selectionArgs = arrayOf(
+                    android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString())
+            }
+            "video" -> {
+                selection = "media_type=?"
+                selectionArgs = arrayOf(
+                    android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString())
+            }
+            "audio" -> {
+                selection = "media_type=?"
+                selectionArgs = arrayOf(
+                    android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO.toString())
+            }
+            "download" -> {
+                selection = "relative_path LIKE ?"
+                selectionArgs = arrayOf("Download%")
+            }
+            "doc" -> {
+                selection = "media_type=?"
+                selectionArgs = arrayOf(
+                    android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_NONE.toString())
+            }
+            else -> return emptyList()
+        }
+
+        val dirs = LinkedHashSet<String>()
+        var cursor: android.database.Cursor? = null
+        try {
+            cursor = ctx.contentResolver.query(
+                collection, proj, selection, selectionArgs,
+                android.provider.MediaStore.MediaColumns.DATE_MODIFIED + " DESC"
+            )
+            while (cursor != null && cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val name = cursor.getString(1) ?: continue
+                val size = cursor.getLong(2)
+                val modified = cursor.getLong(3) * 1000L
+                val rel = (cursor.getString(4) ?: "").trim('/')
+                if (sub.isEmpty()) {
+                    val seg = rel.substringBefore('/')
+                    if (seg.isNotEmpty()) dirs.add(seg)
+                } else if (rel == sub) {
+                    val uri = android.content.ContentUris.withAppendedId(collection, id).toString()
+                    out.add(FileEntry(name, "ms:uri:$uri", size, false, modified))
+                } else if (rel.startsWith("$sub/")) {
+                    val seg = rel.removePrefix("$sub/").substringBefore('/')
+                    if (seg.isNotEmpty()) dirs.add(seg)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "queryMediaStore failed: $path", e)
+        } finally {
+            try {
+                cursor?.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        // 目录在前，文件在后（按修改时间倒序），与真实文件系统浏览的观感一致
+        val result = ArrayList<FileEntry>()
+        for (d in dirs.sorted()) {
+            val childPath = if (sub.isEmpty()) "ms:$bucket/$d" else "ms:$bucket/$sub/$d"
+            result.add(FileEntry(d, childPath, 0, true, 0))
+        }
+        result.addAll(out.sortedByDescending { it.modified })
+        return result
+    }
+
+    /** 发送文件列表（通用条目版）。 */
+    private fun sendFileListEntries(path: String, entries: List<FileEntry>) {
+        scope.launch {
+            try {
+                val arr = buildJsonArray {
+                    for (e in entries) {
+                        addJsonObject {
+                            put("name", e.name)
+                            put("path", e.path)
+                            put("size", e.size)
+                            put("is_dir", e.isDir)
+                            put("modified", e.modified)
+                        }
+                    }
+                }
+                val msg = buildJsonMessage {
+                    put("source", "phone")
+                    putJsonObject("data") {
+                        put("action", "file_list")
+                        put("path", path)
+                        put("files", arr)
+                    }
+                }
+                sendRaw(msg.toString())
+            } catch (e: Exception) {
+                Log.e(TAG, "sendFileListEntries failed", e)
+            }
+        }
+    }
+
+    /**
      * 处理来自PC端的文件列表请求。根据通道类型和权限状态，返回适当的结果：
      * - ADB通道：直接使用adb shell ls，不受存储权限限制
-     * - WIFI通道：检查MANAGE_EXTERNAL_STORAGE权限，无权限时引导用户授权或使用公共目录
+     * - MediaStore 虚拟路径（ms:…）：用 MediaStore 枚举，Android 10 零权限可用
+     * - 真实路径 + 有 MANAGE_EXTERNAL_STORAGE：按文件系统浏览
      */
     private fun handleFileListRequest(path: String) {
         scope.launch {
@@ -3989,8 +4190,22 @@ object ConnectionManager {
                     return@launch
                 }
 
-                // WIFI/PAW通道：需要检查存储权限
-                // 先尝试使用给定路径，如果失败则尝试公共下载目录等安全路径
+                // WIFI/PAW 通道：
+                // ① 虚拟根 / MediaStore 路径 → 走 MediaStore 枚举。
+                //    为什么必须这样：Android 10 + targetSdk 36 强制 Scoped Storage，而
+                //    MANAGE_EXTERNAL_STORAGE 是 Android 11+ 才存在的权限，本机恒为 false，
+                //    旧逻辑只能降级去列公共 Download，目录一空电脑端就「看不到手机文件」。
+                //    MediaStore 零权限、Android 10 可用，覆盖图片/视频/音频/下载/文档。
+                if (path.isEmpty() || path == "/" || path == "ms:" || path == "ms:/") {
+                    sendFileListEntries("ms:", mediaStoreRoots())
+                    return@launch
+                }
+                if (path.startsWith("ms:")) {
+                    sendFileListEntries(path, queryMediaStore(path))
+                    return@launch
+                }
+
+                // ② 有 MANAGE_EXTERNAL_STORAGE（Android 11+）→ 按真实文件系统路径浏览
                 var files: Array<File>? = null
                 var usedPath = path
 
@@ -4147,6 +4362,16 @@ object ConnectionManager {
     private fun handleSendFileRequest(path: String) {
         scope.launch {
             try {
+                // MediaStore 条目：path 形如 ms:uri:<contentUri>，用 ContentResolver 打开。
+                // Scoped Storage 下公共目录里的非媒体文件不允许按真实路径读取，
+                // 必须走 URI，否则会 EACCES（这也是「下载手机文件失败」的常见原因）。
+                if (path.startsWith("ms:uri:")) {
+                    val uriStr = path.removePrefix("ms:uri:")
+                    if (uriStr.isNotEmpty()) {
+                        sendFile(android.net.Uri.parse(uriStr), null)
+                        return@launch
+                    }
+                }
                 sendFile(File(path))
             } catch (e: Exception) {
                 Log.e(TAG, "Send file request failed", e)
@@ -5042,6 +5267,7 @@ object ConnectionManager {
             conn.requestMethod = "POST"
             conn.setRequestProperty("Authorization", "Bearer $secretToken")
             conn.setRequestProperty("Content-Type", "application/octet-stream")
+            conn.setRequestProperty("Connection", "keep-alive")
             conn.doOutput = true
             conn.connectTimeout = 1000
             conn.readTimeout = 1000
@@ -5051,7 +5277,11 @@ object ConnectionManager {
             conn.outputStream.flush()
             conn.outputStream.close()
             conn.responseCode  // trigger request
-            conn.disconnect()
+            // 关键：读完响应体且**不调 disconnect()**，socket 才会回连接池被下一帧复用。
+            // 逐帧新建 TCP 在摄像头这种高频推送下，握手/挥手的开销非常可观（投屏侧同样处理）。
+            try {
+                conn.inputStream?.use { it.readBytes() }
+            } catch (_: Exception) {}
         } catch (e: Exception) {
             // ignore
         }

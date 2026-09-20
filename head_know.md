@@ -954,7 +954,7 @@ call "c:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" assembleDebug --no-daem
 
 1. **requirements.txt 过时**: 列出 PySide6 但实际使用 PyQt5
 2. **无测试框架**: 项目未配置测试
-3. **无版本控制**: 未初始化 git
+3. **版本控制**: 已初始化 git，远端 `https://github.com/duyuzhendyz/PhoneHub.git`，分支 `master`（推送需 GitHub PAT）
 4. **location_map.py 已禁用**: 因闪退/白屏问题
 
 ### 8.3 开发规范

@@ -69,7 +69,8 @@
 1. 读透既有实现，列出**将被替换**的清单：
    - 手机端：`_mirrorCommand` 的收集处（`PhoneHubService`/`MainActivity`）、现有镜像循环、`sendFrameToPc/sendAudioToPc`（`connectionmanager.kt` L4207/L4231）、`performScreenTouch`（L3880-3950）；
    - 桌面端：`receive_phone_frame`/`receive_phone_audio`/`get_frame`、`ScreenMirrorPage._toggle_phone_mirror`、`MirrorWindow/MirrorCanvas` 全部事件；
-2. 备份：主项目无版本控制 → **先整目录复制一份**（`C:\PhoneHub\_backup_before_mirror_merge\`）或至少备份将改的 4 个文件；
+2. 备份：主项目已有 git（远端 `duyuzhendyz/PhoneHub`，master 分支）→ **先提交一次作为回滚点**，
+   或至少备份将改的 4 个文件；（本文件撰写时项目尚未初始化 git，该描述已过时。）
 3. 定接口契约（§2），两端照此改，避免边改边漂。
 
 **验收**：产出《被替换清单》+ 备份完成。

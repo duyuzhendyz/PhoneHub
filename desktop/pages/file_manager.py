@@ -30,7 +30,11 @@ class FileManagerPage(QWidget):
     def __init__(self, manager):
         super().__init__()
         self.manager = manager
-        self.current_path = "/storage/emulated/0/"  # More compatible path for modern Android
+        # 默认打开 MediaStore 虚拟根（图片/视频/音频/下载/文档）。
+        # 不能再用 /storage/emulated/0/：Android 10 + targetSdk 36 强制 Scoped Storage，
+        # 而 MANAGE_EXTERNAL_STORAGE 是 Android 11+ 才有的权限 —— 手机上拿不到该权限时
+        # 直接列这个路径只会得到空列表，用户看到的就是「看不到手机文件」。
+        self.current_path = "ms:"  # MediaStore 虚拟根
         self._setup_ui()
         self._connect_signals()
         # Page initialization immediately displays content
@@ -473,9 +477,17 @@ class FileManagerPage(QWidget):
             self._show_message(QMessageBox.Warning, "错误", f"发送授权请求失败: {e}")
 
     def _go_up(self):
-        if self.current_path == "/" or self.current_path == "/sdcard/":
+        cur = self.current_path.rstrip("/")
+        if cur in ("", "/", "/sdcard", "ms:"):
             return
-        parts = self.current_path.rstrip("/").split("/")
+        if cur.startswith("ms:"):
+            # MediaStore 虚拟目录：ms:image/DCIM → ms:image；ms:image → ms:（虚拟根）
+            parent = cur.rsplit("/", 1)[0] if "/" in cur else "ms:"
+            self.current_path = parent if parent.startswith("ms:") else "ms:"
+            self.path_input.setText(self.current_path)
+            self._refresh()
+            return
+        parts = cur.split("/")
         parts.pop()
         new_path = "/".join(parts) + "/"
         if not new_path.startswith("/"):
@@ -497,7 +509,13 @@ class FileManagerPage(QWidget):
         if not data:
             return
         if data.get('is_dir'):
-            self.current_path = self.current_path.rstrip("/") + "/" + data['name'] + "/"
+            p = data.get('path') or ''
+            if p.startswith('ms:'):
+                # MediaStore 虚拟目录：path 字段本身就是完整路径（含 ms: 前缀），直接用它，
+                # 否则会把「图片」这类中文虚拟名拼进路径导致手机端解析不出分类。
+                self.current_path = p
+            else:
+                self.current_path = self.current_path.rstrip("/") + "/" + data['name'] + "/"
             self.path_input.setText(self.current_path)
             self._refresh()
 
@@ -590,9 +608,9 @@ class FileManagerPage(QWidget):
                 return
             try:
                 self._pending_open_after_download = data['name']
-                self.manager.send_action("send_file_request", {"path": remote})
-                # 自动切换到文件传输页面
-                self._switch_to_transfer_page()
+                # request_phone_file：本次接收会自动回 file_accept（重名自动加序号），
+                # 因此不再需要自动切到「文件传输」页等用户手动点接受。
+                self.manager.request_phone_file(remote)
             except Exception as e:
                 self._pending_open_after_download = None
                 self._show_message(QMessageBox.Warning, "下载失败", str(e))
