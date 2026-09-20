@@ -51,6 +51,42 @@
                 android:gravity="center" />
         </LinearLayout>
 
+        <!-- 电脑声音：原「电脑声音」页已并入本页，这里只留一个收听开关；
+             封面与曲目信息由音频网页经 JS 桥回传，填上面那块原生封面/信息 -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="电脑声音"
+            android:textColor="#ffffff"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="4dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:background="#252525"
+            android:padding="12dp"
+            android:layout_marginBottom="16dp"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="接收电脑声音"
+                android:textColor="#e0e0e0"
+                android:textSize="14sp" />
+
+            <Switch
+                android:id="@+id/swPcAudio"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="false"
+                android:textColor="#ffffff" />
+        </LinearLayout>
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

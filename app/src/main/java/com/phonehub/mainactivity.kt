@@ -101,6 +101,11 @@ class MainActivity : AppCompatActivity() {
     // 电脑声音：常驻 WebView（退出界面后仍在后台播放），以及其后台容器
     private var pcAudioWebView: WebView? = null
     private var pcAudioHost: FrameLayout? = null
+    // 「电脑声音」页已并入「远程控制」页：收听开关在远程控制页里，
+    // 这里记住开关状态与控件引用，好让通知栏的停止动作也能把开关同步回关闭。
+    private var pcAudioListening = false
+    private var pcAudioSwitchRef: android.widget.Switch? = null
+    private var pcAudioSwitchGuard = false   // 防止程序改 isChecked 时递归触发监听器
     private var rootFrame: FrameLayout? = null
 
     companion object {
@@ -927,15 +932,6 @@ class MainActivity : AppCompatActivity() {
         }
         currentTab = index
 
-        // 进入「电脑声音」页：投屏运行中显示占位空白页（防啸叫门控），否则挂载常驻 WebView
-        if (index == 17) {
-            if (PhoneHubMirrorService.instance?.isMirrorRunning() == true) {
-                pageCache.remove(17)   // 占位页不缓存，停止投屏后重新进入会重新走门控
-            } else {
-                reparentAudioWebViewToPage()
-            }
-        }
-
         // 进入投屏页时检测无障碍服务是否开启
         if (index == 8 && PhoneHubAccessibilityService.instance == null) {
             android.os.Handler(mainLooper).postDelayed({
@@ -1011,9 +1007,8 @@ class MainActivity : AppCompatActivity() {
             11 -> { // 文件管理页
                 // 按需加载，离开时无需特殊处理
             }
-            17 -> { // 电脑声音页（WebView 收听）：退出界面后仍在后台播放，不停止、不取消通知
-                reparentAudioWebViewToHost()
-            }
+            // 17（电脑声音页）已并入「远程控制」页 —— 收听开关在 index 2，
+            // WebView 常驻后台容器，离开远程控制页继续播放，这里无需处理
         }
     }
 
@@ -1050,7 +1045,8 @@ class MainActivity : AppCompatActivity() {
             14 -> getPowerView()
             15 -> getPushWebView()
             16 -> getSettingsView()
-            17 -> getPcAudioWebView()
+            // 17（电脑声音页）已并入「远程控制」页（index 2），不再单独存在；
+            // 万一还有地方走到 17，回首页，不要再造一份远程控制页（否则会出现两个收听开关）
             else -> getHomeView()
         }
         pageCache[index] = view
@@ -1076,7 +1072,7 @@ class MainActivity : AppCompatActivity() {
         FuncInfo("文件管理", "📂", 11),
         FuncInfo("电源管理", "⚡", 14),
         FuncInfo("推送网页", "🌐", 15),
-        FuncInfo("电脑声音", "♪", 17),
+        // 「电脑声音」已并入「远程控制」页（收听开关在那里），不再单独占一个入口
         FuncInfo("设置", "⚙️", 16)
     )
 
@@ -1633,6 +1629,25 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     mediaCoverImg.visibility = android.view.View.GONE
                 }
+            }
+        }
+
+        // 电脑声音开关（原「电脑声音」页已并入本页）
+        // 打开后 WebView 挂在后台容器只出声，封面/曲名由音频网页经 JS 桥回传，
+        // 填进上面那块原生封面与媒体信息（即"替换"原来的那套）。
+        val swPcAudio = v.findViewById<android.widget.Switch>(R.id.swPcAudio)
+        pcAudioSwitchRef = swPcAudio
+        swPcAudio?.isChecked = pcAudioListening
+        swPcAudio?.setOnCheckedChangeListener { _, isChecked ->
+            if (pcAudioSwitchGuard) return@setOnCheckedChangeListener
+            if (isChecked) {
+                // 启动失败（投屏中 / 隧道不支持）→ 开关弹回关闭态
+                if (!enablePcAudio()) {
+                    pcAudioListening = false
+                    syncPcAudioSwitch()
+                }
+            } else {
+                disablePcAudio()
             }
         }
         return v
@@ -4183,20 +4198,9 @@ class MainActivity : AppCompatActivity() {
      * 电脑声音页：用 WebView 承载桌面端音频网页（http://<电脑>:4598/），
      * 关闭「需用户手势才能播放媒体」限制，实现打开即自动收听（无需手动点「开始」）。
      */
-    private fun getPcAudioWebView(): View {
-        val v = LayoutInflater.from(this).inflate(R.layout.page_pc_audio, null)
-        // 互斥（防啸叫）：投屏运行中不允许收听电脑声音——投屏内录 + 手机外放电脑声音会自激
-        if (PhoneHubMirrorService.instance?.isMirrorRunning() == true) {
-            Toast.makeText(this, "投屏中无法收听电脑声音（防止啸叫），请先停止投屏", Toast.LENGTH_LONG).show()
-            return v    // WebView 不配置、不加载，页面保持空白
-        }
-        val web = v.findViewById<WebView>(R.id.pcAudioWebView)
-        configurePcAudioWebView(web)
-        pcAudioWebView = web
-        // 进入页即显示「电脑声音」媒体通知（收听期间常驻，后台也保留）
-        ConnectionManager.showPcMediaNotification()
-        return v
-    }
+    // 说明：原 `getPcAudioWebView()`（独立「电脑声音」页）已删除 ——
+    // 电脑声音已并入「远程控制」页，由 enablePcAudio() 创建并挂到后台容器，
+    // 页面本身不再需要任何视图（封面/曲名走 JS 桥回传给原生控件）。
 
     private fun configurePcAudioWebView(web: WebView) {
         web.settings.apply {
@@ -4249,14 +4253,6 @@ class MainActivity : AppCompatActivity() {
         host.addView(web, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
     }
 
-    /** 进入电脑声音页：把 WebView 从后台容器移回页面（连接保持不变） */
-    private fun reparentAudioWebViewToPage() {
-        val web = pcAudioWebView ?: return
-        val page = pageCache[17] as? FrameLayout ?: return
-        (web.parent as? ViewGroup)?.removeView(web)
-        page.addView(web, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-    }
-
     /** 通知栏「停止播放」→ 手机端停止收听（网页 AudioContext 静音/挂起） */
     fun stopPcAudioListening() {
         pcAudioWebView?.evaluateJavascript("if(window.pcAudioStop)pcAudioStop();") { _ -> }
@@ -4265,11 +4261,73 @@ class MainActivity : AppCompatActivity() {
         // 投屏就被永久挡住。这里兜底，保证"停止收听 = 解除互斥"。
         ConnectionManager.setPcAudioWebPlaying(false)
         ConnectionManager.setPcAudioKeepAlive(false)
+        pcAudioListening = false
+        syncPcAudioSwitch()
     }
 
     /** 通知栏「开启播放」→ 手机端恢复收听 */
     fun startPcAudioListening() {
-        pcAudioWebView?.evaluateJavascript("if(window.pcAudioStart)pcAudioStart();") { _ -> }
+        val web = pcAudioWebView
+        if (web == null) {
+            // WebView 还没建（比如通知栏点了开启、但远程控制页还没打开过）→ 直接开一次收听
+            enablePcAudio()
+            return
+        }
+        web.evaluateJavascript("if(window.pcAudioStart)pcAudioStart();") { _ -> }
+    }
+
+    /** 把开关控件同步成当前收听状态（受 guard 保护，不会递归触发监听器） */
+    private fun syncPcAudioSwitch() {
+        val sw = pcAudioSwitchRef ?: return
+        if (sw.isChecked == pcAudioListening) return
+        pcAudioSwitchGuard = true
+        sw.isChecked = pcAudioListening
+        pcAudioSwitchGuard = false
+    }
+
+    /**
+     * 打开「接收电脑声音」：首次会创建 WebView 并挂到后台容器。
+     * 后台容器在 mainContainer 之下被遮挡 —— 界面上看不见（封面/曲名由原生控件显示），
+     * 但保持挂载才能持续出声，切页面、退后台也不停。
+     */
+    private fun enablePcAudio(): Boolean {
+        // 互斥（防啸叫）：投屏内录 + 手机外放电脑声音会自激
+        if (PhoneHubMirrorService.instance?.isMirrorRunning() == true) {
+            Toast.makeText(this, "投屏中无法收听电脑声音（防止啸叫），请先停止投屏",
+                Toast.LENGTH_LONG).show()
+            return false
+        }
+        // 隧道方式下访问不到音频端口（4598），明确提示，别让用户对着空页面等超时
+        if (ConnectionManager.getPcAudioWebUrl() == null) {
+            Toast.makeText(this, "当前隧道方式不支持电脑声音（无法访问 4598）",
+                Toast.LENGTH_LONG).show()
+            return false
+        }
+        var web = pcAudioWebView
+        if (web == null) {
+            web = WebView(this)
+            configurePcAudioWebView(web)   // 内部会加载音频网页
+            pcAudioWebView = web
+        }
+        val host = ensurePcAudioHost()
+        if (web.parent !== host) {
+            (web.parent as? ViewGroup)?.removeView(web)
+            host.addView(web, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+        web.evaluateJavascript("if(window.pcAudioStart)pcAudioStart();") { _ -> }
+        // 收听期间常驻的「电脑声音」媒体通知（后台也保留）
+        ConnectionManager.showPcMediaNotification()
+        pcAudioListening = true
+        syncPcAudioSwitch()
+        return true
+    }
+
+    /** 关闭「接收电脑声音」 */
+    private fun disablePcAudio() {
+        stopPcAudioListening()
+        ConnectionManager.cancelPcMediaNotification()
     }
 
     /** 网页 ↔ 原生 桥：网页按钮调用，用于同步播放状态与控制电脑媒体键 */

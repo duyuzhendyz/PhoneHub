@@ -7,64 +7,17 @@
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  /* 本页已并入手机端「远程控制」页：这里**没有任何可见 UI**，
+     只负责"收听电脑声音"这一件事 —— 封面与曲目信息通过 JS 桥
+     （PcAudioBridge.setMedia）回传给手机端原生控件显示。
+     浏览器直接打开本页时也就是一个空页面（只出声）。 */
   body {
-    margin: 0; padding: 24px;
-    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: #0f1216; color: #e8eaed; text-align: center;
+    margin: 0; padding: 0;
+    background: #1e1e1e; color: #e8eaed;
   }
-  h1 { font-size: 20px; margin: 8px 0 4px; }
-  .sub { color: #8b95a1; font-size: 13px; margin-bottom: 26px; }
-  #status { margin-top: 18px; font-size: 15px; padding: 12px; border-radius: 10px; background: #1a1f27; min-height: 20px; }
-  #info { margin-top: 10px; color: #8b95a1; font-size: 13px; }
-
-  .media { margin-top: 20px; display: flex; align-items: center; gap: 14px; background: #1a1f27; padding: 14px; border-radius: 12px; text-align: left; }
-  .media.hidden { display: none; }
-  .cover { width: 72px; height: 72px; border-radius: 8px; background: #2a2f37; object-fit: cover; flex: 0 0 auto; }
-  .meta { min-width: 0; }
-  .mtitle { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .martist { font-size: 13px; color: #8b95a1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mstatus { margin-top: 6px; font-size: 12px; color: #6b7480; }
-  .mstatus.playing { color: #36d07b; }
-
-  .controls { margin-top: 26px; }
-  #toggleBtn {
-    width: 100%; padding: 15px; font-size: 16px; font-weight: 600;
-    color: #fff; background: #2f6df0; border: none; border-radius: 12px;
-  }
-  #toggleBtn.paused { background: #2a2f37; color: #cfd6df; }
-  .skipRow { margin-top: 12px; display: flex; gap: 12px; }
-  .skipRow button {
-    flex: 1; padding: 13px; font-size: 15px; color: #cfd6df;
-    background: #1a1f27; border: none; border-radius: 12px;
-  }
-  .skipRow button:active { background: #232a33; }
-  #toggleBtn:active { filter: brightness(0.92); }
 </style>
 </head>
 <body>
-  <h1>电脑声音实时收听</h1>
-  <div class="sub">打开本页自动收听电脑正在播放的声音</div>
-
-  <div id="status">连接中…</div>
-  <div id="info"></div>
-
-  <div id="media" class="media hidden">
-    <img id="cover" class="cover" alt="">
-    <div class="meta">
-      <div id="mTitle" class="mtitle">—</div>
-      <div id="mArtist" class="martist">—</div>
-      <div id="mStatus" class="mstatus">—</div>
-    </div>
-  </div>
-
-  <div class="controls">
-    <button id="toggleBtn" onclick="pcAudioToggle()">开始播放电脑声音</button>
-    <div class="skipRow">
-      <button onclick="pcAudioPrev()">上一曲</button>
-      <button onclick="pcAudioNext()">下一曲</button>
-    </div>
-  </div>
-
 <script>
 let audioCtx = null, scriptNode = null, gainNode = null, ws = null;
 let pending = [], readPos = 0, cfg = null;
@@ -76,7 +29,10 @@ let lastPcPlaying = null;   // 上报给安卓的「电脑端是否在放声音�
 let reconnectDelay = 1000, reconnectTimer = null;
 
 const $ = (id) => document.getElementById(id);
-const statusEl = $("status"), infoEl = $("info");
+// 界面已移除，状态/信息只留在内存里供调试用（不再写 DOM）
+let lastStatusText = "", lastInfoText = "";
+function setStatus(t) { lastStatusText = t || ""; }
+function setInfo(t) { lastInfoText = t || ""; }
 
 // ===== 安卓 JS 桥（普通浏览器打开时为 undefined，需容错） =====
 function brSetListening(on) { try { if (window.PcAudioBridge) PcAudioBridge.setPlaying(!!on); } catch (e) {} }
@@ -85,13 +41,8 @@ function brSetMedia(t, a, al, c, s) { try { if (window.PcAudioBridge) PcAudioBri
 function brPrev() { try { if (window.PcAudioBridge) PcAudioBridge.prev(); } catch (e) {} }
 function brNext() { try { if (window.PcAudioBridge) PcAudioBridge.next(); } catch (e) {} }
 
-function updateToggleBtn() {
-  const btn = $("toggleBtn");
-  if (!btn) return;
-  btn.textContent = running ? "播放中" : "开始播放电脑声音";
-  if (running) btn.classList.remove("paused");
-  else btn.classList.add("paused");
-}
+/** 收听开关的按钮已随界面移除（改由手机端「远程控制」页的原生开关控制），保留空实现。 */
+function updateToggleBtn() { /* 无界面，无需刷新按钮 */ }
 
 function ensureCtx(rate) {
   if (!audioCtx) {
@@ -155,19 +106,19 @@ function audioWsUrl() {
 
 function connect() {
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
-  statusEl.textContent = "连接中…";
+  setStatus("连接中…");
   try {
     ws = new WebSocket(audioWsUrl());
   } catch (e) { onSocketDown("连接失败"); return; }
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { reconnectDelay = 1000; lastMsgAt = Date.now(); statusEl.textContent = "已连接"; };
+  ws.onopen = () => { reconnectDelay = 1000; lastMsgAt = Date.now(); setStatus("已连接"); };
   ws.onmessage = onMsg;
   ws.onclose = () => onSocketDown("已断开");
   ws.onerror = () => onSocketDown("连接错误");
 }
 
 function onSocketDown(msg) {
-  statusEl.textContent = msg + "，正在重连…";
+  setStatus(msg + "，正在重连…");
   if (ws) { try { ws.close(); } catch (e) {} ws = null; }
   scheduleReconnect();
 }
@@ -193,15 +144,15 @@ async function onMsg(ev) {
     setupGraph();
     updateToggleBtn();
     brSetListening(running);
-    infoEl.textContent = cfg.rate + "Hz / " + cfg.channels + "ch";
+    setInfo(cfg.rate + "Hz / " + cfg.channels + "ch");
     if (running && audioCtx.state === "suspended") {
-      statusEl.textContent = "轻触屏幕任意处开始播放";
+      setStatus("轻触屏幕任意处开始播放");
       document.addEventListener("touchstart", () => {
         try { audioCtx.resume(); } catch (e) {}
-        if (running) statusEl.textContent = "正在收听电脑声音";
+        if (running) setStatus("正在收听电脑声音");
       }, { once: true });
     } else {
-      statusEl.textContent = running ? "正在收听电脑声音" : "已停止收听";
+      setStatus(running ? "正在收听电脑声音" : "已停止收听");
     }
     return;
   }
@@ -243,40 +194,19 @@ function updateMedia(m) {
     brSetMedia(mediaState.title, mediaState.artist, mediaState.album, mediaState.thumbnail, mediaState.status);
   }
 
-  const mediaEl = $("media");
-  mediaEl.classList.remove("hidden");
-  const stopped = (mediaState.status === "stopped"
-                   || (!mediaState.title && !mediaState.artist && !mediaState.thumbnail));
-  if (stopped) {
-    $("mTitle").textContent = mediaState.title || "未检测到媒体播放";
-    $("mArtist").textContent = mediaState.artist || "";
-    if ($("cover").style.display !== "none") $("cover").style.display = "none";
-    return;
-  }
-  if (mediaState.thumbnail) {
-    if ($("cover").src !== mediaState.thumbnail) $("cover").src = mediaState.thumbnail;
-    if ($("cover").style.display !== "block") $("cover").style.display = "block";
-  } else {
-    if ($("cover").style.display !== "none") $("cover").style.display = "none";
-  }
-  $("mTitle").textContent = mediaState.title || "未知曲目";
-  $("mArtist").textContent = (mediaState.artist || "") + (mediaState.album ? " · " + mediaState.album : "");
+  // 界面已移除，所有展示交给手机端原生控件（上面 brSetMedia 已回传）
+  return;
 }
 
 // ===== 每秒刷新：真实播放状态（按是否有声音判断）=====
 setInterval(() => {
   const now = Date.now();
   const playing = (now - lastAudioAt) < 2000;
-  const st = $("mStatus");
-  if (st) {
-    if (playing) { st.textContent = "播放中"; st.classList.add("playing"); }
-    else { st.textContent = mediaState.status === "stopped" ? "未播放" : "已暂停"; st.classList.remove("playing"); }
-  }
   // 把「电脑端是否在放声音」上报给安卓，用于通知栏播放/暂停图标
   if (playing !== lastPcPlaying) { lastPcPlaying = playing; brSetPcPlaying(playing); }
   if (ws && ws.readyState === 1) {
-    statusEl.textContent = !running ? "已停止收听（点按钮恢复）"
-                                     : (playing ? "正在收听电脑声音" : "已连接（电脑端暂无声音）");
+    setStatus(!running ? "已停止收听（点按钮恢复）"
+                                     : (playing ? "正在收听电脑声音" : "已连接（电脑端暂无声音）"));
     if (now - lastMsgAt > 8000) onSocketDown("连接超时");
   } else if (!reconnectTimer && (!ws || ws.readyState === 3)) {
     scheduleReconnect();
