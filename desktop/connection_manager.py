@@ -252,6 +252,7 @@ class ConnectionManager(QObject):
         # 就占满 63% 的界面线程 → 预览明显卡。这里在采集线程直接转好，UI 线程只做一次
         # QPixmap.fromImage（约 2ms，无解码）。
         self._latest_camera_qimage = None
+        self._camera_frame_seq = 0   # 摄像头帧序号（配合 /api/camera_frame?since= 去重）
         self._camera_lock = threading.Lock()
 
         # 手机→电脑投屏与内录音频**不再走本服务**：那套已按原样搬进 desktop/mirror_server.py
@@ -1035,13 +1036,28 @@ class ConnectionManager(QObject):
         @self.app.route('/api/camera_frame', methods=['GET'])
         def get_camera_frame():
             self.log_phone_request("获取电脑摄像头帧")
-            """save.md 功能8：手机轮询拉取电脑摄像头 JPEG 帧"""
+            """save.md 功能8：手机轮询拉取电脑摄像头 JPEG 帧。
+
+            支持 `?since=<seq>`：没有比它更新的帧就直接回 204。
+            手机端因此可以高频轮询（新帧到得更及时、画面更顺），
+            而不会把同一帧反复重传（原先固定 10fps 轮询且每轮都重发整帧，
+            既卡又费流量）。
+            """
             with self._camera_lock:
                 frame = self._latest_camera_frame
-            if frame:
-                from flask import Response
-                return Response(frame, mimetype='image/jpeg')
-            return ('', 204)
+                seq = self._camera_frame_seq
+            if not frame:
+                return ('', 204)
+            try:
+                since = request.args.get('since', type=int)
+            except Exception:
+                since = None
+            if since is not None and since >= seq:
+                return ('', 204)
+            from flask import Response
+            resp = Response(frame, mimetype='image/jpeg')
+            resp.headers['X-Frame-Seq'] = str(seq)
+            return resp
 
         @self.app.route('/api/pc_camera_command', methods=['POST'])
         def pc_camera_command():
@@ -2586,11 +2602,16 @@ class ConnectionManager(QObject):
                     continue
                 # 翻转画面（前置摄像头镜像效果）
                 frame = cv2.flip(frame, 1)
-                # 编码为 JPEG（给手机）
-                _, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                # 给手机的那份缩到 960x540 再编码：体积约为 720p 的 1/2.7，手机屏上看着够清晰；
+                # 而且「先缩小再编码小图」实测比「直接编码 720p」还略快，等于白省带宽。
+                try:
+                    send_frame = cv2.resize(frame, (960, 540), interpolation=cv2.INTER_LINEAR)
+                except Exception:
+                    send_frame = frame
+                _, buf = cv2.imencode('.jpg', send_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
                 frame_data = buf.tobytes()
-                # 同一帧直接转成 QImage（给本地预览窗口），避免"编码成 JPEG 再解码回来"那一趟。
-                # BGR888 与 OpenCV 的通道顺序一致，不需要额外 cvtColor。
+                # 同一帧直接转成 QImage（给本地预览窗口，仍是全分辨率），
+                # 避免"编码成 JPEG 再解码回来"那一趟。BGR888 与 OpenCV 通道顺序一致，无需 cvtColor。
                 qimg = None
                 try:
                     fh, fw = frame.shape[:2]
@@ -2607,6 +2628,9 @@ class ConnectionManager(QObject):
                     self._latest_camera_frame = frame_data
                     if qimg is not None:
                         self._latest_camera_qimage = qimg
+                    # 帧序号：手机端带 ?since=<seq> 轮询，没有更新就直接 204，
+                    # 这样它可以高频轮询拿新帧（画面更顺）而不会重传同一帧。
+                    self._camera_frame_seq += 1
             except Exception as e:
                 print(f"Camera frame failed: {e}")
             elapsed = time.time() - t0

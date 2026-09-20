@@ -3925,22 +3925,37 @@ object ConnectionManager {
             } else {
                 "http://$ip:$connectPort"
             }
+            // 帧序号：带上 ?since= 让电脑端在没有新帧时直接回 204。
+            // 原先固定 10fps 轮询且每轮都重发整帧 —— 手机端最多只能看到 10fps（很卡），
+            // 而且同一帧被反复下载。现在可以高频轮询，只在真有新帧时才收数据。
+            var lastSeq = -1
+            var seqSupported = true
             while (isActive) {
                 try {
-                    val resp = client?.get("$baseUrl/api/camera_frame") {
+                    val resp = client?.get("$baseUrl/api/camera_frame?since=$lastSeq") {
                         timeout { requestTimeoutMillis = 3000 }
                     }
                     if (resp?.status == HttpStatusCode.OK) {
+                        val seqHeader = resp.headers["X-Frame-Seq"]
+                        if (seqHeader != null) {
+                            seqHeader.toIntOrNull()?.let { lastSeq = it }
+                        } else {
+                            // 电脑端是旧版本（不带序号）→ 退回慢轮询，避免反复下载同一帧
+                            seqSupported = false
+                        }
                         val bytes = resp.readBytes()
                         if (bytes.isNotEmpty()) {
-                            _pcCameraFrame.emit(bytes)
+                            // tryEmit 而不是 emit：消费端（解码+显示）偶尔慢时宁可丢掉这一帧，
+                            // 也不要阻塞轮询协程导致后续帧一起变旧 —— 实时预览里"新"比"全"重要。
+                            _pcCameraFrame.tryEmit(bytes)
                         }
                     }
+                    // 204 = 没有比 lastSeq 更新的帧，什么都不用做
                 } catch (e: Exception) {
                     // 超时或错误，继续轮询
                 }
-                // 10fps 轮询间隔
-                delay(100)
+                // 约 25fps 轮询（新帧到得更及时、画面更顺）；旧版电脑端退回 10fps
+                delay(if (seqSupported) 40 else 100)
             }
         }
     }

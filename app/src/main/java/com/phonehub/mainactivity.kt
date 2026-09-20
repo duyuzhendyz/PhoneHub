@@ -2959,22 +2959,10 @@ class MainActivity : AppCompatActivity() {
 
         // Removed btnCameraStop (分享相机画面 button) per M12/S8c
 
-        // S8b: 收集电脑摄像头推流帧（收到PC发送的画面后显示）
-        lifecycleScope.launch {
-            ConnectionManager.pcCameraFrame.collect { frameData ->
-                if (frameData.isNotEmpty() && cameraImageView != null) {
-                    val bmp = android.graphics.BitmapFactory.decodeByteArray(frameData, 0, frameData.size)
-                    if (bmp != null) {
-                        cameraImageView?.setImageBitmap(bmp)
-                        cameraImageView?.visibility = View.VISIBLE
-                    } else {
-                        cameraImageView?.visibility = View.GONE
-                    }
-                } else {
-                    cameraImageView?.visibility = View.GONE
-                }
-            }
-        }
+        // 电脑摄像头帧的显示统一由全局那个收集器负责（见 onCreate 里
+        // lifecycleScope.launch(Dispatchers.IO) { ConnectionManager.pcCameraFrame.collect ... }）。
+        // 这里原先又挂了一个收集器，而且跑在主线程上 decodeByteArray —— 同一帧被解码两次，
+        // 其中一次还卡界面线程（电脑摄像头 10fps 时明显掉帧）。已删除，避免重复解码与主线程解码。
 
         return v
 
@@ -4764,12 +4752,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
         // save.md 功能8：收集电脑摄像头帧并显示（2秒无新帧则清空）
+        // 解码放在 IO 线程（原先主线程解码会卡界面），只解码一次；空帧直接忽略。
         lifecycleScope.launch(Dispatchers.IO) {
             ConnectionManager.pcCameraFrame.collect { jpegBytes ->
+                if (jpegBytes.isEmpty()) return@collect
                 val bmp = android.graphics.BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
                 if (bmp != null) {
                     withContext(Dispatchers.Main) {
                         cameraImageView?.setImageBitmap(bmp)
+                        // 有画面了才显示（视图初始为 GONE）
+                        cameraImageView?.visibility = View.VISIBLE
                         // 重置超时计时
                         cameraFrameTimeoutRunnable?.let { frameTimeoutHandler.removeCallbacks(it) }
                         cameraFrameTimeoutRunnable = Runnable {
