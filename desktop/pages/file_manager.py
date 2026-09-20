@@ -30,11 +30,11 @@ class FileManagerPage(QWidget):
     def __init__(self, manager):
         super().__init__()
         self.manager = manager
-        # 默认打开 MediaStore 虚拟根（图片/视频/音频/下载/文档）。
-        # 不能再用 /storage/emulated/0/：Android 10 + targetSdk 36 强制 Scoped Storage，
-        # 而 MANAGE_EXTERNAL_STORAGE 是 Android 11+ 才有的权限 —— 手机上拿不到该权限时
-        # 直接列这个路径只会得到空列表，用户看到的就是「看不到手机文件」。
-        self.current_path = "ms:"  # MediaStore 虚拟根
+        # 默认打开手机的内部存储根目录（用户要求）。
+        # 手机端已加 requestLegacyExternalStorage，Android 10 上可恢复对公共目录的直接访问；
+        # 若某些设备仍读不到该目录，手机会自动降级返回 MediaStore 媒体库（图片/视频/音频/下载/文档），
+        # 并把实际路径回传，这里会把路径栏更新成真实位置。
+        self.current_path = "/storage/emulated/0/"
         self._setup_ui()
         self._connect_signals()
         # Page initialization immediately displays content
@@ -514,6 +514,9 @@ class FileManagerPage(QWidget):
                 # MediaStore 虚拟目录：path 字段本身就是完整路径（含 ms: 前缀），直接用它，
                 # 否则会把「图片」这类中文虚拟名拼进路径导致手机端解析不出分类。
                 self.current_path = p
+            elif p.startswith('/'):
+                # 手机返回的绝对路径最可靠（避免自己拼出双斜杠或别名路径）
+                self.current_path = p if p.endswith('/') else p + '/'
             else:
                 self.current_path = self.current_path.rstrip("/") + "/" + data['name'] + "/"
             self.path_input.setText(self.current_path)
@@ -575,7 +578,9 @@ class FileManagerPage(QWidget):
         if not data or data.get('is_dir'):
             self._show_message(QMessageBox.Information, "提示", "请选择文件而非文件夹")
             return
-        remote = self.current_path.rstrip("/") + "/" + data['name']
+        # 优先用手机返回的 path 字段（绝对路径，或 MediaStore 的 ms:uri: 标记），
+        # 自己拼接容易在别名路径/尾斜杠上出错
+        remote = (data.get('path') or '').strip() or (self.current_path.rstrip("/") + "/" + data['name'])
         if self.manager.current_channel == "adb":
             # ADB 模式：让用户选择保存目录
             target_dir = QFileDialog.getExistingDirectory(self, "选择保存目录")

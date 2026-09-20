@@ -729,14 +729,35 @@ object ConnectionManager {
     }
 
     /**
-     * 检查是否拥有 MANAGE_EXTERNAL_STORAGE 权限（Android 11+ 用于访问全部文件）
+     * 是否真的能读公共存储目录（/storage/emulated/0/ 等）。
+     *
+     * **不要用「查权限声明」来判断，那会骗人**：
+     * - `MANAGE_EXTERNAL_STORAGE` 在 Android 10 上根本不存在（Android 11+ 才有），声明了也永远是 false；
+     * - `READ_EXTERNAL_STORAGE` 即使 granted，只要 targetSdk≥29 且没开 legacy 存储，
+     *   在 Android 10 上仍受 Scoped Storage 限制，裸 File 访问存储根目录照样读不到。
+     *
+     * 所以这里做「真读一次」的探针：**能列出目录才算有权限**（本项目在写目录那侧也吃过同样的教训）。
      */
     fun hasStoragePermission(): Boolean {
         val ctx = context ?: return false
-        return ContextCompat.checkSelfPermission(
-            ctx,
-            Manifest.permission.MANAGE_EXTERNAL_STORAGE
-        ) == PackageManager.PERMISSION_GRANTED
+        // Android 11+ 且已授予「所有文件访问」→ 直接放行
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            try {
+                if (Environment.isExternalStorageManager()) return true
+            } catch (_: Exception) {
+            }
+        }
+        // 其余情况一律实测：读权限是否已授 + 能否真的列出存储根目录
+        if (ContextCompat.checkSelfPermission(
+                ctx, Manifest.permission.READ_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) return false
+        return try {
+            val root = Environment.getExternalStorageDirectory()
+            !root?.listFiles().isNullOrEmpty()
+        } catch (e: Exception) {
+            false
+        }
     }
 
     /**
@@ -4031,6 +4052,17 @@ object ConnectionManager {
         FileEntry("文档 / 其他", "ms:doc", 0, true, 0)
     )
 
+    /** 是否是存储根目录（电脑端默认就是打开这里）。 */
+    private fun isStorageRootPath(path: String): Boolean {
+        val p = path.trim().trimEnd('/')
+        if (p.isEmpty()) return true
+        val roots = listOf(
+            "/storage/emulated/0", "/sdcard",
+            Environment.getExternalStorageDirectory()?.absolutePath?.trimEnd('/') ?: ""
+        )
+        return roots.any { it.isNotEmpty() && it == p }
+    }
+
     /**
      * 用 MediaStore 枚举某一层目录。
      *
@@ -4205,13 +4237,12 @@ object ConnectionManager {
                     return@launch
                 }
 
-                // ② 有 MANAGE_EXTERNAL_STORAGE（Android 11+）→ 按真实文件系统路径浏览
+                // ② 能真的读到公共存储（有 legacy 存储或 Android 11+ 的「所有文件访问」）
+                //    → 按真实文件系统路径浏览，电脑端默认就是 /storage/emulated/0/
                 var files: Array<File>? = null
                 var usedPath = path
 
-                // 检查是否有MANAGE_EXTERNAL_STORAGE权限
                 if (hasStoragePermission()) {
-                    // 有权限，可以直接访问
                     val dir = File(path)
                     if (dir.exists() && dir.isDirectory) {
                         files = dir.listFiles()
@@ -4232,6 +4263,13 @@ object ConnectionManager {
                 }
 
                 if (files == null || files.isEmpty()) {
+                    // 存储根目录也读不到（例如设备不支持 legacy 存储、又没有「所有文件访问」）
+                    // → 降级为 MediaStore 媒体库，至少让电脑端看得到内容，而不是一片空白。
+                    if (isStorageRootPath(path)) {
+                        Log.i(TAG, "存储根目录不可读，降级为 MediaStore 媒体库")
+                        sendFileListEntries("ms:", mediaStoreRoots())
+                        return@launch
+                    }
                     // 不再自动跳转系统设置页（避免每次连接都被弹到应用详情/设置页）
                     // 改为上报 need_storage_permission，由 PC 端显示「授予存储权限」按钮，用户点按才跳转
                     val needPerm = !hasStoragePermission()

@@ -3624,11 +3624,11 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
-                    list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
-                        pcCurPath = drives[pos].name
-                        pcInDrives = false
-                        refreshPcFiles()
-                    }
+                    // 注意：这里**不要**再设 list.onItemClickListener。
+                    // 列表的点击统一由下方那个处理器负责（按 pcInDrives 分支 + 越界保护）。
+                    // 曾经在此处又设了一个直接用 drives[pos] 的监听器，它会覆盖统一处理器；
+                    // 而 refreshPcFiles() 又不会把它清掉 → 在文件列表里点第 N 行时拿 N 去索引
+                    // 磁盘数组，直接 IndexOutOfBoundsException 闪退（Index: 5, Size: 5）。
                 }
             }
         }

@@ -19,6 +19,7 @@ from flask import Flask, request, jsonify, send_file, Response
 logging.getLogger('werkzeug').setLevel(logging.ERROR)
 from flask.logging import default_handler
 from PyQt5.QtCore import QObject, pyqtSignal, QThread
+from PyQt5.QtGui import QImage
 from collections import deque
 
 # 封面压缩+缓存（与 4599 音频网页链路共用同一份实现，见 desktop/media_cover.py）。
@@ -245,7 +246,12 @@ class ConnectionManager(QObject):
         # save.md 功能8：电脑摄像头→手机推流
         self._pc_camera_running = False
         self._pc_camera_thread = None
-        self._latest_camera_frame = None  # bytes (JPEG)
+        self._latest_camera_frame = None  # bytes (JPEG)，给手机
+        # 同一个采集帧的 QImage 版本，给「电脑摄像头预览」窗口本地显示。
+        # 为什么要多存一份：解码一张 1280x720 JPEG 实测要 25ms，放在 UI 线程上 25fps
+        # 就占满 63% 的界面线程 → 预览明显卡。这里在采集线程直接转好，UI 线程只做一次
+        # QPixmap.fromImage（约 2ms，无解码）。
+        self._latest_camera_qimage = None
         self._camera_lock = threading.Lock()
 
         # 手机→电脑投屏与内录音频**不再走本服务**：那套已按原样搬进 desktop/mirror_server.py
@@ -2527,38 +2533,85 @@ class ConnectionManager(QObject):
         self._pc_camera_running = False
         with self._camera_lock:
             self._latest_camera_frame = None
+            self._latest_camera_qimage = None
 
     def _pc_camera_loop(self):
-        """摄像头采集循环：用 OpenCV 采集，约10fps，JPEG质量70%，16:9比例"""
+        """电脑摄像头采集循环：OpenCV 采集 → JPEG 编码，供「电脑摄像头预览」窗口与手机查看。
+
+        修「本地看就很卡」的两个关键点：
+        1. **必须把采集缓冲清到 1 帧**。OpenCV 默认后端会在驱动/后端里缓存好几帧，
+           而摄像头是 30fps、我们只取 10~25fps → 缓冲越积越多 → 预览永远显示几百毫秒前的画面，
+           看起来就是"很卡、很滞后"。Windows 上要用 CAP_DSHOW 打开，CAP_PROP_BUFFERSIZE 才生效。
+        2. 节奏用「目标间隔 − 实际耗时」补睡，而不是固定 `sleep(0.1)`。
+           固定值会把帧率压到 ~7fps（read 本身还要等摄像头出帧 + 编码耗时）。
+        """
         try:
             import cv2
         except ImportError:
             print("摄像头推流需要 opencv-python: pip install opencv-python")
             self._pc_camera_running = False
             return
-        cap = cv2.VideoCapture(0)
+        cap = None
+        # Windows 优先 DirectShow：CAP_PROP_BUFFERSIZE 在 DSHOW 下才可靠生效
+        try:
+            cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                cap = None
+        except Exception:
+            cap = None
+        if cap is None:
+            cap = cv2.VideoCapture(0)
         if not cap.isOpened():
             print("无法打开电脑摄像头")
             self._pc_camera_running = False
             return
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # 只保留最新一帧，避免预览滞后
+        except Exception:
+            pass
         # 设置 16:9 分辨率（1280x720）
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        target_dt = 1.0 / 25.0
         while self._pc_camera_running:
+            t0 = time.time()
             try:
                 ret, frame = cap.read()
                 if not ret:
+                    time.sleep(0.05)
                     continue
                 # 翻转画面（前置摄像头镜像效果）
                 frame = cv2.flip(frame, 1)
-                # 编码为 JPEG
+                # 编码为 JPEG（给手机）
                 _, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
                 frame_data = buf.tobytes()
+                # 同一帧直接转成 QImage（给本地预览窗口），避免"编码成 JPEG 再解码回来"那一趟。
+                # BGR888 与 OpenCV 的通道顺序一致，不需要额外 cvtColor。
+                qimg = None
+                try:
+                    fh, fw = frame.shape[:2]
+                    bgr888 = getattr(QImage, 'Format_BGR888', None)
+                    if bgr888 is not None:
+                        qimg = QImage(frame.data, fw, fh, frame.strides[0], bgr888).copy()
+                    else:
+                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        qimg = QImage(rgb.data, fw, fh, rgb.strides[0],
+                                      QImage.Format_RGB888).copy()
+                except Exception:
+                    qimg = None
                 with self._camera_lock:
                     self._latest_camera_frame = frame_data
+                    if qimg is not None:
+                        self._latest_camera_qimage = qimg
             except Exception as e:
                 print(f"Camera frame failed: {e}")
-            time.sleep(0.1)  # 10fps
+            elapsed = time.time() - t0
+            if elapsed < target_dt:
+                time.sleep(target_dt - elapsed)
         cap.release()
 
     # 说明：手机→电脑的投屏画面/内录音频、PC 端录制、反控坐标校准，曾在这里实现；

@@ -19,10 +19,13 @@ class CameraCanvas(QFrame):
         self._reused_pix = QPixmap()
         self._cached_scaled = None
         self._cached_size = None
-        self.setMinimumSize(320, 240)
+        # 最小尺寸别设太大：手机竖着拿时画面是竖的（如 720x1280），
+        # 最小宽度过大会让窗口贴合不了竖屏比例、两侧长期留黑边
+        self.setMinimumSize(200, 150)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        c = _c()
-        self.setStyleSheet(f"background-color: #000; border: 1px solid {c['border']};")
+        # 纯黑画面底，**不要描边**：画面比例与窗口不一致时两侧会露出这层背景，
+        # 原先这里有一圈 1px 的主题色描边，浅色主题下是 #D6D6D6 —— 看起来就是"窗口右边有白边"。
+        self.setStyleSheet("background-color: #000000;")
 
     def load_frame(self, frame_data):
         """直接解码 JPEG 数据到复用的 QPixmap"""
@@ -35,6 +38,19 @@ class CameraCanvas(QFrame):
         self._pixmap = pix
         self._cached_scaled = None
         self.update()
+
+    def set_qimage(self, img):
+        """直接用采集线程转好的 QImage 更新画面。
+
+        比 load_frame(JPEG) 便宜得多：这里只做一次像素拷贝（QPixmap.fromImage，约 2ms），
+        而 load_frame 要解码 JPEG（1280x720 实测 25ms，在 UI 线程上就是卡顿主因）。
+        """
+        try:
+            self._pixmap = QPixmap.fromImage(img)
+            self._cached_scaled = None
+            self.update()
+        except Exception:
+            pass
 
     def clear(self):
         self._pixmap = None
@@ -62,11 +78,20 @@ class CameraWindow(QWidget):
     """独立摄像头查看窗口：等比缩放，最高60fps显示
     支持手机摄像头画面（来自 camera_frame_received 信号）
     和电脑摄像头预览（从 manager._latest_camera_frame 拉取）
+
+    这是**独立顶层窗口**（不是主窗口的子控件）：有最小化/关闭按钮、独立任务栏项，
+    可自由拖动缩放。快捷键：T 切换置顶、Esc 关闭。
     """
+
+    # 连续多久收不到帧就认为推流已停止 → 自动关窗（手机端自己 2 秒无帧也会停推流）
+    STREAM_IDLE_CLOSE_SEC = 5.0
 
     def __init__(self, manager, mode="phone", parent=None):
         """mode: 'phone' = 查看手机摄像头, 'pc' = 电脑摄像头本地预览"""
-        super().__init__(parent, Qt.Window)
+        # 显式带上窗口按钮标志，确保是带标题栏/最小化/关闭的独立窗口
+        super().__init__(parent, Qt.Window
+                         | Qt.WindowMinMaxButtonsHint
+                         | Qt.WindowCloseButtonHint)
         self.manager = manager
         self.mode = mode
         if mode == "phone":
@@ -76,14 +101,21 @@ class CameraWindow(QWidget):
         self._pix = QPixmap()
         self._latest_frame = None
         self._last_pc_frame_ref = None  # 上次解码的电脑摄像头帧引用（判重，避免同帧重复解码）
+        self._last_pc_qimage_ref = None  # 上次显示的 QImage 引用（判重）
         self._last_frame_time = 0  # 上次收到帧的时间
         self._aspect_ratio = 16.0 / 9.0
         self._resizing = False
+        self._topmost = False       # 默认不置顶（与「手机屏幕」窗口保持一致的偏好），按 T 切换
+        self._fps = 0.0
+        self._fps_count = 0
+        self._fps_window_start = time.time()
+        self._frame_size = ""
         self._setup_ui()
         self._display_timer = QTimer(self)
         self._display_timer.setInterval(16)
         self._display_timer.timeout.connect(self._flush_frame)
         self.resize(640, 480)
+        self._update_status()
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -91,6 +123,72 @@ class CameraWindow(QWidget):
         layout.setSpacing(0)
         self.canvas = CameraCanvas()
         layout.addWidget(self.canvas, 1)
+        # 底部状态条：分辨率 / 显示帧率 / 置顶状态 + 快捷键提示。
+        # 帧率在这里能直接看出"卡不卡"，不用去翻日志。
+        self.status = QLabel("")
+        self.status.setFixedHeight(20)
+        self.status.setStyleSheet(
+            "background:#1b1b1b; color:#b0b0b0; padding-left:8px; font-size:11px;")
+        layout.addWidget(self.status, 0)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.close()
+            return
+        if key == Qt.Key_T:
+            self._set_topmost(not self._topmost)
+            return
+        super().keyPressEvent(event)
+
+    def _set_topmost(self, on):
+        """切换置顶。改窗口标志后必须重新 show 才生效。"""
+        self._topmost = bool(on)
+        flags = self.windowFlags()
+        if self._topmost:
+            flags |= Qt.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.show()
+        self._update_status()
+
+    def _update_status(self):
+        try:
+            bits = []
+            if self._frame_size:
+                bits.append(self._frame_size)
+            bits.append("%.1f fps" % self._fps)
+            bits.append("置顶: 开" if self._topmost else "置顶: 关")
+            bits.append("T 置顶 · Esc 关闭")
+            self.status.setText("   ".join(bits))
+        except Exception:
+            pass
+
+    def _tick_fps(self, w, h):
+        """统计显示帧率（每秒刷新一次状态条）。"""
+        self._fps_count += 1
+        now = time.time()
+        elapsed = now - self._fps_window_start
+        if elapsed >= 1.0:
+            self._fps = self._fps_count / elapsed
+            self._fps_count = 0
+            self._fps_window_start = now
+            if w and h:
+                self._frame_size = "%dx%d" % (w, h)
+            self._update_status()
+
+    def _fit_window_to_aspect(self):
+        """把窗口宽度贴合「画布高度 × 画面比例」，避免两侧留黑边。"""
+        try:
+            ch = max(120, self.canvas.height())
+            target_w = max(200, int(ch * self._aspect_ratio))
+            if abs(target_w - self.width()) > 2:
+                self._resizing = True
+                self.resize(target_w, self.height())
+                self._resizing = False
+        except Exception:
+            pass
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -128,10 +226,11 @@ class CameraWindow(QWidget):
         now = time.time()
         if self.mode == "phone":
             if not self._latest_frame:
-                # 超过2秒没收到帧，清空画面
-                if self._last_frame_time > 0 and now - self._last_frame_time > 2.0:
+                # 推流已停止（手机端点了停止 / 摄像头被占用 / 断网）→ 直接关窗，
+                # 不要留一个"等待摄像头画面..."的空窗口在那儿。
+                if self._last_frame_time > 0 and now - self._last_frame_time > self.STREAM_IDLE_CLOSE_SEC:
                     self._last_frame_time = 0
-                    self.canvas.clear()
+                    self.close()
                 return
             data = self._latest_frame
             self._latest_frame = None
@@ -139,15 +238,30 @@ class CameraWindow(QWidget):
                 w = self._pix.width()
                 h = self._pix.height()
                 if h > 0:
-                    self._aspect_ratio = w / h
+                    new_aspect = w / h
+                    if abs(new_aspect - self._aspect_ratio) > 0.01:
+                        self._aspect_ratio = new_aspect
+                        # 画面比例变了（例如手机从竖屏转横屏）→ 立刻贴合窗口，
+                        # 否则窗口与画面比例不一致，两侧会留黑边
+                        self._fit_window_to_aspect()
                 self.canvas.set_pixmap(self._pix)
+                self._tick_fps(w, h)
         else:
-            # 电脑摄像头预览：从 manager 拉取最新帧（引用相同则跳过，避免同帧重复解码）
+            # 电脑摄像头预览：优先用采集线程已经转好的 QImage（无解码），
+            # 拿不到时才退回旧路径（解码 JPEG）。
             try:
+                qimg = getattr(self.manager, '_latest_camera_qimage', None)
+                if qimg is not None and qimg is not self._last_pc_qimage_ref:
+                    self._last_pc_qimage_ref = qimg
+                    self.canvas.set_qimage(qimg)
+                    self._tick_fps(qimg.width(), qimg.height())
+                    return
                 frame = self.manager._latest_camera_frame
                 if frame is not None and frame is not self._last_pc_frame_ref:
                     self._last_pc_frame_ref = frame
                     self.canvas.load_frame(frame)
+                    pm = self.canvas._pixmap
+                    self._tick_fps(pm.width() if pm else 0, pm.height() if pm else 0)
             except Exception:
                 pass
 
@@ -155,11 +269,12 @@ class CameraWindow(QWidget):
         super().resizeEvent(event)
         if self._resizing:
             return
-        new_h = event.size().height()
-        target_w = int(new_h * self._aspect_ratio)
+        # 用户拖动缩放时把宽度贴合到「画布高度 × 画面比例」，避免两侧留边
+        ch = max(1, self.canvas.height())
+        target_w = max(200, int(ch * self._aspect_ratio))
         if abs(target_w - event.size().width()) > 2:
             self._resizing = True
-            self.resize(target_w, new_h)
+            self.resize(target_w, event.size().height())
             self._resizing = False
 
 

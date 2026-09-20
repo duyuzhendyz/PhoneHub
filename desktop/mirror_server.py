@@ -951,6 +951,13 @@ def api_stop():
         _finish_recording_locked()
     _active_client = None
     _session_stopped = True
+    # 手机点了「停止投屏给电脑」→ 电脑端那块「手机屏幕」预览窗口也应该跟着关掉，
+    # 不要留一个停在最后一帧的窗口在那儿（用户明确要求）。
+    # 关窗后桌面投屏页的每秒轮询会发现窗口没了并复位自己的按钮状态。
+    try:
+        kill_live_window()
+    except Exception:
+        pass
     return jsonify({"stopped": was})
 
 
