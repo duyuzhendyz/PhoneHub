@@ -107,6 +107,22 @@
   视频画布这类要纯色的区域直接 `background-color:#000` 且不要描边 —— 画面比例与窗口不一致时
   两侧留白会露出描边，看着就是"窗口右边有白边"（离屏 `grab()` 抓图像素实测确认）。
 
+## 手机端 Kotlin 常见坑（踩过两次）
+
+- **局部函数只能"先声明后用"**，互相调用会编译报 `Unresolved reference`。
+  例：`refresh` 要调 `buildAppChips`、`buildAppChips` 的点击回调又要调 `refresh`。
+  解法：`var refresh: () -> Unit = {}` 先做前向声明，在 refresh 定义处再赋值。
+  （9/13 的 `showPcFileMenu` 是同一类问题的另一面：函数被放在使用点之后。）
+- **同一个 View 上别重复设 `setOnItemClickListener`**：后设的会覆盖先设的，
+  而清理代码往往只清 adapter 不清 listener → 点列表项时用错索引越界闪退
+  （文件管理 `Index: 5, Size: 5` 就是这么来的）。一个列表只留**一个**处理器，
+  内部按当前模式分支并做边界检查。
+- **Java 嵌套接口不能当值赋给变量**：`val x = MediaStore.Files.FileColumns` 会报
+  "Classifier 'FileColumns' does not have a companion object" —— 逐处用全限定名访问其静态常量。
+- **超时式 WakeLock 必须续期**：`acquire(N)` 到点自己失效；只在 onCreate 拿一次、
+  靠 onStartCommand 补锁是不可靠的（没人再次 startService 时永不触发）。
+  续期间隔要明显小于超时值，且持锁期间 CPU 不休眠、Handler 能准时触发。
+
 ## 桌面端运行时（沿用）
 - **Python 是系统 3.8**：`F:\Program Files\python38\python.exe`（PyQt5 5.15.11 / Qt 5.15.2）。
   跑桌面脚本一律用这个解释器；`pip install` 用 `python.exe -m pip install <pkg>`（装到系统 site-packages）。
