@@ -56,7 +56,7 @@
             android:layout_height="40dp"
             android:layout_weight="1"
             android:background="#1e1e1e"
-            android:hint="按应用包名筛选..."
+            android:hint="搜索应用名 / 通知内容…"
             android:textColorHint="#666666"
             android:textColor="#ffffff"
             android:paddingHorizontal="8dp"
@@ -102,6 +102,21 @@
             android:textSize="14sp"
             android:layout_marginStart="4dp" />
     </LinearLayout>
+
+    <!-- 按应用筛选：点某个应用只看它的通知；数量多的排在前面 -->
+    <HorizontalScrollView
+        android:id="@+id/notifAppChipsScroll"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none"
+        android:layout_marginBottom="6dp">
+
+        <LinearLayout
+            android:id="@+id/notifAppChips"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
 
     <!-- 当前通知列表 -->
     <ListView

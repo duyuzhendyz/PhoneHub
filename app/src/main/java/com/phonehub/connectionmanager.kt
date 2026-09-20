@@ -5022,6 +5022,24 @@ object ConnectionManager {
 
     // ============================== 通知监听 ===============================
 
+    // 包名 → 应用显示名缓存。PackageManager 查询不便宜，而通知可能成批上报，
+    // 必须缓存；查不到时退回包名末段（比显示一长串 com.xxx.yyy 友好得多）。
+    private val appLabelCache = HashMap<String, String>()
+
+    fun appLabel(pkg: String): String {
+        if (pkg.isEmpty()) return ""
+        appLabelCache[pkg]?.let { return it }
+        val name = try {
+            val ctx = context ?: return pkg.substringAfterLast('.')
+            val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
+            ctx.packageManager.getApplicationLabel(ai).toString()
+        } catch (_: Exception) {
+            pkg.substringAfterLast('.')
+        }
+        appLabelCache[pkg] = name
+        return name
+    }
+
     fun reportNotification(item: NotificationItem) {
         scope.launch {
             _notifications.emit(item)
@@ -5030,6 +5048,8 @@ object ConnectionManager {
                 putJsonObject("data") {
                     put("action", "notification")
                     put("package", item.packageName)
+                    // 应用显示名：两端都拿它做展示与搜索，免得界面上一堆 com.xxx.yyy
+                    put("app_name", appLabel(item.packageName))
                     put("title", item.title)
                     put("text", item.text)
                     put("timestamp", item.timestamp)

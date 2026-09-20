@@ -86,7 +86,10 @@ class NotificationPopupDialog(QDialog):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(10)
 
-        app_label = BodyLabel(f"应用: {self.notif.get('package', '')}")
+        # 优先用手机端发来的应用显示名（手机侧查 PackageManager 得到的），
+        # 拿不到才退回包名末段 —— 界面上一堆 com.xxx.yyy 很难认
+        app_show = self.notif.get('app_name') or (self.notif.get('package', '') or '').split('.')[-1]
+        app_label = BodyLabel(f"应用: {app_show}")
         layout.addWidget(app_label)
 
         title = SubtitleLabel(self.notif.get('title', '(无标题)'))
@@ -529,8 +532,8 @@ class NotificationsPage(QWidget):
         title = notif.get('title', '') or '(无标题)'
         text = notif.get('text', '') or ''
         package = notif.get('package', '')
-        # 取包名最后一段
-        pkg_short = package.split('.')[-1] if package else ''
+        # 优先用手机端给的应用显示名，其次包名末段
+        pkg_short = notif.get('app_name') or (package.split('.')[-1] if package else '')
         preview = text[:40].replace('\n', ' ')
         if len(text) > 40:
             preview += "..."
@@ -539,7 +542,9 @@ class NotificationsPage(QWidget):
     def _match_search(self, notif):
         if not self._search_keyword:
             return True
-        text_full = (notif.get('title', '') + ' ' + notif.get('text', '') + ' ' + notif.get('package', '')).lower()
+        # 搜索也匹配应用显示名：用户想找"微信"不该只能打 com.tencent.mm
+        text_full = (notif.get('title', '') + ' ' + notif.get('text', '') + ' '
+                     + notif.get('package', '') + ' ' + (notif.get('app_name') or '')).lower()
         return self._search_keyword in text_full
 
     def _refresh_active_list(self):

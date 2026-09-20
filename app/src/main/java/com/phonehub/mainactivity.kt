@@ -3303,9 +3303,64 @@ class MainActivity : AppCompatActivity() {
         val btnRefresh = v.findViewById<Button>(R.id.btnNotifRefresh)
         val btnActiveTab = v.findViewById<Button>(R.id.btnNotifActiveTab)
         val btnHistoryTab = v.findViewById<Button>(R.id.btnNotifHistoryTab)
+        val chipsScroll = v.findViewById<android.widget.HorizontalScrollView>(R.id.notifAppChipsScroll)
+        val chipsBox = v.findViewById<LinearLayout>(R.id.notifAppChips)
 
         // 当前显示的 Tab："active" 或 "history"
         var currentTab = "active"
+        // 当前选中的应用筛选（null = 全部）
+        var filterPkg: String? = null
+        // 包名 → 应用显示名缓存（getApplicationInfo 不便宜，别每行都查）
+        val appLabelCache = HashMap<String, String>()
+
+        // refresh 需要调用下面的 buildAppChips，而 buildAppChips 的点击回调又需要调用 refresh ——
+        // Kotlin 的局部函数只能"先声明后用"，互相调用会 Unresolved reference，
+        // 所以用函数变量做前向声明（赋值在下面 refresh 定义处）。
+        var refresh: () -> Unit = {}
+
+        fun appLabel(pkg: String): String {
+            appLabelCache[pkg]?.let { return it }
+            val name = try {
+                val ai = packageManager.getApplicationInfo(pkg, 0)
+                packageManager.getApplicationLabel(ai).toString()
+            } catch (_: Exception) {
+                pkg.substringAfterLast('.')   // 查不到就用包名末段，别显示一长串
+            }
+            appLabelCache[pkg] = name
+            return name
+        }
+
+        /** 按应用聚合出筛选按钮；数量多的排前面，选中的高亮。 */
+        fun buildAppChips(sourceList: List<ConnectionManager.NotificationItem>) {
+            chipsBox.removeAllViews()
+            val counts = LinkedHashMap<String, Int>()
+            for (it in sourceList) counts[it.packageName] = (counts[it.packageName] ?: 0) + 1
+            // 选中的应用已经没有通知了（比如刷新后消失）→ 回到"全部"，否则会看到空列表
+            if (filterPkg != null && !counts.containsKey(filterPkg)) filterPkg = null
+            chipsScroll.visibility = if (counts.size <= 1) View.GONE else View.VISIBLE
+
+            fun addChip(text: String, pkg: String?) {
+                val b = Button(this)
+                b.text = text
+                b.textSize = 12f
+                b.isAllCaps = false
+                val selected = (pkg == filterPkg)
+                b.setTextColor(if (selected) 0xFF0B1F14.toInt() else 0xFFDDDDDD.toInt())
+                b.setBackgroundColor(if (selected) 0xFF00E676.toInt() else 0xFF2D2D2D.toInt())
+                b.setPadding(26, 4, 26, 4)
+                b.setOnClickListener { filterPkg = pkg; refresh() }
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                lp.rightMargin = 8
+                chipsBox.addView(b, lp)
+            }
+            addChip("全部(${sourceList.size})", null)
+            for (e in counts.entries.sortedByDescending { it.value }) {
+                addChip("${appLabel(e.key)}(${e.value})", e.key)
+            }
+        }
 
         v.findViewById<Button>(R.id.btnNotifWhitelist)?.setOnClickListener {
             showNotificationBlacklistDialog()
@@ -3329,11 +3384,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun refresh() {
+        refresh = {
             val q = filterEdit?.text?.toString()?.trim()?.lowercase() ?: ""
             val sourceList = if (currentTab == "active") activeNotifItems else notifHistoryItems
-            val filtered = if (q.isEmpty()) sourceList else {
-                sourceList.filter {
+            buildAppChips(sourceList)
+            var filtered: List<ConnectionManager.NotificationItem> = sourceList
+            if (filterPkg != null) filtered = filtered.filter { it.packageName == filterPkg }
+            if (q.isNotEmpty()) {
+                filtered = filtered.filter {
+                    // 搜索同时匹配：应用显示名 / 包名 / 标题 / 正文（用户想找"微信"不该只能打包名）
+                    appLabel(it.packageName).lowercase().contains(q) ||
                     it.packageName.lowercase().contains(q) ||
                     it.title.lowercase().contains(q) ||
                     it.text.lowercase().contains(q)
@@ -3342,12 +3402,16 @@ class MainActivity : AppCompatActivity() {
             val targetList = if (currentTab == "active") activeList else historyList
             if (filtered.isEmpty()) {
                 empty.visibility = View.VISIBLE
-                empty.text = if (sourceList.isEmpty()) "暂无通知" else "无匹配结果"
+                empty.text = when {
+                    sourceList.isEmpty() -> "暂无通知"
+                    filterPkg != null -> "「${appLabel(filterPkg!!)}」暂无通知"
+                    else -> "无匹配结果"
+                }
                 targetList.adapter = null
             } else {
                 empty.visibility = View.GONE
                 val displays = filtered.map {
-                    "${it.title}\n${it.text}\n[${it.packageName}] ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))}"
+                    "${it.title}\n${it.text}\n[${appLabel(it.packageName)}] ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))}"
                 }
                 targetList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
             }
