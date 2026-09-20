@@ -453,8 +453,33 @@ object ConnectionManager {
         val actionIntent: android.app.PendingIntent? = null,
         val pkg: String = "",
         val tag: String = "",
-        val id: Int = 0
-    )
+        val id: Int = 0,
+        /** 该动作是否接受输入文本（即"快捷回复"类动作）；PC 端据此显示回复输入框 */
+        val allowReply: Boolean = false,
+        /** 回复输入框的提示文字（取 RemoteInput 的 label） */
+        val replyHint: String = "",
+        /**
+         * 回复动作携带的 RemoteInput 数组。执行时必须把文本填进这些 RemoteInput
+         * 再触发 PendingIntent，否则对方应用收到的是空回复。
+         */
+        val remoteInputs: Array<android.app.RemoteInput>? = null
+    ) {
+        // data class 带数组字段时 equals/hashCode 用引用比较即可 —— 这些对象只在内存里
+        // 按标题查找，不做结构比较；显式覆写避免"数组字段"引发的意外行为。
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is NotificationAction) return false
+            return title == other.title && pkg == other.pkg && tag == other.tag && id == other.id
+        }
+
+        override fun hashCode(): Int {
+            var result = title.hashCode()
+            result = 31 * result + pkg.hashCode()
+            result = 31 * result + tag.hashCode()
+            result = 31 * result + id
+            return result
+        }
+    }
 
 
     /** 构造函数及单例初始化... */
@@ -1389,6 +1414,8 @@ object ConnectionManager {
                 // 执行通知功能按钮（通过PendingIntent发送）
                 val pkg = data["package"]?.jsonPrimitive?.contentOrNull ?: return
                 val actionTitle = data["action_title"]?.jsonPrimitive?.contentOrNull ?: ""
+                // 快捷回复：电脑端把输入的文字带过来（reply_text）
+                val replyText = data["reply_text"]?.jsonPrimitive?.contentOrNull
                 // 查找缓存的通知actions，找到匹配的PendingIntent并send
                 val notif = _notifications.replayCache.findLast {
                     it.packageName == pkg && it.actions.any { a -> a.title == actionTitle }
@@ -1396,10 +1423,25 @@ object ConnectionManager {
                 val foundAction = notif?.actions?.find { it.title == actionTitle }
                 if (foundAction?.actionIntent != null) {
                     try {
-                        foundAction.actionIntent.send()
-                        Log.i(TAG, "通知快捷操作已执行: pkg=$pkg action=$actionTitle")
+                        val ris = foundAction.remoteInputs
+                        if (!replyText.isNullOrEmpty() && !ris.isNullOrEmpty()) {
+                            // 快捷回复必须把文本塞进 RemoteInput 再 send，否则对方收到的是空回复。
+                            // 用 RemoteInput.addResultsToIntent 构造结果 Intent，再随 PendingIntent 发出。
+                            val fillIn = Intent()
+                            val bundle = android.os.Bundle()
+                            for (ri in ris) {
+                                bundle.putCharSequence(ri.resultKey, replyText)
+                            }
+                            android.app.RemoteInput.addResultsToIntent(ris, fillIn, bundle)
+                            foundAction.actionIntent.send(context, 0, fillIn)
+                            LogUtil.connI("通知快捷回复已发送: pkg=$pkg action=$actionTitle 文本长度=${replyText.length}")
+                        } else {
+                            foundAction.actionIntent.send()
+                            Log.i(TAG, "通知快捷操作已执行: pkg=$pkg action=$actionTitle")
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "notification action send failed", e)
+                        LogUtil.connE("通知快捷操作失败: pkg=$pkg action=$actionTitle", e)
                         // 回退：打开应用
                         val launchIntent = context?.packageManager?.getLaunchIntentForPackage(pkg)
                         if (launchIntent != null) {
@@ -5054,11 +5096,15 @@ object ConnectionManager {
                     put("text", item.text)
                     put("timestamp", item.timestamp)
                     // save.md 功能10：发送通知的所有功能按钮标题
+                    // allow_reply=true 的动作表示它接受文本输入（快捷回复），
+                    // 电脑端据此显示回复框并把文本随 notification_action 回传。
                     if (item.actions.isNotEmpty()) {
                         putJsonArray("actions") {
                             for (a in item.actions) {
                                 addJsonObject {
                                     put("title", a.title)
+                                    put("allow_reply", a.allowReply)
+                                    if (a.replyHint.isNotEmpty()) put("reply_hint", a.replyHint)
                                 }
                             }
                         }

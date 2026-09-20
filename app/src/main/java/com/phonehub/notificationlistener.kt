@@ -193,18 +193,38 @@ class NotificationListener : NotificationListenerService() {
         Log.d(TAG, "收到通知 [$pkg] title=$title text=$text")
 
         // save.md 功能10：提取通知的所有功能按钮（RemoteAction / Notification.Action）
+        // 顺带识别"快捷回复"类动作（带 RemoteInput），供电脑端输入文本后回填发送。
         val actions = mutableListOf<ConnectionManager.NotificationAction>()
         try {
             // Android 4.0+ Notification.Action
             n.actions?.let { arr ->
                 for (a in arr) {
                     val actTitle = a.title?.toString() ?: continue
+                    var allowReply = false
+                    var replyHint = ""
+                    var remoteInputs: Array<android.app.RemoteInput>? = null
+                    try {
+                        // 通知监听服务有权限读取别的应用通知里的 RemoteInput；
+                        // 个别 ROM 上可能拿不到，拿不到就当普通动作处理（不影响点击）。
+                        val ris = a.remoteInputs
+                        if (ris != null && ris.isNotEmpty()) {
+                            allowReply = ris.any { it.allowFreeFormInput }
+                            replyHint = ris.firstOrNull { !it.label.isNullOrEmpty() }
+                                ?.label?.toString() ?: ""
+                            remoteInputs = ris
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "读取 RemoteInput 失败: ${e.message}")
+                    }
                     actions.add(ConnectionManager.NotificationAction(
                         title = actTitle,
                         actionIntent = a.actionIntent,
                         pkg = pkg,
                         tag = sbn.tag?.toString() ?: "",
-                        id = sbn.id
+                        id = sbn.id,
+                        allowReply = allowReply,
+                        replyHint = replyHint,
+                        remoteInputs = remoteInputs
                     ))
                 }
             }

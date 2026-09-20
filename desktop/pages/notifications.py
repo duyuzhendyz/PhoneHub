@@ -101,15 +101,35 @@ class NotificationPopupDialog(QDialog):
         layout.addWidget(text)
 
         actions = self.notif.get('actions', [])
+        reply_action = None
         if actions:
             btn_row = QHBoxLayout()
             for act in actions:
                 name = act.get('title', '') if isinstance(act, dict) else str(act)
+                # 「可输入文本」的动作（快捷回复）不做成按钮，改由下面的回复框触发，
+                # 否则点了它等于发一条空回复
+                if isinstance(act, dict) and act.get('allow_reply'):
+                    if reply_action is None:
+                        reply_action = act
+                    continue
                 act_btn = PushButton(name)
                 act_btn.clicked.connect(lambda _, a=act: self._do_action(a))
                 btn_row.addWidget(act_btn)
-            btn_row.addStretch()
-            layout.addLayout(btn_row)
+            if btn_row.count() > 0:
+                btn_row.addStretch()
+                layout.addLayout(btn_row)
+
+        # 快捷回复：手机端会在动作上标 allow_reply，这里给一个输入框直接回消息
+        if reply_action is not None:
+            reply_row = QHBoxLayout()
+            self.reply_edit = LineEdit()
+            self.reply_edit.setPlaceholderText(reply_action.get('reply_hint') or '输入回复内容…')
+            self.reply_edit.returnPressed.connect(lambda: self._send_reply(reply_action))
+            reply_row.addWidget(self.reply_edit, 1)
+            self.reply_btn = PrimaryPushButton("回复")
+            self.reply_btn.clicked.connect(lambda: self._send_reply(reply_action))
+            reply_row.addWidget(self.reply_btn)
+            layout.addLayout(reply_row)
 
         bottom_row = QHBoxLayout()
         self.open_app_btn = PrimaryPushButton("打开应用并投屏")
@@ -139,6 +159,33 @@ class NotificationPopupDialog(QDialog):
                 })
             except Exception:
                 pass
+
+    def _send_reply(self, action):
+        """发送快捷回复：把输入框内容随 notification_action 回传，手机端会填进 RemoteInput 再触发。"""
+        if not self._manager:
+            return
+        try:
+            text = self.reply_edit.text().strip() if hasattr(self, 'reply_edit') else ''
+            if not text:
+                return
+            action_title = action.get('title', '') if isinstance(action, dict) else str(action)
+            self._manager.send_action("notification_action", {
+                "package": self.notif.get('package', ''),
+                "action_title": action_title,
+                "pkg": action.get('pkg', '') if isinstance(action, dict) else '',
+                "tag": action.get('tag', '') if isinstance(action, dict) else '',
+                "id": action.get('id', 0) if isinstance(action, dict) else 0,
+                "reply_text": text
+            })
+            self.reply_edit.clear()
+            # 给个即时反馈，否则用户不确定有没有发出去（手机端执行结果不会回传）
+            try:
+                InfoBar.success("已发送回复", text[:30], parent=self, duration=2000,
+                                position=InfoBarPosition.TOP)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def _delete_notification(self):
         self._delete = True
