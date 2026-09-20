@@ -32,10 +32,13 @@
   `git -c credential.helper= -c credential.helper=manager push origin master`
   （先清空 helper 列表再挂 GCM）。判断推送是否真的成功，**看 `ls-remote`**，
   不要只看 fetch 输出。
-- **`.git/refs/remotes/origin/*` 会卡住**：远端跟踪引用只存在于 packed-refs 时，
-  fetch 报"已更新"但 `rev-parse` 读出来还是旧值（`git update-ref` 也报成功却不落盘），
-  导致 `git status` 谎报 "ahead N"。解法：直接写松散引用文件
-  `.git/refs/remotes/origin/master`（优先级高于 packed-refs）。
+- **`.git/refs/remotes/origin/*` 会卡住（本机环境问题）**：`git fetch` 会打印
+  `xxxx..yyyy master -> origin/master` 表示已更新，但 `git rev-parse origin/master`
+  读出来仍是旧值，`git status` 因此谎报 "ahead N"（写松散引用 `.git/refs/remotes/origin/master`
+  或 `git update-ref` 当时能生效，但**下一次 fetch 又会被重置回去**）。
+  **判断推送成功与否一律看 `ls-remote`，不要看 fetch 输出或本地跟踪引用。**
+  想让 `git status` 干净，就把 `.git/packed-refs` 里 `refs/heads/master` 与
+  `refs/remotes/origin/master` 两行都改成当前真实哈希（**必须二进制写 + LF**，见下条）。
 - **⚠️ 绝不要用 Python 的文本模式重写 `.git/packed-refs`**：Windows 上 `io.open(p,'w')`
   会把 `\n` 转成 `\r\n`，而 **git 的 packed-refs 解析器不认 `\r`** → 所有引用瞬间全废，
   报 `fatal: git show-ref: bad ref refs/heads/master? (0000...)`、`origin/master: unknown revision`。
