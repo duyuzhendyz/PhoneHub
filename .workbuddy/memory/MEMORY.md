@@ -25,11 +25,20 @@
 
 ## 项目约定（沿用）
 - **有版本控制**：git 仓库，远端 `https://github.com/duyuzhendyz/PhoneHub.git`，分支 `master`。
-  HTTPS 推送需要 GitHub PAT（本机 GCM 缓存令牌会失效，失效时找用户要），推送命令
-  `git push origin master`。动主项目大改前仍建议先提交一次作为回滚点。
+- **推送命令（重要，别再去要 PAT）**：直接 `git push` 会报
+  `could not read Username ... terminal prompts disabled`，看着像凭据丢了，其实是全局
+  `.gitconfig` 里 `credential.helperselector.selected=<no helper>` 把助手选成了"无"，
+  而 Windows 凭据管理器里 `git:https://github.com` 的凭据一直在。用：
+  `git -c credential.helper= -c credential.helper=manager push origin master`
+  （先清空 helper 列表再挂 GCM）。判断推送是否真的成功，**看 `ls-remote`**，
+  不要只看 fetch 输出。
+- **`.git/refs/remotes/origin/*` 会卡住**：远端跟踪引用只存在于 packed-refs 时，
+  fetch 报"已更新"但 `rev-parse` 读出来还是旧值（`git update-ref` 也报成功却不落盘），
+  导致 `git status` 谎报 "ahead N"。解法：直接写松散引用文件
+  `.git/refs/remotes/origin/master`（优先级高于 packed-refs）。
 - **提交纪律（踩过坑）**：`git add -A` 前必须确认没有录制/构建产物 —— `desktop/output/`、
-  `cs_apps/**/output/`、`*.hprof`、`cs_apps/**/decompiled/` 已在 `.gitignore` 里；
-  曾经因为把 19 个 .pcm（最大 177MB）带进提交被 GitHub 以 GH001 拒绝。
+  `cs_apps/**/output/`、`cs_apps/**/decompiled/`、`*.hprof`、`desktop/livemap/data/`、
+  根目录 `_*.txt` 已在 `.gitignore` 里；曾经因为把 19 个 .pcm（最大 177MB）带进提交被 GitHub 以 GH001 拒绝。
 - 桌面端数据目录 `~/PhoneHub/data/`；Flask 端口 58627 + token 鉴权；
 - 中文注释与文档；改完更新 `HISTORY.md` 与 `.workbuddy/memory/`。
 - **构建坑**：`C:\PhoneHub` 是指向 `F:\PhoneHub` 的装入点（junction）。从 `C:\PhoneHub` 跑 gradle
@@ -46,6 +55,10 @@
   `export PATH="/c/Users/Administrator/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin:/c/Windows/System32:/c/Windows:$PATH"`
 - **真机（荣耀 9X /HLK-AL10/ Android 10、API 29、targetSdk 36）**：`adb` 在
   `android-sdk/platform-tools`；**adb daemon 每次 Bash 调用都会被回收**，先 `adb connect 192.168.3.60:5555`。
+  **手机一重启，无线调试就失效**（Android 10 的 `adb tcpip 5555` 不是持久的），症状是
+  `cannot connect ... 由于目标计算机积极拒绝 (10061)`，而 **ping 得通、IP 也没变** ——
+  这时不要怀疑网络，是手机侧 5555 没在监听，需要用户重新开启无线调试（或 USB 连一次再 `adb tcpip 5555`）。
+  判断顺序：`ping` 通不通 → `arp -a` 里在不在 → 端口拒绝就基本可以断定是无线调试被关了。
 - **该机 EMUI 会吞掉第三方 App 的 Logcat**（logcat 里查不到任何 `PhoneHub` tag），`Log.i` 等于白写。
   排查只认两个落盘日志：手机 `PHlog.txt`（`LogUtil.connI/connW`，在
   `/sdcard/Android/data/com.phonehub/files/log/`）、桌面 `~/PhoneHub/log_desktop.txt`。
@@ -53,6 +66,13 @@
   Android 10 上直接 EACCES；且 Android 10 **没有**"所有文件访问"开关（那是 Android 11+ 的
   MANAGE_EXTERNAL_STORAGE，声明了也无效）。写公共目录一律走 **MediaStore**（零权限，
   如 `MediaStore.Downloads` + `IS_PENDING`）；需要随机写/断点续传的临时文件放 `getExternalFilesDir()`。
+- **读公共目录同理，别指望 MANAGE_EXTERNAL_STORAGE**：真机是 Android 10，`hasStoragePermission()`
+  查的 MANAGE_EXTERNAL_STORAGE **恒为 false**，任何"没权限就降级列 Download"的逻辑都会
+  在 Download 为空时彻底看不到文件（电脑端"看不到手机文件"就是这个原因）。
+  正确做法是 **MediaStore 枚举**：`MediaStore.Files.getContentUri("external")` +
+  `RELATIVE_PATH` 逐层下钻（API 29+），文件条目带 `ContentUris.withAppendedId(...)` 的 URI，
+  下载时用 `ContentResolver.openInputStream` —— 公共目录里的**非媒体文件**不允许按真实路径读。
+  手机端"电脑端浏览手机文件"用的就是这套（虚拟根：图片/视频/音频/下载/文档，路径前缀 `ms:`）。
 
 ## 桌面端运行时（沿用）
 - **Python 是系统 3.8**：`F:\Program Files\python38\python.exe`（PyQt5 5.15.11 / Qt 5.15.2）。
