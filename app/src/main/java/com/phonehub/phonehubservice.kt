@@ -27,6 +27,9 @@ class PhoneHubService : Service() {
         private const val CHANNEL_ID = "phonehub_foreground"
         private const val NOTIFICATION_ID = 1001
         private const val JOB_RESTART_ID = 7777
+        // WakeLock 续期间隔：必须明显小于 acquire 时用的超时（10 分钟）。
+        // 超时式锁会自己过期，没人续期的话服务静置 10 分钟后锁就没了 → CPU 深睡 → 后台掉线。
+        private const val WAKE_RENEW_INTERVAL_MS = 5 * 60 * 1000L
 
         @Volatile
         var instance: PhoneHubService? = null
@@ -101,6 +104,23 @@ class PhoneHubService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    // WakeLock 定期续期器。
+    // 背景：保活锁是 acquire(10 分钟) 的超时锁，靠 onStartCommand 补锁是不够的 ——
+    // 没有人再次 startService 时它永远不触发，服务静置 10 分钟后锁过期，CPU 可深睡，
+    // 于是"退后台过一会儿就断/收不到推送"。这里每 5 分钟续一次，锁始终有效。
+    // （持锁期间 CPU 不休眠，Handler 能准时触发，所以续期是可靠的。）
+    private val renewHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val renewRunnable = object : Runnable {
+        override fun run() {
+            try {
+                if (wakeLock?.isHeld != true) acquireWakeLock()
+            } catch (e: Exception) {
+                Log.e(TAG, "续期 WakeLock 失败", e)
+            }
+            renewHandler.postDelayed(this, WAKE_RENEW_INTERVAL_MS)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -110,6 +130,9 @@ class PhoneHubService : Service() {
         NotificationHelper.createChannel(mgr)
         startForeground(NotificationHelper.NOTIFICATION_ID, NotificationHelper.buildNotification(this))
         acquireWakeLock()
+        // 启动定期续期（见 renewRunnable 注释：超时锁必须续，否则后台会掉线）
+        renewHandler.removeCallbacks(renewRunnable)
+        renewHandler.postDelayed(renewRunnable, WAKE_RENEW_INTERVAL_MS)
         Log.i(TAG, "PhoneHubService created")
     }
 
@@ -134,6 +157,7 @@ class PhoneHubService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        renewHandler.removeCallbacks(renewRunnable)
         releaseWakeLock()
         instance = null
         Log.w(TAG, "PhoneHubService destroyed，尝试重启")

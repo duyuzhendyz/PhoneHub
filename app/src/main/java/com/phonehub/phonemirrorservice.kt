@@ -361,6 +361,31 @@ class PhoneHubMirrorService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // CPU 锁的 acquire 超时与续期间隔。超时是为了"忘了释放也不会永久占着 CPU"，
+    // 但超时锁到点会自己失效 —— 长时间投屏（>4h）中途失效就会让 CPU 被允许深睡、
+    // 投屏开始卡。所以必须定期续期（原先 `if (wakeLock == null)` 的写法导致永不续期）。
+    private val KEEP_AWAKE_TIMEOUT_MS = 4 * 60 * 60 * 1000L
+    private val KEEP_AWAKE_RENEW_MS = 60 * 60 * 1000L
+
+    private val keepAwakeRenew = object : Runnable {
+        override fun run() {
+            try {
+                // 只有 CPU 锁是超时锁；Wi-Fi 锁是无超时的 acquire()，不需要续。
+                // 非引用计数锁：release + acquire 等于把超时重新计时。
+                // 锁已被释放（投屏已停）时这里什么都不做，不会误持锁。
+                val wl = wakeLock
+                if (wl != null && wl.isHeld) {
+                    wl.release()
+                    wl.acquire(KEEP_AWAKE_TIMEOUT_MS)
+                    Log.i(TAG, "防卡顿 CPU 锁已续期")
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "续期 CPU 锁失败: ${e.message}")
+            }
+            mainHandler.postDelayed(this, KEEP_AWAKE_RENEW_MS)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         // 静态 StateFlow 在进程重建后会残留上次会话的值，这里复位，避免新会话沿用旧状态
@@ -985,7 +1010,10 @@ class PhoneHubMirrorService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             if (wakeLock == null) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneHub:MirrorCpu")
-                    .apply { setReferenceCounted(false); acquire(4 * 60 * 60 * 1000L) } // 4h 兜底
+                    .apply { setReferenceCounted(false); acquire(KEEP_AWAKE_TIMEOUT_MS) } // 4h 兜底
+                // 启动续期，避免 4 小时后超时失效（长时间投屏）
+                mainHandler.removeCallbacks(keepAwakeRenew)
+                mainHandler.postDelayed(keepAwakeRenew, KEEP_AWAKE_RENEW_MS)
             }
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             if (wifiLock == null) {
@@ -1003,6 +1031,7 @@ class PhoneHubMirrorService : Service() {
     }
 
     private fun releaseKeepAwake() {
+        try { mainHandler.removeCallbacks(keepAwakeRenew) } catch (_: Throwable) {}
         try { wakeLock?.release() } catch (_: Throwable) {}
         wakeLock = null
         try { wifiLock?.release() } catch (_: Throwable) {}
