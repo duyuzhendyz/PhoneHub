@@ -12,9 +12,12 @@
 
 规则：
 1. **用户没提的，不主动做。** 想做什么先问，得到明确同意再动手。
-2. 这类"我生成的计划/建议文档"（`优化.md`、`路线图.md`、`移植到PhoneHub_计划.md`、
-  `cs_apps/*/README.md`、`HISTORY.md`、`head_know.md`…）**只是我自己的备忘**，
-  不是用户需求。用户已要求删除 `优化.md` 与 `路线图.md`（2026-09-20），别再去找它们。
+2. 这类"我生成的计划/建议文档"**只是我自己的备忘，不是用户需求**。
+   用户已于 2026-09-20 要求删除以下文档，**不要再去找、更不要照它们干活**：
+   `优化.md`、`路线图.md`、`cs_apps/Screen_mirroring/移植到PhoneHub_计划.md`、
+   `.trae/documents/` 下的 5 份（`phonehub-bugfix-plan.md`、`phonehub-bugfix-plan-v2.md`、
+   `phonehub-repair-plan.md`、`phonehub-p0-fix-completion-report.md`、`phonehub-p1-fix-summary.md`）。
+   （git 历史里还能翻到，但工作区已删。）
 3. 每完成一批用户交办的事，**主动汇报"你交办的做完了没有"，而不是接着开新战场**。
 4. 用户说「继续」通常指"继续你手上这件事"，不等于"随便挑活干"；不确定就直接问一句。
 
@@ -37,9 +40,9 @@
   音画 3 模式（both/audio-only/video-only）、后台双锁（PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY）；
   反向控制支持单点/拖拽/长按(返回)/两点滑动/悬浮窗点击标记/方向键像素校准。
 
-**移植计划文件**：`cs_apps/Screen_mirroring/移植到PhoneHub_计划.md`
-（对照表 + P0~P4 阶段 + 接口契约 + 风险 + 验收清单 + 回滚方案，约 6 天工作量）
-原则：**换引擎、留管道**；多 PC 扇出砍掉（主项目 1:1 配对）。
+移植当时的原则：**换引擎、留管道**；多 PC 扇出砍掉（主项目 1:1 配对）。
+（原《移植到PhoneHub_计划.md》已于 2026-09-20 按用户要求删除，不要再去找它——
+上面这几行就是它里面仍然有用的结论。）
 
 ## 项目约定（沿用）
 - **有版本控制**：git 仓库，远端 `https://github.com/duyuzhendyz/PhoneHub.git`，分支 `master`。
