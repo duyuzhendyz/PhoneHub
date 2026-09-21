@@ -286,9 +286,27 @@ object ConnectionManager {
     val transferCompleted: StateFlow<Boolean> = _transferCompleted
 
     // 传输完成详情（文件名+方向），供 MainActivity 自动记录历史
-    data class CompletedTransfer(val fileName: String, val sending: Boolean)
+    /**
+     * 一次传输完成的通知。
+     * @param localPath 本地那份文件的路径：发送时是发出的文件，接收时是刚收下的文件；
+     *                  接收完成若已发布到系统 Download，这里给的是那份 content:// Uri。
+     *                  传输历史用它做缩略图、单击打开、长按重新上传。
+     */
+    data class CompletedTransfer(
+        val fileName: String,
+        val sending: Boolean,
+        val localPath: String = ""
+    )
     private val _completedTransfer = MutableSharedFlow<CompletedTransfer>(extraBufferCapacity = 4)
     val completedTransfer: SharedFlow<CompletedTransfer> = _completedTransfer
+
+    /**
+     * 一次传输失败/被取消的通知。
+     * 传输历史要求"不管成功与否都显示"，所以失败也要报一条 —— 否则失败时历史里
+     * 什么都没有，反而更难排查（用户反馈过"传输了但历史里没有"）。
+     */
+    private val _transferFailed = MutableSharedFlow<CompletedTransfer>(extraBufferCapacity = 4)
+    val transferFailed: SharedFlow<CompletedTransfer> = _transferFailed
 
     // 「下载并打开」：手机点名要的文件，接收完成后自动用系统默认应用打开。
     // 只对"手机主动点名要"的那一次生效（PC 主动推来的文件不会自动弹开，免得打扰）。
@@ -2914,6 +2932,7 @@ object ConnectionManager {
                 pendingSend = null
                 if (accepted != true) {
                     Log.w(TAG, "sendFile: PC 未确认或拒绝，取消发送 fileId=$fileId")
+                    _transferFailed.tryEmit(CompletedTransfer(file.name, true))
                     return@launch
                 }
 
@@ -3029,6 +3048,7 @@ object ConnectionManager {
                 pendingSend = null
                 if (accepted != true) {
                     Log.w(TAG, "sendFile(Uri): PC 未确认或拒绝，取消发送 fileId=$fileId")
+                    _transferFailed.tryEmit(CompletedTransfer(fileName, true))
                     showToast("发送失败: 电脑未确认")
                     _fileTransferProgress.value = null
                     return@launch
@@ -3127,7 +3147,12 @@ object ConnectionManager {
                     resumeInfo = null
                     Log.i(TAG, "uploadStreamInternal: 上传完成, respCode=$respCode")
                     _transferCompleted.value = true
-                    _completedTransfer.tryEmit(CompletedTransfer(displayName, true))
+                    // 本地路径：文件发送给文件路径，分享/SAF 发送给 content:// Uri
+                    // （缩略图生成两种都支持，见 MainActivity.makeHistoryThumb）
+                    _completedTransfer.tryEmit(CompletedTransfer(
+                        displayName, true,
+                        resumeInfo?.file?.absolutePath ?: resumeInfo?.uri?.toString() ?: ""
+                    ))
                     _fileTransferProgress.value = null
                 } else {
                     Log.e(TAG, "uploadStreamInternal: 上传失败 respCode=$respCode")
@@ -3278,6 +3303,7 @@ object ConnectionManager {
                 val dir = receiveDir
                 if (dir == null) {
                     Log.e(TAG, "startReceiveFile: 找不到可写接收目录，放弃本次接收")
+                    _transferFailed.tryEmit(CompletedTransfer(fileName, false))
                     showToast("接收失败：找不到可写的存储目录")
                     _fileTransferProgress.value = null
                     return@launch
@@ -3382,6 +3408,7 @@ object ConnectionManager {
                     if (fileTransferCancel && !transferPaused) {
                         // 真正取消（非暂停）：清空进度，删除不完整的文件
                         Log.w(TAG, "startReceiveFile: 传输被取消，删除不完整文件")
+                        _transferFailed.tryEmit(CompletedTransfer(fileName, false))
                         try {
                             if (outFile.exists()) outFile.delete()
                             if (progressFile.exists()) progressFile.delete()
@@ -3419,7 +3446,16 @@ object ConnectionManager {
                             showToast("文件接收完成: $fileName → ${outFile.absolutePath}")
                         }
                         _transferCompleted.value = true
-                        _completedTransfer.tryEmit(CompletedTransfer(published ?: fileName, false))
+                        // 本地那份文件：已发布到系统 Download 就给 content:// Uri（暂存副本已删），
+                        // 否则给暂存文件路径。传输历史用它做缩略图 / 单击打开 / 长按重新上传。
+                        val localForHistory = if (published == null) {
+                            outFile.absolutePath
+                        } else {
+                            findPublicDownloadUri(published)?.toString() ?: ""
+                        }
+                        _completedTransfer.tryEmit(
+                            CompletedTransfer(published ?: fileName, false, localForHistory)
+                        )
                         // 「下载并打开」：这次是手机自己点名要的文件 → 收完自动打开
                         if (autoOpenAfterReceiveFileId == fileId) {
                             autoOpenAfterReceiveFileId = null

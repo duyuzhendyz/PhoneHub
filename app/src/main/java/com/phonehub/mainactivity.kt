@@ -1294,11 +1294,20 @@ class MainActivity : AppCompatActivity() {
 
     // ============================== 文件传输 ==============================
 
-    // 文件传输历史条目（time + text + direction），持久化到 SharedPreferences
-    private data class FileHistoryItem(val time: Long, val text: String, val direction: String)
+    // 文件传输历史条目，持久化到 SharedPreferences。
+    // 比早期版本多了：成功与否、本地路径、电脑侧路径（供「重新下载」）、缩略图文件名。
+    private data class FileHistoryItem(
+        val time: Long,
+        val text: String,
+        val direction: String,
+        val success: Boolean = true,
+        val localPath: String = "",
+        val pcPath: String = "",
+        val thumb: String = ""
+    )
     private val fileHistory = mutableListOf<FileHistoryItem>()
 
-    /** 从 SharedPreferences 加载文件传输历史 */
+    /** 从 SharedPreferences 加载文件传输历史（兼容早期的三字段格式） */
     private fun loadFileHistory() {
         fileHistory.clear()
         val prefs = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
@@ -1306,40 +1315,156 @@ class MainActivity : AppCompatActivity() {
         if (raw.isEmpty()) return
         for (line in raw.split("\n")) {
             if (line.isBlank()) continue
-            val parts = line.split("\t", limit = 3)
-            if (parts.size == 3) {
-                val ts = parts[0].toLongOrNull() ?: continue
-                fileHistory.add(FileHistoryItem(ts, parts[2], parts[1]))
+            val p = line.split("\t")
+            val ts = p.getOrNull(0)?.toLongOrNull() ?: continue
+            if (p.size >= 7) {
+                // 新格式：time, direction, success, text, localPath, pcPath, thumb
+                fileHistory.add(FileHistoryItem(
+                    time = ts, text = p[3], direction = p[1], success = p[2] == "1",
+                    localPath = p[4], pcPath = p[5], thumb = p[6]
+                ))
+            } else if (p.size >= 3) {
+                // 旧格式：time, direction, text（当时没有成功/路径/缩略图，按成功处理）
+                fileHistory.add(FileHistoryItem(ts, p[2], p[1]))
             }
         }
     }
 
-    /** 保存文件传输历史到 SharedPreferences */
+    /** 保存文件传输历史到 SharedPreferences（字段里的制表符/换行会破坏格式，先替换掉） */
     private fun saveFileHistory() {
+        fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ')
         val prefs = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
-        val raw = fileHistory.joinToString("\n") { "${it.time}\t${it.direction}\t${it.text}" }
+        val raw = fileHistory.joinToString("\n") {
+            listOf(
+                it.time.toString(), clean(it.direction), if (it.success) "1" else "0",
+                clean(it.text), clean(it.localPath), clean(it.pcPath), clean(it.thumb)
+            ).joinToString("\t")
+        }
         prefs.edit().putString("file_transfer_history", raw).apply()
     }
 
-    /** 追加一条文件传输历史并保存 */
-    private fun addFileHistory(text: String, direction: String) {
-        // 避免重复记录：检查整个列表中是否已存在相同条目（S1）
-        val existing = fileHistory.indexOfFirst { it.text == text && it.direction == direction }
-        if (existing >= 0) {
-            // 已存在相同记录：移到顶部（最近使用），不重复添加
-            val item = fileHistory.removeAt(existing)
-            fileHistory.add(0, item.copy(time = System.currentTimeMillis()))
-            saveFileHistory()
-            refreshFileHistoryList()
-            return
+    /**
+     * 给图片生成一张小缩略图，存在 cacheDir/file_thumbs 下，返回文件名。
+     *
+     * 支持两种来源：本地文件路径、以及系统 Download 的 content:// Uri
+     * （接收完成的文件会被发布到系统 Download，本地暂存副本已删，所以必须支持 Uri）。
+     * 非图片、或生成失败返回空串（列表里就只显示文件名，不留空白图）。
+     * 视频/PDF 抽帧成本高、收益低，暂不做。
+     */
+    private fun makeHistoryThumb(localPath: String): String {
+        if (localPath.isEmpty()) return ""
+        return try {
+            val isContent = localPath.startsWith("content://")
+            val uri = if (isContent) android.net.Uri.parse(localPath) else null
+            val src = if (isContent) null else File(localPath)
+            if (src != null && !src.exists()) return ""
+
+            val isImage = if (isContent) {
+                (contentResolver.getType(uri!!) ?: "").startsWith("image/")
+            } else {
+                localPath.substringAfterLast('.', "").lowercase() in
+                    listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+            }
+            if (!isImage) return ""
+
+            fun openStream(): java.io.InputStream? = try {
+                if (isContent) contentResolver.openInputStream(uri!!)
+                else java.io.FileInputStream(src!!)
+            } catch (_: Exception) {
+                null
+            }
+
+            val dir = File(cacheDir, "file_thumbs").apply { mkdirs() }
+            // 用路径 + 修改时间做键：同名不同内容也能区分；命中缓存就不重复解码
+            val key = if (isContent) localPath else "${src!!.name}_${src.lastModified()}"
+            val dst = File(dir, "${key.hashCode()}.jpg")
+            if (dst.exists()) return dst.name
+
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            openStream()?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ""
+            var s = 1
+            while (bounds.outWidth / (s * 2) >= 96 && bounds.outHeight / (s * 2) >= 96) s *= 2
+            val bmp = openStream()?.use {
+                android.graphics.BitmapFactory.decodeStream(
+                    it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = s }
+                )
+            } ?: return ""
+            java.io.FileOutputStream(dst).use {
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, it)
+            }
+            bmp.recycle()
+            dst.name
+        } catch (_: Exception) {
+            ""
         }
-        fileHistory.add(0, FileHistoryItem(System.currentTimeMillis(), text, direction))
-        if (fileHistory.size > 500) fileHistory.subList(500, fileHistory.size).clear()
-        saveFileHistory()
-        refreshFileHistoryList()
     }
 
-    /** 刷新文件传输历史 ListView 显示 */
+    /** 读缩略图（列表渲染用；读不到返回 null） */
+    private fun loadHistoryThumb(name: String): android.graphics.Bitmap? {
+        if (name.isEmpty()) return null
+        return try {
+            val f = File(File(cacheDir, "file_thumbs"), name)
+            if (f.exists()) android.graphics.BitmapFactory.decodeFile(f.absolutePath) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 追加一条文件传输历史并保存。
+     *
+     * @param success 这次传输是否成功 —— 失败也记一条（用户要求"不管成功与否都显示"，
+     *                否则传输失败时历史里什么都没有，反而更难排查）
+     * @param localPath 手机本地文件路径（用来做缩略图、单击打开、长按重新上传）
+     * @param pcPath 电脑侧路径（只有"手机点名下载"的文件才知道，供长按重新下载）
+     */
+    private fun addFileHistory(
+        text: String,
+        direction: String,
+        success: Boolean = true,
+        localPath: String = "",
+        pcPath: String = ""
+    ) {
+        if (text.isEmpty()) return
+        // 去重：同方向 + 同文件名视为同一条，移到顶部并更新状态/路径
+        val existing = fileHistory.indexOfFirst { it.text == text && it.direction == direction }
+        if (existing >= 0) {
+            val item = fileHistory.removeAt(existing)
+            fileHistory.add(0, item.copy(
+                time = System.currentTimeMillis(),
+                success = success,
+                localPath = localPath.ifEmpty { item.localPath },
+                pcPath = pcPath.ifEmpty { item.pcPath }
+            ))
+        } else {
+            fileHistory.add(0, FileHistoryItem(
+                System.currentTimeMillis(), text, direction, success, localPath, pcPath, ""
+            ))
+            if (fileHistory.size > 500) fileHistory.subList(500, fileHistory.size).clear()
+        }
+        saveFileHistory()
+        refreshFileHistoryList()
+
+        // 缩略图在后台生成（要解码大图，放主线程会卡），生成完再刷一次列表
+        if (localPath.isNotEmpty() && fileHistory.firstOrNull()?.thumb.isNullOrEmpty()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val thumb = makeHistoryThumb(localPath)
+                if (thumb.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        val idx = fileHistory.indexOfFirst { it.text == text && it.direction == direction }
+                        if (idx >= 0) {
+                            fileHistory[idx] = fileHistory[idx].copy(thumb = thumb)
+                            saveFileHistory()
+                            refreshFileHistoryList()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 刷新文件传输历史 ListView（缩略图 + 成功/失败标记 + 单击打开 + 长按重传） */
     private fun refreshFileHistoryList() {
         val v = pageCache[1] ?: return
         val list = v.findViewById<ListView>(R.id.fileHistoryList) ?: return
@@ -1347,55 +1472,129 @@ class MainActivity : AppCompatActivity() {
             list.adapter = null
             return
         }
-        val displays = fileHistory.map { item ->
-            val time = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(item.time))
-            "[${item.direction}] ${item.text}\n$time"
-        }
-        list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
-        // 单击传输历史：检查文件是否存在，存在则用系统默认方式打开
-        list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
-            val item = fileHistory[pos]
-            val dir = ConnectionManager.getReceiveDir()
-            val file = if (dir != null) File(dir, item.text) else null
-            if (file != null && file.exists()) {
-                try {
-                    val uri = androidx.core.content.FileProvider.getUriForFile(
-                        this, "$packageName.fileprovider", file
-                    )
-                    val ext = item.text.substringAfterLast('.', "").lowercase()
-                    val mime = android.webkit.MimeTypeMap.getSingleton()
-                        .getMimeTypeFromExtension(ext) ?: "*/*"
-                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, mime)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(intent)
-                } catch (e: Exception) {
-                    Toast.makeText(this, "无法打开文件: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-            } else {
-                // 接收完成后文件已发布到系统 Download（不在暂存目录里了），
-                // 先按文件名从 MediaStore 找回再打开，最后才报「文件不存在」
-                val pubUri = ConnectionManager.findPublicDownloadUri(item.text)
-                if (pubUri != null) {
-                    try {
-                        val ext = item.text.substringAfterLast('.', "").lowercase()
-                        val mime = android.webkit.MimeTypeMap.getSingleton()
-                            .getMimeTypeFromExtension(ext) ?: "*/*"
-                        startActivity(Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(pubUri, mime)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        })
-                    } catch (e: Exception) {
-                        Toast.makeText(this, "无法打开文件: ${e.message}", Toast.LENGTH_SHORT).show()
-                    }
+
+        // 缩略图解码结果缓存：列表反复刷新/滑动时不重复解码
+        val thumbCache = HashMap<String, android.graphics.Bitmap?>()
+
+        list.adapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = fileHistory.size
+            override fun getItem(position: Int): Any = fileHistory[position]
+            override fun getItemId(position: Int) = position.toLong()
+
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup?): View {
+                val row = convertView
+                    ?: layoutInflater.inflate(R.layout.item_file_history, parent, false)
+                val item = fileHistory.getOrNull(position) ?: return row
+                val time = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(item.time))
+
+                row.findViewById<TextView>(R.id.histTitle)?.text = item.text
+                row.findViewById<TextView>(R.id.histSub)?.text =
+                    "[${item.direction}] $time" + if (item.success) "" else " · 未完成"
+                val status = row.findViewById<TextView>(R.id.histStatus)
+                status?.text = if (item.success) "✓" else "✗"
+                status?.setTextColor(
+                    if (item.success) 0xFF36D07B.toInt() else 0xFFE05555.toInt()
+                )
+
+                val img = row.findViewById<android.widget.ImageView>(R.id.histThumb)
+                if (item.thumb.isEmpty()) {
+                    img?.setImageDrawable(null)      // 非图片：留空底色，不显示破图
                 } else {
-                    Toast.makeText(this, "文件不存在", Toast.LENGTH_SHORT).show()
+                    val bmp = thumbCache.getOrPut(item.thumb) { loadHistoryThumb(item.thumb) }
+                    img?.setImageBitmap(bmp)
                 }
+                return row
             }
         }
+
+        // 单击：打开这份文件
+        list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
+            fileHistory.getOrNull(pos)?.let { openHistoryFile(it) }
+        }
+
+        // 长按：重新下载 / 重新上传 / 删除记录
+        list.setOnItemLongClickListener { _, _, pos, _ ->
+            fileHistory.getOrNull(pos)?.let { showHistoryItemMenu(it) }
+            true
+        }
+    }
+
+    private fun mimeOfName(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+    }
+
+    private fun openLocalFile(f: File) {
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                this, "$packageName.fileprovider", f
+            )
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeOfName(f.name))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (e: Exception) {
+            Toast.makeText(this, "没有可打开该文件的应用（${e.message}）", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 打开一条历史记录对应的文件：本地路径优先，其次系统 Download 里已发布的那份 */
+    private fun openHistoryFile(item: FileHistoryItem) {
+        val local = item.localPath.takeIf { it.isNotEmpty() }?.let { File(it) }
+        if (local != null && local.exists()) {
+            openLocalFile(local)
+            return
+        }
+        val pubUri = ConnectionManager.findPublicDownloadUri(item.text)
+        if (pubUri != null) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(pubUri, mimeOfName(item.text))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (e: Exception) {
+                Toast.makeText(this, "无法打开文件: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        Toast.makeText(this, "文件不存在（可能已被删除或移动）", Toast.LENGTH_SHORT).show()
+    }
+
+    /** 长按历史记录：按方向给出可用的操作 */
+    private fun showHistoryItemMenu(item: FileHistoryItem) {
+        val labels = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+
+        if (item.direction == "接收" && item.pcPath.isNotEmpty()) {
+            labels.add("重新下载")
+            actions.add {
+                ConnectionManager.requestPcFile(item.pcPath, openAfter = false)
+                Toast.makeText(this, "正在重新下载 ${item.text}…", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val local = item.localPath.takeIf { it.isNotEmpty() }?.let { File(it) }
+        if (local != null && local.exists()) {
+            labels.add("重新上传")
+            actions.add {
+                ConnectionManager.sendFile(local)
+                Toast.makeText(this, "正在重新上传 ${item.text}…", Toast.LENGTH_SHORT).show()
+            }
+            labels.add("打开")
+            actions.add { openLocalFile(local) }
+        }
+        labels.add("删除这条记录")
+        actions.add {
+            fileHistory.remove(item)
+            saveFileHistory()
+            refreshFileHistoryList()
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(item.text)
+            .setItems(labels.toTypedArray()) { _, which -> actions.getOrNull(which)?.invoke() }
+            .show()
     }
 
     /** 重置文件传输界面到初始空闲状态 */
@@ -3544,6 +3743,9 @@ class MainActivity : AppCompatActivity() {
     // 远程文件管理页的「返回上一级」实现（页面构建时赋值）。
     // 返回 true = 已在本页内处理，系统返回键不该退出页面。
     private var pcNavUpAction: (() -> Boolean)? = null
+    // 「手机点名下载电脑文件」时记下 文件名 → 电脑侧路径，传输完成后写进历史，
+    // 供长按记录「重新下载」用（PC 发文件只带文件名，不带路径）。
+    private val pendingPcPaths = HashMap<String, String>()
     private var currentPcDrives = listOf<ConnectionManager.PcDriveInfo>()
 
     private fun showConfirmDialog(title: String, message: String, onConfirm: () -> Unit) {
@@ -3758,13 +3960,16 @@ class MainActivity : AppCompatActivity() {
                     "打开（下载后自动打开）" -> {
                         val f = sel.firstOrNull() ?: return@setOnMenuItemClickListener true
                         val filePath = pcCurPath.trimEnd('\\') + "\\" + f.name
+                        pendingPcPaths[f.name] = filePath   // 记下电脑侧路径，供历史「重新下载」
                         // 走文件传输通道：有进度、进传输历史、收完自动用系统默认应用打开
                         ConnectionManager.requestPcFile(filePath, openAfter = true)
                         Toast.makeText(this@MainActivity, "正在从电脑接收 ${f.name}…", Toast.LENGTH_SHORT).show()
                     }
                     "下载" -> {
                         sel.forEach {
-                            ConnectionManager.requestPcFile(pcCurPath.trimEnd('\\') + "\\" + it.name)
+                            val p = pcCurPath.trimEnd('\\') + "\\" + it.name
+                            pendingPcPaths[it.name] = p
+                            ConnectionManager.requestPcFile(p)
                         }
                         Toast.makeText(this@MainActivity, "正在从电脑接收 ${sel.size} 个文件…", Toast.LENGTH_SHORT).show()
                     }
@@ -4511,7 +4716,14 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             ConnectionManager.completedTransfer.collect { transfer ->
                 val direction = if (transfer.sending) "发送" else "接收"
-                addFileHistory(transfer.fileName, direction)
+                // 手机点名下载的文件记下了电脑侧路径 → 一起写进历史，供长按「重新下载」
+                val pcPath = pendingPcPaths.remove(transfer.fileName) ?: ""
+                addFileHistory(
+                    transfer.fileName, direction,
+                    success = true,
+                    localPath = transfer.localPath,
+                    pcPath = pcPath
+                )
             }
         }
 
@@ -4519,6 +4731,20 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             ConnectionManager.autoOpenFile.collect { uri ->
                 openReceivedFile(uri)
+            }
+        }
+
+        // 传输失败/取消也记一条（用户要求"不管成功与否都显示在传输历史里"）
+        lifecycleScope.launch {
+            ConnectionManager.transferFailed.collect { transfer ->
+                val direction = if (transfer.sending) "发送" else "接收"
+                val pcPath = pendingPcPaths.remove(transfer.fileName) ?: ""
+                addFileHistory(
+                    transfer.fileName, direction,
+                    success = false,
+                    localPath = transfer.localPath,
+                    pcPath = pcPath
+                )
             }
         }
         lifecycleScope.launch {
