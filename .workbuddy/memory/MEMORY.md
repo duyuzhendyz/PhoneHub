@@ -59,13 +59,14 @@
 上面这几行就是它里面仍然有用的结论。）
 
 ## 项目约定（沿用）
-- **工作记忆只有一个真实目录**：`.workbuddy/memory/`（入库）。
-  `.workbuddy-ai/memory/` 是指向它的**目录 junction**（2026-09-21 建立），
-  所以写到哪个路径都落到同一处，不会再出现两份分叉的记忆。
-  该 junction 路径已写进 `.gitignore`（`.workbuddy-ai/memory/`），
-  **不要删掉这行**——否则 git 会穿过 junction 把同一批文件在仓库里重复收录一份。
-  若 junction 被误删重建成了真目录，先合并内容再重建 junction 并确认 `git status` 里没有
-  `.workbuddy-ai/memory/` 条目。
+- **工作记忆只有一个真实目录**：`.workbuddy/`（入库，含 `memory/` 与 `backups/`）。
+  `.workbuddy-ai` 是指向 `.workbuddy` 的**目录链接**（2026-09-21 建立，父级整体链接），
+  所以 `\.workbuddy-ai\memory\...` 与 `.workbuddy/memory/...` 是同一批文件，
+  写到哪个路径都落到同一处，不会再出现两份分叉的记忆。
+  `.workbuddy-ai/` 已整体写进 `.gitignore`，**不要删掉这行**——否则 git 会穿过链接，
+  把 `memory/` 下同一批文件在仓库里重复收录一份。
+  若链接被误删重建成了真目录：先合并内容，再重建链接，并确认
+  `git ls-files .workbuddy-ai/` 为 0、`git status` 里没有 `.workbuddy-ai/` 条目。
 - **有版本控制**：git 仓库，远端 `https://github.com/duyuzhendyz/PhoneHub.git`，分支 `master`。
 - **提交不要用 `git add -A`**：`cs_apps/` 只在本地保留（用户要求云端不要），
   `git add -A` 会把它重新推上云端。用显式路径 `git add <file>`。

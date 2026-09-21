@@ -93,7 +93,8 @@ _monitor_watch.ps1
 nyul
 E.txt
 
-# 工作记忆：真实目录是 .workbuddy/memory/（入库）；
-# .workbuddy-ai/memory 只是指向它的目录 junction，必须忽略，
-# 否则 git 会穿过链接把同一批文件在仓库里重复收录一份。
-.workbuddy-ai/memory/
+# 工作记忆：真实目录是 .workbuddy/（入库）。
+# .workbuddy-ai 是指向 .workbuddy 的目录链接（junction），必须整体忽略：
+#   1) 否则 git 会穿过链接，把 memory/ 下同一批文件在仓库里重复收录一份；
+#   2) 链接本身不是内容，不该入库。
+.workbuddy-ai/
