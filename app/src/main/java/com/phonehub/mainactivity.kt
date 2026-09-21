@@ -590,6 +590,8 @@ class MainActivity : AppCompatActivity() {
                     exitMirrorFullscreen()
                     return
                 }
+                // 远程文件管理页（11）：系统返回先回上一级目录，到"我的电脑"再按才离开页面
+                if (currentTab == 11 && pcNavUpAction?.invoke() == true) return
                 if (currentTab != 0) {
                     switchTab(0, forward = false)
                     return
@@ -1486,20 +1488,9 @@ class MainActivity : AppCompatActivity() {
             v.findViewById<TextView>(R.id.fileProgressText)?.text = "${fmtSize(currentProgress.sent)} / ${fmtSize(currentProgress.total)}"
         }
 
-        // 自动记录传输完成的历史（不需要手动点"完成"按钮）
-        lifecycleScope.launch {
-            ConnectionManager.completedTransfer.collect { transfer ->
-                val direction = if (transfer.sending) "发送" else "接收"
-                addFileHistory(transfer.fileName, direction)
-            }
-        }
-
-        // 「下载并打开」：文件收完后自动用系统默认应用打开（只对手机点名要的那次生效）
-        lifecycleScope.launch {
-            ConnectionManager.autoOpenFile.collect { uri ->
-                openReceivedFile(uri)
-            }
-        }
+        // 注意：传输完成写历史 + 「下载并打开」的自动打开，都放在 setupFlows() 里全局监听。
+        // 以前写在这里（文件传输页创建时才注册）—— 用户没打开过该页时收文件不会进历史，
+        // 表现就是"在远程控制里点了截图、传输完成了，但文件传输页的历史里没有"。
 
         // S4: 监听待用户确认接收的文件，显示"开始下载"按钮
         lifecycleScope.launch {
@@ -3550,6 +3541,9 @@ class MainActivity : AppCompatActivity() {
 
     private var pcCurPath = "C:\\"
     private var pcInDrives = true
+    // 远程文件管理页的「返回上一级」实现（页面构建时赋值）。
+    // 返回 true = 已在本页内处理，系统返回键不该退出页面。
+    private var pcNavUpAction: (() -> Boolean)? = null
     private var currentPcDrives = listOf<ConnectionManager.PcDriveInfo>()
 
     private fun showConfirmDialog(title: String, message: String, onConfirm: () -> Unit) {
@@ -3858,27 +3852,33 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 上级
-        btnUp.setOnClickListener {
-            if (pcInDrives) return@setOnClickListener
+        // 返回上一级：按钮和**系统返回键**共用这一套逻辑。
+        // 返回 true 表示已在本页内处理完（系统返回键不该退出页面）。
+        fun goUpOneLevel(): Boolean {
+            if (pcInDrives) return false      // 已在"我的电脑"，交给默认返回（回首页）
             val trimmed = pcCurPath.trimEnd('\\', '/')
             if (trimmed.length <= 3 && trimmed.isNotEmpty() && trimmed[1] == ':') {
                 refreshPcDrives()
-            } else {
-                val lastSlash = trimmed.lastIndexOf('\\')
-                val parent = when {
-                    lastSlash > 2 -> trimmed.substring(0, lastSlash)
-                    lastSlash == 2 -> trimmed.substring(0, 3)
-                    else -> null
-                }
-                if (parent != null) {
-                    pcCurPath = parent
-                    refreshPcFiles()
-                } else {
-                    refreshPcDrives()
-                }
+                return true
             }
+            val lastSlash = trimmed.lastIndexOf('\\')
+            val parent = when {
+                lastSlash > 2 -> trimmed.substring(0, lastSlash)
+                lastSlash == 2 -> trimmed.substring(0, 3)
+                else -> null
+            }
+            if (parent != null) {
+                pcCurPath = parent
+                refreshPcFiles()
+            } else {
+                refreshPcDrives()
+            }
+            return true
         }
+        pcNavUpAction = { goUpOneLevel() }
+
+        // 上级
+        btnUp.setOnClickListener { goUpOneLevel() }
 
         // 刷新
         btnRefresh.setOnClickListener {
@@ -4505,6 +4505,22 @@ class MainActivity : AppCompatActivity() {
     // ============================== Flow 收集 ==============================
 
     private fun setupFlows() {
+        // 传输完成 → 写传输历史。**必须全局监听**：以前这段在文件传输页的构建函数里，
+        // 页面没创建过就不注册，于是"在别的页面收到的文件"不会进历史
+        // （典型表现：远程控制里点截图、文件收下了，但文件传输页的历史里没有）。
+        lifecycleScope.launch {
+            ConnectionManager.completedTransfer.collect { transfer ->
+                val direction = if (transfer.sending) "发送" else "接收"
+                addFileHistory(transfer.fileName, direction)
+            }
+        }
+
+        // 「下载并打开」：文件收完后自动用系统默认应用打开（同样要全局，否则页面没打开就不生效）
+        lifecycleScope.launch {
+            ConnectionManager.autoOpenFile.collect { uri ->
+                openReceivedFile(uri)
+            }
+        }
         lifecycleScope.launch {
             ConnectionManager.connectionState.collect { state ->
                 when (state) {

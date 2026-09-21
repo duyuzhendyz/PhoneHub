@@ -672,14 +672,10 @@ class ConnectionManager(QObject):
                 else:
                     self._start_file_receive(file_id, file_name, file_size)
                     self.file_receive_started.emit(file_name, file_size, file_id)
-                    # 自动确认接收。
-                    # 以前这里只在 `_auto_accept_receive`（「文件管理」页发起下载）时才回 file_accept，
-                    # 其余情况**从来不回** —— 而手机端 sendFile 是两阶段握手，发完 send_file_head 后
-                    # 会一直等 file_accept，等不到就 120 秒后放弃、根本不上传。
-                    # 于是「快捷控制 → 手机截图」这类手机主动发的文件永远传不上来，
-                    # 文件传输页也就永远没有记录（表现就是「截图后传输历史里看不到」）。
-                    self._auto_accept_receive = False
-                    self.send_file_accept(file_id, os.path.basename(file_name))
+                    # 由「文件管理」页发起的下载：自动确认，免去切到文件传输页手动点接受
+                    if self._auto_accept_receive:
+                        self._auto_accept_receive = False
+                        self.send_file_accept(file_id, os.path.basename(file_name))
             elif action == 'transfer_control':
                 # 手机端发来的传输控制消息（暂停/继续/取消）
                 ctrl = body.get('ctrl', '')
