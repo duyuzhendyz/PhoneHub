@@ -221,6 +221,10 @@ class ConnectionManager(QObject):
         # 原先必须切到「文件传输」页手动点接受，而浏览手机文件后点下载本身已是一次明确操作，
         # 再要求二次确认会让「下载」看起来毫无反应（手机端等 120s 后自行放弃）。
         self._auto_accept_receive = False
+        # 「手机点名要文件」（远程文件管理的下载/下载并打开）的待发队列。
+        # send_file 同时只允许一个传输，多选下载时后面的会被"忙"挡掉，
+        # 所以排队，等当前这次传完再接着发（见 _flush_pc_file_queue）。
+        self._pc_file_queue = []
         # save.md：接收文件统一存到 F:\desk\手机上传
         self.receive_dir = r"F:\desk\手机上传"
         try:
@@ -603,10 +607,20 @@ class ConnectionManager(QObject):
                 open_after = bool(body.get('open_after', False))
                 if not path or not os.path.exists(path):
                     self.log(f"[PC→手机] 手机请求的文件不存在，忽略: {path}")
+                elif self.file_transfer_active:
+                    # 已有传输在进行：排队（多选下载时否则只有第一个能成功）
+                    self._pc_file_queue.append((path, open_after))
+                    self.log(f"[PC→手机] 已有传输在进行，排队等待: {os.path.basename(path)}"
+                             f"（队列 {len(self._pc_file_queue)}）")
                 else:
                     ok = self.send_file(path, auto_accept=True, open_after=open_after)
-                    self.log(f"[PC→手机] 手机请求文件: {path} → "
-                             f"{'已开始发送' if ok else '发送失败（可能有传输在进行）'}")
+                    if ok:
+                        self.log(f"[PC→手机] 手机请求文件: {path} → 已开始发送")
+                    else:
+                        # 可能是两个请求并发抢跑（手机端是多选循环发过来的）→ 排队等下一次机会
+                        self._pc_file_queue.append((path, open_after))
+                        self.log(f"[PC→手机] 发送未开始，排队等待: {os.path.basename(path)}"
+                                 f"（队列 {len(self._pc_file_queue)}）")
             elif action in ('send_file_head', 'file_send_head'):
                 file_name = body.get('file_name', body.get('fileName', ''))
                 file_size = body.get('file_size', body.get('fileSize', 0))
@@ -698,6 +712,8 @@ class ConnectionManager(QObject):
                     self.outgoing_file_id = None
                     self.transfer_in_progress = False
                     self.file_transfer_active = False
+                    # 这次传完了，接着发队列里排着的（多选下载）
+                    self._flush_pc_file_queue()
                 else:
                     self._complete_file_receive(file_id)
             elif action == 'ack':
@@ -1780,6 +1796,25 @@ class ConnectionManager(QObject):
                "data": {"action": "pc_status", "cpu": cpu, "memory": mem.percent,
                         "disk": disk.percent, "net_sent": net.bytes_sent, "net_recv": net.bytes_recv}}
         self._send_to_phone(msg)
+
+    def _flush_pc_file_queue(self):
+        """PC→手机 传输结束后，把排队中的「手机点名要的文件」接着发出去。
+
+        没有这个队列的话，远程文件管理里多选几个文件点「下载」只有第一个能成功 ——
+        send_file 同时只允许一个传输，后面的请求会被"忙"挡掉。
+        """
+        while self._pc_file_queue and not self.file_transfer_active:
+            path, open_after = self._pc_file_queue.pop(0)
+            if not os.path.exists(path):
+                self.log(f"[PC→手机] 排队中的文件已不存在，跳过: {path}")
+                continue
+            if self.send_file(path, auto_accept=True, open_after=open_after):
+                self.log(f"[PC→手机] 从队列继续发送: {os.path.basename(path)}"
+                         f"（剩余 {len(self._pc_file_queue)}）")
+            else:
+                self.log(f"[PC→手机] 队列发送失败（通道不可用），剩余 "
+                         f"{len(self._pc_file_queue)} 个未发: {path}")
+                break
 
     def send_file(self, file_path, auto_accept=False, open_after=False):
         # auto_accept：让手机端收到文件头后直接开始接收（不再弹「开始下载」确认）。
