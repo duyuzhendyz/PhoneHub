@@ -3939,16 +3939,33 @@ object ConnectionManager {
     @Suppress("UNUSED_PARAMETER")  // album/status 为 JS 桥接契约保留，暂未被消费
     fun updatePcMediaFromWeb(title: String, artist: String, album: String,
                              coverDataUrl: String, status: String) {
-        pcMediaTitle = title.ifEmpty { "未检测到媒体播放" }
-        pcMediaArtist = if (artist.isNotEmpty()) artist else "电脑声音播放"
+        val displayTitle = title.ifEmpty { "未检测到媒体播放" }
+        val displayArtist = if (artist.isNotEmpty()) artist else "电脑声音播放"
+        pcMediaTitle = displayTitle
+        pcMediaArtist = displayArtist
+
+        // 音频 WebView 是电脑声音的另一条媒体信息来源。合并页面后，
+        // 这里不能只更新通知栏字段，还必须同步远程控制页使用的 StateFlow；
+        // 否则 JS 桥收到了封面，原生 ImageView 永远拿不到。
+        _mediaInfo.value = if (artist.isNotEmpty()) {
+            if (album.isNotEmpty()) "$title - $artist · $album" else "$title - $artist"
+        } else {
+            displayTitle
+        }
         if (coverDataUrl.isNotEmpty()) {
             try {
                 val comma = coverDataUrl.indexOf(',')
                 val b64 = if (comma >= 0) coverDataUrl.substring(comma + 1) else coverDataUrl
-                pcMediaCover = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-            } catch (_: Exception) { pcMediaCover = null }
+                val coverBytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                pcMediaCover = coverBytes
+                _mediaThumbnail.value = coverBytes
+            } catch (_: Exception) {
+                pcMediaCover = null
+                _mediaThumbnail.value = null
+            }
         } else {
             pcMediaCover = null
+            _mediaThumbnail.value = null
         }
         if (pcMediaNotifShown) updatePcMediaNotification()
     }

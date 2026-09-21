@@ -1601,19 +1601,30 @@ class MainActivity : AppCompatActivity() {
         // 收集媒体封面图（解码移到后台线程，避免封面到来时卡顿 UI）
         lifecycleScope.launch {
             ConnectionManager.mediaThumbnail.collect { bytes ->
-                if (bytes == null || bytes.isEmpty() || mediaCoverImg == null) return@collect
+                if (mediaCoverImg == null) return@collect
+                if (bytes == null || bytes.isEmpty()) {
+                    // 停止播放/没有封面时同步清空旧图，避免上一首封面残留
+                    mediaCoverImg.setImageDrawable(null)
+                    mediaCoverImg.visibility = android.view.View.GONE
+                    return@collect
+                }
                 val bmp = withContext(Dispatchers.IO) {
                     try {
-                        android.graphics.BitmapFactory.decodeByteArray(
-                            bytes, 0, bytes.size,
-                            android.graphics.BitmapFactory.Options().apply {
-                                inJustDecodeBounds = true
-                            }
-                        ).let { bounds ->
-                            // 按显示需要的尺寸降采样；token 图片通常为正方形封面，压到 ~512px 以内
+                        // 注意：inJustDecodeBounds=true 时 decodeByteArray 的返回值**必然是 null**，
+                        // 尺寸在 Options.outWidth/outHeight 里。旧代码把返回值当 bounds 用，
+                        // 每次都 NPE 后走 null 分支，所以封面永远显示不出来。
+                        val bounds = android.graphics.BitmapFactory.Options().apply {
+                            inJustDecodeBounds = true
+                        }
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                            null
+                        } else {
+                            // 按显示需要的尺寸降采样；封面通常为正方形，压到 ~512px 以内
                             val req = 512
                             var s = 1
-                            while (bounds.width / 2 >= req || bounds.height / 2 >= req) s *= 2
+                            while (bounds.outWidth / (s * 2) >= req ||
+                                bounds.outHeight / (s * 2) >= req) s *= 2
                             android.graphics.BitmapFactory.decodeByteArray(
                                 bytes, 0, bytes.size,
                                 android.graphics.BitmapFactory.Options().apply { inSampleSize = s }
@@ -1627,10 +1638,15 @@ class MainActivity : AppCompatActivity() {
                     mediaCoverImg.setImageBitmap(bmp)
                     mediaCoverImg.visibility = android.view.View.VISIBLE
                 } else {
+                    mediaCoverImg.setImageDrawable(null)
                     mediaCoverImg.visibility = android.view.View.GONE
                 }
             }
         }
+
+        // 页面刚打开时主动向桌面端要一次最新媒体信息，不能只等桌面端的轮询推送：
+        // 桌面端可能在手机连接前已经完成了本轮检测，下一次兜底推送要等 30 秒。
+        ConnectionManager.sendMediaCommand("get_media_info")
 
         // 电脑声音开关（原「电脑声音」页已并入本页）
         // 打开后 WebView 挂在后台容器只出声，封面/曲名由音频网页经 JS 桥回传，
@@ -1737,7 +1753,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterKeyboardFullscreen() {
         if (isKeyboardFullscreen) return
-        // 记住进入前的朝向，退出键盘全屏时还原（不能一律还原竖屏：用户可能本来就横着拿）
+        // 记住进入前的页面与朝向：从远程控制页进入，退出必须回远程控制页，
+        // 不能像旧代码那样无条件恢复首页。
+        savedTab = currentTab
         keyboardPrevOrientation = requestedOrientation
         requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         
@@ -1806,20 +1824,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreHomeScreen() {
-        // 退出键盘全屏后，恢复首页导航网格
+        // 退出键盘全屏后，恢复进入前的页面；旧代码无条件放首页，
+        // 所以从「远程控制」打开键盘再返回时会错误跳到首页。
         val pageContainer = findViewById<FrameLayout>(R.id.pageContainer)
-        
-        // 清理当前页面容器
         pageContainer.removeAllViews()
-        
-        // 展示首页 Tab 0（实际显示功能网格）
-        val homeView = getPageView(0)
-        pageContainer.addView(homeView)
-        
-        // 设置当前标签为首页
-        currentTab = 0
-        
-        // setupScreen 已可见，pageContainer 隐藏，保持默认状态
+
+        val returnTab = savedTab.coerceIn(0, 16)
+        val returnView = getPageView(returnTab)
+        pageContainer.addView(returnView)
+        currentTab = returnTab
+
+        // 键盘全屏期间暂时反转了两个容器的可见性；退出要恢复已连接的主界面，
+        // 不能把 setupScreen 再显示出来（那会遮住远程控制页，看起来像返回了错误界面）。
+        setupScreen.visibility = View.GONE
+        mainContainer.visibility = View.VISIBLE
+        pageContainer.visibility = View.VISIBLE
     }
 
     // ============================== 剪贴板（已合并历史/收藏）==============================

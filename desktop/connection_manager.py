@@ -2247,69 +2247,13 @@ class ConnectionManager(QObject):
             print(f"[send_keys] Exception: {e}")
 
     def _send_media_info(self):
-        """通过 winsdk 获取当前媒体播放信息（含封面），发送给手机"""
-        try:
-            import asyncio
-            import winsdk.windows.media.control as wmc
-            from winsdk.windows.storage.streams import DataReader
+        """手机端请求时立即推送当前媒体信息（含可靠读取的封面）。
 
-            async def _get_info():
-                sessions = await wmc.GlobalSystemMediaTransportControlsSessionManager.request_async()
-                session = sessions.get_current_session()
-                if not session:
-                    return None
-                props = await session.try_get_media_properties_async()
-                # 获取封面
-                thumbnail_b64 = ""
-                if props.thumbnail:
-                    try:
-                        stream = await props.thumbnail.open_read_async()
-                        if stream.size > 0:
-                            reader = DataReader(stream)
-                            await reader.load_async(stream.size)
-                            data = bytearray(stream.size)
-                            reader.read_bytes(data)
-                            thumbnail_b64 = base64.b64encode(bytes(data)).decode('ascii')
-                            reader.detach_stream()
-                            reader.close()
-                        stream.close()
-                    except Exception:
-                        pass
-                status = ("playing"
-                          if session.get_playback_info().playback_status
-                          == wmc.GlobalSystemMediaTransportControlsSessionPlaybackStatus.PLAYING
-                          else "paused")
-                return {
-                    'title': props.title or "",
-                    'artist': props.artist or "",
-                    'album': props.album_title or "",
-                    'thumbnail': thumbnail_b64,
-                    'status': status
-                }
-
-            info = asyncio.run(_get_info())
-            if info:
-                msg = {"token": self.secret_token, "activate": "send", "source": "pc",
-                       "data": {"action": "media_info", "title": info['title'],
-                                "artist": info['artist'], "album": info['album'],
-                                "thumbnail": info['thumbnail'],
-                                "status": info.get('status', 'playing')}}
-            else:
-                msg = {"token": self.secret_token, "activate": "send", "source": "pc",
-                       "data": {"action": "media_info", "title": "未检测到媒体播放",
-                                "artist": "", "album": "", "thumbnail": "",
-                                "status": "stopped"}}
-            self._send_to_phone(msg)
-        except Exception as e:
-            print(f"Get media info failed: {e}")
-            # 回退：发送无媒体信息
-            try:
-                msg = {"token": self.secret_token, "activate": "send", "source": "pc",
-                       "data": {"action": "media_info", "title": "未检测到媒体播放",
-                                "artist": "", "album": "", "thumbnail": ""}}
-                self._send_to_phone(msg)
-            except Exception:
-                pass
+        统一复用监控链路：旧实现用 stream.size 当可读长度，在部分系统上会读到
+        0 字节，手机因此只收到曲名而没有封面；监控链路已改用
+        unconsumed_buffer_length，并带压缩/缓存。
+        """
+        self._check_and_send_media_info(force=True)
 
     def _start_media_monitor(self):
         self._media_monitor_running = True
