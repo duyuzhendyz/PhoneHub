@@ -152,8 +152,19 @@
   视频画布这类要纯色的区域直接 `background-color:#000` 且不要描边 —— 画面比例与窗口不一致时
   两侧留白会露出描边，看着就是"窗口右边有白边"（离屏 `grab()` 抓图像素实测确认）。
 
-## 手机端 Kotlin 常见坑（踩过两次）
+## 手机端 Kotlin / Android 常见坑（踩过多次）
 
+- **设完 `requestedOrientation` 就立刻加载布局，拿到的是「旧朝向」的资源。**
+  例：`enterKeyboardFullscreen()` 里 `requestedOrientation = LANDSCAPE` 之后马上
+  `LayoutInflater.inflate(R.layout.page_full_keyboard, ...)`，此时 Activity 还没完成旋转，
+  Configuration 仍是竖屏 → 实际加载的是 `layout/` 而不是 `layout-land/`，
+  横屏下一直在用竖屏布局（表现为"横屏键盘中央按键点不到"，而改 `layout-land/` 毫无效果）。
+  修法：显式用目标朝向的 Configuration 取资源 ——
+  `val cfg = Configuration(resources.configuration); cfg.orientation = ORIENTATION_LANDSCAPE;`
+  `LayoutInflater.from(createConfigurationContext(cfg)).inflate(R.layout.xxx, null)`
+- **横屏拇指键盘做法**：每行 = 左手区 + 中央空白 + 右手区，左右各 `layout_weight=1`；
+  中央**不放任何组件**，靠左手区 `marginEnd` + 右手区 `marginStart` 撑出空白
+  （比塞一个透明 `<View>` 占位更符合"中间什么都不放"的要求）。
 - **局部函数只能"先声明后用"**，互相调用会编译报 `Unresolved reference`。
   例：`refresh` 要调 `buildAppChips`、`buildAppChips` 的点击回调又要调 `refresh`。
   解法：`var refresh: () -> Unit = {}` 先做前向声明，在 refresh 定义处再赋值。
