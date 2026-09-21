@@ -1813,12 +1813,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getFullKeyboardView(@Suppress("UNUSED_PARAMETER") landscapeMode: Boolean = false): View {
-        val v: View
-        val layoutResId: Int
-        // Simple: always use page_full_keyboard (works in both orientations)
-        // For true landscape support, consider using layout-land resources properly
-        layoutResId = R.layout.page_full_keyboard
-        v = LayoutInflater.from(this).inflate(layoutResId, null)
+        // 关键：enterKeyboardFullscreen() 里刚设置 LANDSCAPE 时，Activity 通常还没完成旋转，
+        // 此时按当前 Configuration 取资源拿到的仍是 **竖屏** 的 layout/page_full_keyboard.xml
+        // —— 于是"横屏键盘"其实一直在用竖屏布局，layout-land 里的改动（中央留空）根本没生效。
+        // 这里显式按横屏 Configuration 取资源，保证拿到的是拇指键盘布局。
+        val inflaterCtx: android.content.Context = if (landscapeMode) {
+            val cfg = android.content.res.Configuration(resources.configuration)
+            cfg.orientation = android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            createConfigurationContext(cfg)
+        } else {
+            this
+        }
+        val v = LayoutInflater.from(inflaterCtx).inflate(R.layout.page_full_keyboard, null)
         wireFullKeyboard(v)
         return v
     }

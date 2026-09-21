@@ -2150,11 +2150,31 @@ class ConnectionManager(QObject):
 
         实现：写系统剪贴板 → 发 Ctrl+V。之所以不逐字符 SendInput，是因为 SendInput 只能发
         虚拟键码，表达不了中文/emoji；走剪贴板天然支持任意 Unicode，一次请求就能落一整段。
+
+        两个必须做的收尾（否则会出问题）：
+        1. **不能让剪贴板监视器把这段文本回传给手机** —— 它是为了粘贴临时写进去的，
+           不是用户新复制的；不拦就会绕回手机，手机上多出一条自己刚发的剪贴板记录。
+           做法：写入前登记成「来自手机的远端内容」，监视器据此跳过。
+        2. **粘完立刻把剪贴板还原** —— 否则用户之后在电脑上 Ctrl+V 会粘出手机发来的文字，
+           而且这段文字会一直躺在电脑剪贴板里。
         """
         try:
             text = body.get('text') or ''
             if not text:
                 return
+
+            # 先记下当前剪贴板，粘完还回去
+            prev = ''
+            try:
+                import pyperclip
+                prev = pyperclip.paste() or ''
+            except Exception:
+                pass
+
+            # 登记为"来自手机的临时写入"：剪贴板监视器看到它不会回传手机（避免绕回）
+            self._last_remote_clipboard = text
+            self._last_remote_clipboard_time = time.time()
+
             try:
                 import pyperclip
                 pyperclip.copy(text)
@@ -2164,6 +2184,21 @@ class ConnectionManager(QObject):
             self._send_keys('ctrl+v')
             preview = text if len(text) <= 30 else text[:30] + '…'
             self.log(f'[键盘] 已粘贴文本到电脑（{len(text)} 字）：{preview}')
+
+            # 粘贴已经发生，立刻撤掉这次写入（还原成粘贴前的内容；原本为空则清空）
+            time.sleep(0.2)    # 给目标窗口取走剪贴板内容的时间
+            try:
+                import pyperclip
+                pyperclip.copy(prev)
+            except Exception:
+                try:
+                    self._set_clipboard_win(prev)
+                except Exception:
+                    pass
+            # 同步内部状态：还原动作本身也不该被当成一次新的本地剪贴板变化
+            self.last_pc_clipboard = prev
+            self._last_remote_clipboard = prev
+            self._last_remote_clipboard_time = time.time()
         except Exception as e:
             print(f"[text_input] Exception: {e}")
 
