@@ -84,11 +84,15 @@
   **判断推送成功与否一律看 `ls-remote`，不要看 fetch 输出或本地跟踪引用。**
   想让 `git status` 干净，就把 `.git/packed-refs` 里 `refs/heads/master` 与
   `refs/remotes/origin/master` 两行都改成当前真实哈希（**必须二进制写 + LF**，见下条）。
-- **⚠️ 绝不要用 Python 的文本模式重写 `.git/packed-refs`**：Windows 上 `io.open(p,'w')`
-  会把 `\n` 转成 `\r\n`，而 **git 的 packed-refs 解析器不认 `\r`** → 所有引用瞬间全废，
-  报 `fatal: git show-ref: bad ref refs/heads/master? (0000...)`、`origin/master: unknown revision`。
-  必须二进制写（`open(p,'wb')`）。踩过一次，修法是整文件用 LF 重写并补齐正确哈希。
-  其实更稳的做法是**别手工改引用文件**，优先用 `git fetch`/`update-ref` 让它自己维护。
+- **⚠️ 绝不要手写 `.git/packed-refs`**（2026-09-21 又踩了一次）。它是**整份文件**：
+  自己拼内容写进去，会把里面原有的其它引用（tag、其它 refs/… 分支）一并抹掉。
+  另外 Windows 上用 Python 文本模式写还会把 `\n` 变 `\r\n`，
+  而 **git 的解析器不认 `\r`** → 所有引用瞬间全废
+  （`fatal: git show-ref: bad ref refs/heads/master? (0000...)`）。
+  万一真被写坏：用 `open(p,'wb')` 以 **LF** 重写，并且**先**确认
+  `git show-ref` / `.git/refs/**` 里的松散引用还在（松散引用不受影响，可据此恢复）；
+  修完用 `git fsck` + `git ls-remote origin` 双向核对。
+  **正解：别手工改引用文件**，用 `git fetch` / `git update-ref` 让它自己维护。
 - **提交纪律（踩过坑）**：`git add -A` 前必须确认没有录制/构建产物 —— `desktop/output/`、
   `cs_apps/**/output/`、`cs_apps/**/decompiled/`、`*.hprof`、`desktop/livemap/data/`、
   根目录 `_*.txt` 已在 `.gitignore` 里；曾经因为把 19 个 .pcm（最大 177MB）带进提交被 GitHub 以 GH001 拒绝。
