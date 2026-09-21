@@ -595,6 +595,18 @@ class ConnectionManager(QObject):
                 text = body.get('txt', body.get('text', ''))
                 filename = body.get('filename', '')
                 self.text_received.emit(text, filename)
+            elif action == 'request_pc_file':
+                # 手机端「远程文件管理」页点名要电脑上的某个文件（下载 / 下载并打开）。
+                # 走文件传输通道发出：手机端能看到进度、进传输历史、支持断点续传，
+                # 并带 auto_accept 让手机自动接收，不必再手动确认一次。
+                path = body.get('path', '') or ''
+                open_after = bool(body.get('open_after', False))
+                if not path or not os.path.exists(path):
+                    self.log(f"[PC→手机] 手机请求的文件不存在，忽略: {path}")
+                else:
+                    ok = self.send_file(path, auto_accept=True, open_after=open_after)
+                    self.log(f"[PC→手机] 手机请求文件: {path} → "
+                             f"{'已开始发送' if ok else '发送失败（可能有传输在进行）'}")
             elif action in ('send_file_head', 'file_send_head'):
                 file_name = body.get('file_name', body.get('fileName', ''))
                 file_size = body.get('file_size', body.get('fileSize', 0))
@@ -646,10 +658,14 @@ class ConnectionManager(QObject):
                 else:
                     self._start_file_receive(file_id, file_name, file_size)
                     self.file_receive_started.emit(file_name, file_size, file_id)
-                    # 由「文件管理」页发起的下载：自动确认，免去切到文件传输页手动点接受
-                    if self._auto_accept_receive:
-                        self._auto_accept_receive = False
-                        self.send_file_accept(file_id, os.path.basename(file_name))
+                    # 自动确认接收。
+                    # 以前这里只在 `_auto_accept_receive`（「文件管理」页发起下载）时才回 file_accept，
+                    # 其余情况**从来不回** —— 而手机端 sendFile 是两阶段握手，发完 send_file_head 后
+                    # 会一直等 file_accept，等不到就 120 秒后放弃、根本不上传。
+                    # 于是「快捷控制 → 手机截图」这类手机主动发的文件永远传不上来，
+                    # 文件传输页也就永远没有记录（表现就是「截图后传输历史里看不到」）。
+                    self._auto_accept_receive = False
+                    self.send_file_accept(file_id, os.path.basename(file_name))
             elif action == 'transfer_control':
                 # 手机端发来的传输控制消息（暂停/继续/取消）
                 ctrl = body.get('ctrl', '')
@@ -1765,7 +1781,11 @@ class ConnectionManager(QObject):
                         "disk": disk.percent, "net_sent": net.bytes_sent, "net_recv": net.bytes_recv}}
         self._send_to_phone(msg)
 
-    def send_file(self, file_path):
+    def send_file(self, file_path, auto_accept=False, open_after=False):
+        # auto_accept：让手机端收到文件头后直接开始接收（不再弹「开始下载」确认）。
+        #   用于「远程文件管理」页里手机点名要的文件 —— 那是用户主动点的下载，
+        #   再让他切到文件传输页点一次确认毫无意义。
+        # open_after：收完后手机端自动用系统默认应用打开（「下载并打开」）。
         # 自动重置卡死状态：如果 file_transfer_active 为 True 但没有实际传输，重置
         if self.file_transfer_active:
             if not self.outgoing_file_id and not self.current_file_id:
@@ -1815,7 +1835,10 @@ class ConnectionManager(QObject):
                 "action": "send_file_head",
                 "file_name": file_name,
                 "file_size": file_size,
-                "file_id": file_id
+                "file_id": file_id,
+                # 手机端据此决定"直接接收"还是"弹确认"，以及收完是否自动打开
+                "auto_accept": bool(auto_accept),
+                "open_after": bool(open_after),
             }
         }
 

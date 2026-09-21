@@ -290,7 +290,50 @@ object ConnectionManager {
     private val _completedTransfer = MutableSharedFlow<CompletedTransfer>(extraBufferCapacity = 4)
     val completedTransfer: SharedFlow<CompletedTransfer> = _completedTransfer
 
-    // PC 发来的传输控制事件（暂停/取消），供 UI 订阅同步按钮状态
+    // 「下载并打开」：手机点名要的文件，接收完成后自动用系统默认应用打开。
+    // 只对"手机主动点名要"的那一次生效（PC 主动推来的文件不会自动弹开，免得打扰）。
+    private var autoOpenAfterReceiveFileId: String? = null
+    private val _autoOpenFile = MutableSharedFlow<android.net.Uri>(extraBufferCapacity = 2)
+    val autoOpenFile: SharedFlow<android.net.Uri> = _autoOpenFile
+
+    /**
+     * 请求电脑把指定文件发到手机（「远程文件管理」页的下载/下载并打开用）。
+     *
+     * 走**文件传输通道**而不是 FTP 直连：这样才能有进度、有传输历史、支持断点续传，
+     * 也才能拿到正确的文件类型去打开。电脑端收到后会带 auto_accept 发回来，
+     * 手机端自动接收，不需要用户再点一次「开始下载」。
+     *
+     * @param openAfter 收到后自动用系统默认应用打开（「下载并打开」）
+     */
+    fun requestPcFile(pcPath: String, openAfter: Boolean = false) {
+        if (pcPath.isEmpty()) return
+        val msg = buildJsonMessage {
+            put("source", "phone")
+            putJsonObject("data") {
+                put("action", "request_pc_file")
+                put("path", pcPath)
+                put("open_after", openAfter)
+            }
+        }
+        scope.launch { sendRaw(msg.toString()) }
+    }
+
+    /** 接收完成后把「要打开的文件」通知给界面（优先系统 Download 里已发布的那份） */
+    private fun emitAutoOpen(fileName: String, localFile: File?) {
+        val ctx = context ?: return
+        val uri: android.net.Uri? = findPublicDownloadUri(fileName) ?: run {
+            val f = localFile?.takeIf { it.exists() } ?: return
+            try {
+                androidx.core.content.FileProvider.getUriForFile(
+                    ctx, "${ctx.packageName}.fileprovider", f)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (uri != null) _autoOpenFile.tryEmit(uri)
+    }
+
+    /** PC 发来的传输控制事件（暂停/取消），供 UI 订阅同步按钮状态 */
     private val _transferPausedFromPc = MutableStateFlow(false)
     val transferPausedFromPc: StateFlow<Boolean> = _transferPausedFromPc
     private val _transferCancelledFromPc = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -1185,10 +1228,20 @@ object ConnectionManager {
                 fileTransferCancel = false
                 _transferPausedFromPc.value = false
                 receiveAutoRetry = 0   // 新文件：复位自动续传计数
-                // S4: 先显示通知（带"开始下载"按钮），不自动开始下载
-                showFileReceiveNotification(fileId, fileName, fileSize)
-                // 同时发射 pending 事件，通知 app UI 更新
-                _pendingFileReceive.tryEmit(PendingFileTransfer(fileId, fileName, fileSize))
+                // 手机自己点名要的文件（远程文件管理 → 下载/下载并打开）：电脑端带了 auto_accept，
+                // 直接开始接收，不再弹确认 —— 否则用户要切到文件传输页再点一次「开始下载」
+                val autoAccept = data["auto_accept"]?.jsonPrimitive?.contentOrNull == "true"
+                val openAfter = data["open_after"]?.jsonPrimitive?.contentOrNull == "true"
+                if (autoAccept) {
+                    if (openAfter) autoOpenAfterReceiveFileId = fileId
+                    Log.i(TAG, "send_file_head 带 auto_accept，自动开始接收: $fileName")
+                    startReceiveFile(fileId, fileName, fileSize)
+                } else {
+                    // S4: 先显示通知（带"开始下载"按钮），不自动开始下载
+                    showFileReceiveNotification(fileId, fileName, fileSize)
+                    // 同时发射 pending 事件，通知 app UI 更新
+                    _pendingFileReceive.tryEmit(PendingFileTransfer(fileId, fileName, fileSize))
+                }
             }
             "file_complete" -> {
                 val fileId = data["file_id"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -2881,6 +2934,27 @@ object ConnectionManager {
     }
 
     /**
+     * 依次发送多个文件（供「系统分享」用）。
+     *
+     * sendFile 同一时刻只允许一个 sendJob，直接循环调用后面的会被丢弃，
+     * 所以这里发一个、join 等它传完再发下一个。
+     */
+    fun sendFilesSequentially(items: List<Pair<android.net.Uri, String?>>) {
+        if (items.isEmpty()) return
+        scope.launch {
+            for ((uri, name) in items) {
+                try {
+                    sendFile(uri, name)
+                    sendJob?.join()      // 等这次传完（sendFile 内部会赋值 sendJob）
+                    delay(300)
+                } catch (e: Exception) {
+                    Log.w(TAG, "分享发送失败: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
      * Task 10: 通过 Uri 发送文件（用于文件选择器 SAF 返回的 content:// Uri）
      * 使用 ContentResolver.openInputStream(uri) 而非直接 File(path)，防止闪退
      */
@@ -3346,6 +3420,13 @@ object ConnectionManager {
                         }
                         _transferCompleted.value = true
                         _completedTransfer.tryEmit(CompletedTransfer(published ?: fileName, false))
+                        // 「下载并打开」：这次是手机自己点名要的文件 → 收完自动打开
+                        if (autoOpenAfterReceiveFileId == fileId) {
+                            autoOpenAfterReceiveFileId = null
+                            // published 非空说明已发布到系统 Download（名字可能被改成 xxx(1).ext），
+                            // 这时按发布后的名字去 MediaStore 找；否则直接用刚收下的本地文件
+                            emitAutoOpen(published ?: fileName, if (published == null) outFile else null)
+                        }
                         _fileTransferProgress.value = null
                         // M1/S4: 只在应用不在前台时显示系统通知，前台仅用Toast即可
                         val ctx = context

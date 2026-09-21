@@ -107,6 +107,8 @@ class MainActivity : AppCompatActivity() {
     private var pcAudioSwitchRef: android.widget.Switch? = null
     private var pcAudioSwitchGuard = false   // 防止程序改 isChecked 时递归触发监听器
     private var rootFrame: FrameLayout? = null
+    // 「系统分享」进来的文件：还没连上电脑时先存这里，连上后自动补发
+    private var pendingShareFiles: List<Pair<android.net.Uri, String?>> = emptyList()
 
     companion object {
         // 供电脑声音媒体通知的「播放/暂停」按钮回调到当前 Activity
@@ -552,6 +554,7 @@ class MainActivity : AppCompatActivity() {
         // 处理从通知启动的情况（应用被杀后重启）
         handleTextNotificationIntent(intent)
         handleFileTransferNotificationIntent(intent)
+        handleShareIntent(intent)
 
         // 实时同步手机媒体音量变化到电脑端
         volumeReceiver = object : BroadcastReceiver() {
@@ -1488,6 +1491,13 @@ class MainActivity : AppCompatActivity() {
             ConnectionManager.completedTransfer.collect { transfer ->
                 val direction = if (transfer.sending) "发送" else "接收"
                 addFileHistory(transfer.fileName, direction)
+            }
+        }
+
+        // 「下载并打开」：文件收完后自动用系统默认应用打开（只对手机点名要的那次生效）
+        lifecycleScope.launch {
+            ConnectionManager.autoOpenFile.collect { uri ->
+                openReceivedFile(uri)
             }
         }
 
@@ -3754,10 +3764,15 @@ class MainActivity : AppCompatActivity() {
                     "打开（下载后自动打开）" -> {
                         val f = sel.firstOrNull() ?: return@setOnMenuItemClickListener true
                         val filePath = pcCurPath.trimEnd('\\') + "\\" + f.name
-                        downloadPcFile(filePath, f.name, openAfter = true)
+                        // 走文件传输通道：有进度、进传输历史、收完自动用系统默认应用打开
+                        ConnectionManager.requestPcFile(filePath, openAfter = true)
+                        Toast.makeText(this@MainActivity, "正在从电脑接收 ${f.name}…", Toast.LENGTH_SHORT).show()
                     }
                     "下载" -> {
-                        sel.forEach { downloadPcFile(pcCurPath.trimEnd('\\') + "\\" + it.name, it.name) }
+                        sel.forEach {
+                            ConnectionManager.requestPcFile(pcCurPath.trimEnd('\\') + "\\" + it.name)
+                        }
+                        Toast.makeText(this@MainActivity, "正在从电脑接收 ${sel.size} 个文件…", Toast.LENGTH_SHORT).show()
                     }
                     "删除" -> {
                         val names = sel.joinToString("、") { it.name }
@@ -3898,68 +3913,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 下载电脑文件到手机 Download 目录（使用 MediaStore 兼容 Android 10+ Scoped Storage）
+     * 打开刚接收完的文件（「下载并打开」用）。
+     *
+     * 关键点：**类型要从文件名后缀推**。以前是 FTP 直连下载、MIME 写死成
+     * application/octet-stream，系统因此找不到合适应用，只能弹一堆无关选项。
      */
-    private fun downloadPcFile(filePath: String, fileName: String, openAfter: Boolean = false) {
-        Thread {
-            try {
-                // 走 PC 上常驻的 FTP（5430）直接拉文件 —— 不再用 58627 那套手拼 JSON 的接口，
-                // 那条路只要路径里有特殊字符就会失败，而且下载要经过电脑端接口中转
-                val resolver = contentResolver
-                val values = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                    put(android.provider.MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                }
-                val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri == null) {
-                    runOnUiThread {
-                        Toast.makeText(this, "下载失败: 无法创建文件", Toast.LENGTH_SHORT).show()
-                    }
-                    return@Thread
-                }
-
-                var saved = false
-                try {
-                    resolver.openOutputStream(uri)?.use { output ->
-                        ConnectionManager.ftpDownload(filePath, output)
-                        saved = true
-                    }
-                } finally {
-                    // 半截文件别留在 Download 里
-                    if (!saved) {
-                        try { resolver.delete(uri, null, null) } catch (_: Exception) {}
-                    }
-                }
-
-                if (saved) {
-                    runOnUiThread {
-                        Toast.makeText(this, "已下载到 Download: $fileName", Toast.LENGTH_SHORT).show()
-                    }
-                    if (openAfter) {
-                        runOnUiThread {
-                            try {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(uri, resolver.getType(uri))
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                startActivity(intent)
-                            } catch (e: Exception) {
-                                Toast.makeText(this, "无法打开文件: ${e.message}", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                } else {
-                    runOnUiThread {
-                        Toast.makeText(this, "下载失败: 无法写入 Download", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this, "下载失败: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
+    private fun openReceivedFile(uri: android.net.Uri) {
+        try {
+            val name = uri.lastPathSegment ?: ""
+            val ext = name.substringAfterLast('.', "").lowercase()
+            val mime = android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(ext) ?: "*/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-        }.start()
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "没有可打开该文件的应用（${e.message}）", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // ============================== APK 安装 ==============================
@@ -4581,6 +4553,13 @@ class MainActivity : AppCompatActivity() {
                             urlHistory.map { Triple(it.url, it.direction, it.timestamp) }
                         )
                         try { ConnectionManager.sendAction("get_volume") } catch (_: Exception) {}
+
+                        // 连上之前用「系统分享」发进来的文件，这时补发
+                        if (pendingShareFiles.isNotEmpty()) {
+                            val pending = pendingShareFiles
+                            pendingShareFiles = emptyList()
+                            sendSharedFiles(pending)
+                        }
                     }
                 }
             }
@@ -5045,6 +5024,70 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         handleTextNotificationIntent(intent)
         handleFileTransferNotificationIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /**
+     * 处理「系统分享」进来的文件：跳转文件传输页并直接发送给电脑。
+     *
+     * 由清单里的 SEND / SEND_MULTIPLE intent-filter 触发（配合 launchMode=singleTask，
+     * 已在运行时走 onNewIntent，不会另起一个实例）。
+     * 处理完把 action 置空，避免 Activity 重建时重复发送同一批文件。
+     */
+    private fun handleShareIntent(intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val uris = mutableListOf<android.net.Uri>()
+        try {
+            if (action == Intent.ACTION_SEND) {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)?.let { uris.add(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<android.net.Uri>(Intent.EXTRA_STREAM)
+                    ?.let { uris.addAll(it) }
+            }
+        } catch (e: Exception) {
+            Log.w("MainActivity", "解析分享内容失败: ${e.message}")
+        }
+        intent.action = null          // 防止重建时重复发送
+        if (uris.isEmpty()) return
+
+        // 先跳到「文件传输」页，让用户看到进度与历史
+        switchTab(1)
+
+        val items = uris.map { it to queryDisplayName(it) }
+        if (ConnectionManager.connectionState.value != ConnectionManager.ConnectionState.CONNECTED) {
+            // 还没连上电脑：先记下来，等连接成功时自动补发，免得用户白分享一次
+            pendingShareFiles = items
+            Toast.makeText(this, "还没连上电脑，连接成功后会自动发送", Toast.LENGTH_LONG).show()
+            return
+        }
+        sendSharedFiles(items)
+    }
+
+    /** 把分享进来的文件发给电脑（连接成功后也可能从这里补发） */
+    private fun sendSharedFiles(items: List<Pair<android.net.Uri, String?>>) {
+        if (items.isEmpty()) return
+        ConnectionManager.sendFilesSequentially(items)
+        Toast.makeText(
+            this,
+            if (items.size == 1) "正在发送到电脑…" else "正在依次发送 ${items.size} 个文件…",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    /** 取 content:// Uri 的显示名（分享进来的文件用它作为传输文件名） */
+    private fun queryDisplayName(uri: android.net.Uri): String? {
+        return try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**

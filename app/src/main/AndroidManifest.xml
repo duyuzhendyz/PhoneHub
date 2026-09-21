@@ -88,10 +88,25 @@
             android:name=".MainActivity"
             android:exported="true"
             android:excludeFromRecents="true"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- 系统分享面板：把 PhoneHub 列为分享目标，选中后跳「文件传输」页直接发送。
+                 launchMode=singleTask 是为了让分享复用已在运行的本实例（走 onNewIntent），
+                 否则会再起一个 MainActivity 实例、出现两套界面。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
 
