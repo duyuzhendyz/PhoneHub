@@ -329,20 +329,20 @@ class ScreenMirrorPage(QWidget):
             pass
 
     def _refresh_pc_stream_state(self):
-        """电脑画面推流的准确状态文本：开没开、有没有帧、手机在不在拉。"""
+        """电脑画面推流的准确状态文本：开没开、有没有帧、手机在不在拉。
+
+        整个函数包 try：它挂在 1 秒定时器上，而 Qt 定时器回调里抛出的异常会被
+        PyQt5 直接 abort 掉整个进程（"程序自己关了"），一个状态文案不值得这个代价。
+        """
         try:
             running = bool(self.manager._pc_stream_running)
+            txt = "电脑画面推流：已开启" if running else "电脑画面推流：已关闭"
+            if running:
+                # 有没有真的在产帧（mss/PIL 缺失会开不起来，此时 running 会被采集线程置回 False）
+                txt += " · 正在采集画面" if bool(self.manager._latest_frame) else " · 等待首帧"
+            self.pc_stream_state_label.setText(txt)
         except Exception:
-            running = False
-        txt = "电脑画面推流：已开启" if running else "电脑画面推流：已关闭"
-        if running:
-            # 有没有真的在产帧（mss/PIL 缺失会开不起来，此时 running 会被采集线程置回 False）
-            try:
-                has_frame = bool(self.manager._latest_frame)
-            except Exception:
-                has_frame = False
-            txt += " · 正在采集画面" if has_frame else " · 等待首帧"
-        self.pc_stream_state_label.setText(txt)
+            pass
 
     def _ensure_service(self):
         """启动 5423 服务。延迟 import mirror_server：cv2 只在真要用时才加载。"""

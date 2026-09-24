@@ -38,6 +38,40 @@ def _fix_qt_plugin_path():
 _fix_qt_plugin_path()
 
 
+def _install_crash_logger():
+    """把未捕获异常的堆栈也写进落盘日志。
+
+    PyQt5 从 5.5 起：**Qt 槽函数（含 QTimer 回调）里未捕获的 Python 异常，
+    会先走 sys.excepthook 打印堆栈，然后调用 abort() 直接结束整个进程**。
+    表现是"程序跑着跑着自己关了"，控制台一闪而过、事后完全查不到原因
+    （2026-09-24 用户在新机器上遇到的就是这个：服务全起来 3 秒后进程消失）。
+
+    覆盖 sys.excepthook 不能阻止 abort，但能把堆栈追加到
+    ~/PhoneHub/log_desktop.txt，下次再出问题就有据可查。
+    """
+    import datetime
+    import traceback
+    log_path = os.path.join(os.path.expanduser("~"), "PhoneHub", "log_desktop.txt")
+
+    def _hook(exc_type, exc, tb):
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write("\n%s  [CRASH] 槽函数里抛出未捕获异常（Qt 即将终止进程）\n"
+                        % datetime.datetime.now().strftime("%H:%M:%S"))
+                traceback.print_exception(exc_type, exc, tb, file=f)
+                f.write("\n")
+        except Exception:
+            pass
+        # 照旧打到 stderr，别把信息吞掉
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _hook
+
+
+_install_crash_logger()
+
+
 def message_handler(msgtype, msgcontext, msg):
     """过滤 Qt 输出的特定警告信息"""
     # msgtype 是整数：0=Debug, 1=Log, 2=Warning, 3=Critical, 4=Fatal
@@ -219,10 +253,33 @@ def main():
 
     # 启动 3 秒后在后台预热内嵌地图（不占启动关键路径）：
     # 提前把 QtWebEngine + 地图页拉起来，第一次点「移动路线图」几乎秒开。
-    try:
-        QTimer.singleShot(3000, window.location_map_page.warmup)
-    except Exception:
-        pass
+    # 必须包 try：Qt 定时器回调里抛出的异常会被 PyQt5 直接 abort 掉整个进程
+    # （见 _install_crash_logger 的说明），一个可选的"预热"不该让程序自己关掉。
+    def _warmup_map():
+        try:
+            window.manager.log("[地图] 开始预热内嵌浏览器…")
+        except Exception:
+            pass
+        try:
+            window.location_map_page.warmup()
+            try:
+                window.manager.log("[地图] 预热调用返回")
+            except Exception:
+                pass
+        except Exception as e:
+            try:
+                window.manager.log(f"[地图] 预热失败（不影响使用）: {type(e).__name__}: {e}")
+            except Exception:
+                pass
+
+    # 预热会拉起 QtWebEngine（Chromium）。个别机器上 Chromium 初始化会把整个进程带崩，
+    # 排查/临时绕过：设环境变量 PHONEHUB_NO_MAP_WARMUP=1 即跳过预热（地图页照常能用，
+    # 只是第一次点「移动路线图」要多等几秒）。
+    if os.environ.get("PHONEHUB_NO_MAP_WARMUP") != "1":
+        try:
+            QTimer.singleShot(3000, _warmup_map)
+        except Exception:
+            pass
 
     # 自动拉起「手机→电脑投屏」的接收服务（5423）：手机上一点"开始投屏"，电脑这边已经在听了，
     # 不用先进投屏页手动点「启动投屏服务」。
