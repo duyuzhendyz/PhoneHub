@@ -419,49 +419,17 @@ class LiveWindow:
             bg="#607d8b", fg="white", activebackground="#455a64",
             activeforeground="white", relief="flat",
             font=("Microsoft YaHei UI", 9), pady=3)
-        self.swipe_btn.pack(side="top", fill="x")
-
-        # ---------- 快捷控制（与电脑端投屏页那套一致，这里竖着排列）----------
-        ctrl = tk.Frame(bottom, bg=BG)
-        ctrl.pack(side="top", fill="x")
-
-        vol_row = tk.Frame(ctrl, bg=BG)
-        vol_row.pack(side="top", fill="x")
-        tk.Label(vol_row, text="音量", bg=BG, fg=FG, width=5, anchor="w",
-                 font=("Microsoft YaHei UI", 9)).pack(side="left")
-        self.vol_var = tk.IntVar(value=7)
-        self.vol_scale = tk.Scale(
-            vol_row, from_=0, to=15, orient="horizontal", showvalue=False,
-            variable=self.vol_var, bg=BG, fg=FG, troughcolor="#333333",
-            highlightthickness=0, bd=0, length=140,
-            command=lambda v: self._on_volume_change())
-        self.vol_scale.pack(side="left", fill="x", expand=True)
-        self.vol_value_label = tk.Label(vol_row, text="7", bg=BG, fg=FG, width=3,
-                                        font=("Microsoft YaHei UI", 9))
-        self.vol_value_label.pack(side="left")
-        self._vol_from_phone = False     # 手机端同步过来的值，不要再发回去
-
-        self.mute_btn = tk.Button(
-            ctrl, text="静音", command=self._toggle_mute,
-            bg="#37474f", fg="white", activebackground="#263238",
+        self.swipe_btn.pack(side="left", fill="x", expand=True)
+        # 快捷控制已经搬到独立窗口，这里只留一个开/关它的入口
+        self.ctrl_btn = tk.Button(
+            row2, text="🎛 控制面板", command=self.toggle_control_window,
+            bg="#455a64", fg="white", activebackground="#37474f",
             activeforeground="white", relief="flat",
-            font=("Microsoft YaHei UI", 9), pady=2)
-        self.mute_btn.pack(side="top", fill="x")
+            font=("Microsoft YaHei UI", 9), pady=3, width=11)
+        self.ctrl_btn.pack(side="right", fill="y")
 
-        # 与电脑端投屏页「快捷控制」同一组指令，每行一个按钮
-        self._quick_buttons = {}
-        for _text, _cmd in (("锁屏", "lock"), ("唤起", "wake"), ("返回", "back"),
-                            ("主屏", "home"), ("最近任务", "recents"),
-                            ("通知栏", "open_notifications_panel"),
-                            ("控制中心", "control_center"),
-                            ("手机截图", "pc_screenshot")):
-            _b = tk.Button(
-                ctrl, text=_text, command=lambda c=_cmd: self._send_cmd(c),
-                bg="#37474f", fg="white", activebackground="#263238",
-                activeforeground="white", relief="flat",
-                font=("Microsoft YaHei UI", 9), pady=2)
-            _b.pack(side="top", fill="x")
-            self._quick_buttons[_cmd] = _b
+        # ---------- 快捷控制：单独一扇窗，不挤在手机屏幕窗口里 ----------
+        self._build_control_window()
 
         self._shown_rec_state = None
         self.phone_locked = None   # 手机亮/灭屏（None=未知），窗口标题要用
@@ -649,6 +617,91 @@ class LiveWindow:
                 pass
         threading.Thread(target=_send, daemon=True).start()
 
+    # ==================== 控制面板窗口（快捷控制单独一扇窗）====================
+
+    def _build_control_window(self):
+        """把音量 + 静音 + 锁屏/唤起/返回/… 单独放一扇窗。
+
+        原先这些按钮全挤在「手机屏幕」窗口底部，把画面挤得很小；
+        挪到独立窗口后主窗口只剩画面 + 声音/录制/两点滑动三行。
+        关掉这扇窗不影响主窗口，点主窗口的「🎛 控制面板」可以再打开。
+        """
+        win = tk.Toplevel(self.root)
+        win.title("PhoneHub 控制面板")
+        win.configure(bg=BG)
+        win.attributes("-topmost", False)
+        win.protocol("WM_DELETE_WINDOW", self.hide_control_window)
+        self.ctrl_win = win
+
+        vol_row = tk.Frame(win, bg=BG)
+        vol_row.pack(side="top", fill="x", padx=10, pady=(10, 4))
+        tk.Label(vol_row, text="音量", bg=BG, fg=FG, width=5, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.vol_var = tk.IntVar(value=7)
+        self.vol_scale = tk.Scale(
+            vol_row, from_=0, to=15, orient="horizontal", showvalue=False,
+            variable=self.vol_var, bg=BG, fg=FG, troughcolor="#333333",
+            highlightthickness=0, bd=0, length=150,
+            command=lambda v: self._on_volume_change())
+        self.vol_scale.pack(side="left", fill="x", expand=True)
+        self.vol_value_label = tk.Label(vol_row, text="7", bg=BG, fg=FG, width=3,
+                                        font=("Microsoft YaHei UI", 9))
+        self.vol_value_label.pack(side="left")
+        self._vol_from_phone = False     # 手机端同步过来的值，不要再发回去
+
+        self.mute_btn = tk.Button(
+            win, text="静音", command=self._toggle_mute,
+            bg="#37474f", fg="white", activebackground="#263238",
+            activeforeground="white", relief="flat",
+            font=("Microsoft YaHei UI", 9), pady=3)
+        self.mute_btn.pack(side="top", fill="x", padx=10, pady=2)
+
+        # 与电脑端投屏页「快捷控制」同一组指令
+        self._quick_buttons = {}
+        for _text, _cmd in (("锁屏", "lock"), ("唤起", "wake"), ("返回", "back"),
+                            ("主屏", "home"), ("最近任务", "recents"),
+                            ("通知栏", "open_notifications_panel"),
+                            ("控制中心", "control_center"),
+                            ("手机截图", "pc_screenshot")):
+            _b = tk.Button(
+                win, text=_text, command=lambda c=_cmd: self._send_cmd(c),
+                bg="#37474f", fg="white", activebackground="#263238",
+                activeforeground="white", relief="flat",
+                font=("Microsoft YaHei UI", 9), pady=3)
+            _b.pack(side="top", fill="x", padx=10, pady=2)
+            self._quick_buttons[_cmd] = _b
+
+        self._place_control_window()
+
+    def _place_control_window(self):
+        """默认贴在「手机屏幕」窗口左边；左边放不下就放右边。"""
+        try:
+            self.root.update_idletasks()
+            w = max(self.ctrl_win.winfo_reqwidth(), 180)
+            x = self.root.winfo_x() - w - 12
+            if x < 0:
+                x = self.root.winfo_x() + self.root.winfo_width() + 12
+            self.ctrl_win.geometry("+%d+%d" % (x, self.root.winfo_y()))
+        except Exception:
+            pass
+
+    def toggle_control_window(self):
+        try:
+            if self.ctrl_win.winfo_viewable():
+                self.hide_control_window()
+            else:
+                self.ctrl_win.deiconify()
+                self.ctrl_win.lift()
+        except Exception:
+            pass
+
+    def hide_control_window(self):
+        """只是藏起来，不销毁 —— 下次点「控制面板」还能原样打开。"""
+        try:
+            self.ctrl_win.withdraw()
+        except Exception:
+            pass
+
     # ==================== 快捷控制（经桌面端主服务 58627 下发）====================
 
     @staticmethod
@@ -740,6 +793,11 @@ class LiveWindow:
         RUNNING = False
         try:
             self.audio.stop()
+        except Exception:
+            pass
+        # 控制面板是独立顶层窗口，不跟着 root 一起销毁，得手动收掉
+        try:
+            self.ctrl_win.destroy()
         except Exception:
             pass
         try:
