@@ -72,6 +72,27 @@ PC 侧可用合成数据/离屏自验。任务确认完成即止，不写冗长�
   `export PATH="/c/Users/Administrator/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin:/c/Windows/System32:/c/Windows:$PATH"`
 - **Python 用系统 3.8**：`F:/Program Files/python38/python.exe`（PyQt5 5.15.11 / Qt 5.15.2，
   flask 2.0.1 + werkzeug 2.2.3、`PyQtWebEngine==5.15.7`）。`py_compile` 查语法。
+- **桌面端 pip 依赖（2026-09-24 用 AST 扫真实导入核对过，17 个）**：
+  `PyQt5` `PyQtWebEngine` `PyQt-Fluent-Widgets` `flask` `werkzeug` `requests` `psutil`
+  `pyperclip` `pillow` `mss` `opencv-python` `numpy` `websockets` `sounddevice`
+  `pyaudio` `pyaudiowpatch` `winsdk`。（`tkinter` 是标准库。）
+  **`desktop/requirements.txt` 原有四处错（2026-09-24 已按实测重写）**：
+  ① **包名错**：写的是 `qfluentwidgets`，那只是 import 名，PyPI 上 404 →
+  `pip install -r` 直接失败；正确发行名是 **`PyQt-Fluent-Widgets`**；
+  ② 漏 `PyQtWebEngine`（地图页要它）；③ `winsdk>=1.0.0` 装不上（PyPI 只有 `1.0.0b10`
+  预发布版，必须写全版本）；④ 没有 `werkzeug==2.2.3` 的 pin —— 装到 3.x 会让 flask 2.0.1
+  直接 `ImportError: cannot import name 'url_quote'`。
+  **Python 3.9 也能原样用这套 pin**（2026-09-24 逐包查过 PyPI 的 win_amd64 wheel 标签：
+  PyQt5/PyQtWebEngine 是 `cp38-abi3`、psutil/opencv 是 `cp37-abi3`（abi3=向下兼容），
+  numpy/pillow/websockets/pyaudio/pyaudiowpatch/winsdk 都有 `cp39` 原生轮子，
+  pyperclip 只有 sdist 但纯 Python 可装）。**代码层面 3.9 无影响**（源码全部在 3.8 上 ast.parse 通过）。
+  **新机器必须 64 位 Python**（所有轮子都是 win_amd64）。
+  非 pip 依赖：**ffmpeg**（录制收尾转 mp3/mp4）。`mirror_server.py` 查找顺序：
+  `desktop/ffmpeg/bin/ffmpeg.exe` → `../ffmpeg/bin/` → `../../ffmpeg/bin/` → PATH
+  → 两个写死的绝对路径（`D:\Program Files\ffmpeg-*`、`C:\Program Files\ffmpeg\bin\`）。
+  **移植最省事的做法：把 ffmpeg 拷成 `desktop/ffmpeg/`（内含 bin/ffmpeg.exe），随工程走。**
+  移植时另一处要点：`desktop/settings.json` 只有 `secret_token`（默认 `541881452418845`），
+  两端必须一致；整个目录拷过去 token 跟着走，手机端不用改。
 - **junction 坑**：Python `open()` 与 `adb.exe` 不跟随 `C:\PhoneHub`，一律用 `F:/` 实路径。
 - **外网：走代理但能通**（2026-09-24 更正"本机无外网"的说法）：
   环境有 `https_proxy=http://127.0.0.1:53845`，`curl` **必须加 `--ssl-no-revoke`**，
