@@ -6,6 +6,38 @@ from PyQt5.QtCore import Qt, qInstallMessageHandler  # 使用 qInstallMessageHan
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
+def _fix_qt_plugin_path():
+    """把 PyQt5 自带的 Qt 插件目录显式告诉 Qt（修中文路径导致插件找不到的问题）。
+
+    根因：Qt 在 Windows 上从 Qt5Core.dll 的位置推导插件目录时走的是 ANSI 8 位路径。
+    一旦安装路径含非 ASCII 字符（例如 C:\\Users\\中文名\\AppData\\Roaming\\...\\PyQt5），
+    中文会被写成 "??"，推出来的目录不存在 → 创建 QApplication 时直接报：
+        qt.qpa.plugin: Could not find the Qt platform plugin "windows" in ""
+        This application failed to start because no Qt platform plugin could be initialized.
+    实测（Python 3.9 / C:\\Users\\华为）：QLibraryInfo.location(PluginsPath) 返回
+    'C:/Users/??/...'、QCoreApplication.libraryPaths() 返回 []。
+    这里用 Python 自己拼路径（能正确处理 Unicode）补进 Qt 的库搜索路径。
+    路径正常时本函数是空操作，对英文路径的机器没有任何影响。
+    """
+    try:
+        import PyQt5
+        plugins = os.path.join(os.path.dirname(PyQt5.__file__), 'Qt5', 'plugins')
+        if not os.path.isdir(plugins):
+            return
+        from PyQt5.QtCore import QCoreApplication
+        norm = os.path.normcase(os.path.normpath(plugins))
+        existing = {os.path.normcase(os.path.normpath(p))
+                    for p in QCoreApplication.libraryPaths()}
+        if norm not in existing:
+            QCoreApplication.addLibraryPath(plugins)
+    except Exception:
+        # 这里绝不能抛异常把程序拦在启动前；真有问题时 Qt 自己的报错更明确
+        pass
+
+
+_fix_qt_plugin_path()
+
+
 def message_handler(msgtype, msgcontext, msg):
     """过滤 Qt 输出的特定警告信息"""
     # msgtype 是整数：0=Debug, 1=Log, 2=Warning, 3=Critical, 4=Fatal

@@ -108,6 +108,21 @@ PC 侧可用合成数据/离屏自验。任务确认完成即止，不写冗长�
   **移植最省事的做法：把 ffmpeg 拷成 `desktop/ffmpeg/`（内含 bin/ffmpeg.exe），随工程走。**
   移植时另一处要点：`desktop/settings.json` 只有 `secret_token`（默认 `541881452418845`），
   两端必须一致；整个目录拷过去 token 跟着走，手机端不用改。
+- **⚠️ Windows 中文用户名会导致 Qt 找不到平台插件**（2026-09-24 用户新机器 py3.9 实测）：
+  现象 `qt.qpa.plugin: Could not find the Qt platform plugin "windows" in ""` +
+  `This application failed to start because no Qt platform plugin could be initialized`，
+  但 `import PyQt5.QtWebEngineWidgets` 却正常（**能 import 却起不来 QApplication**）。
+  **根因**：Qt 从 `Qt5Core.dll` 位置推导插件目录时走 ANSI 8 位路径，
+  `C:\Users\华为\...` 的中文被写成 `??` → 推出不存在的目录。
+  确诊一条命令（正常机器打印真实路径；坏的机器打印 `??` 且 `libraryPaths = []`）：
+  `python -c "from PyQt5.QtCore import QLibraryInfo,QCoreApplication;print(repr(QLibraryInfo.location(QLibraryInfo.PluginsPath)));print(QCoreApplication.libraryPaths())"`
+  **已在 `desktop/main.py` 顶部加 `_fix_qt_plugin_path()` 永久修复**（Python 拼 Unicode 路径后
+  `QCoreApplication.addLibraryPath`；英文路径下是空操作）。手动绕过：
+  `$env:QT_QPA_PLATFORM_PLUGIN_PATH="<site-packages>\PyQt5\Qt5\plugins\platforms"`。
+  **复现/验证手法（很管用）**：用 `New-Item -ItemType Junction` 把 PyQt5 链到中文目录下，
+  再把该目录插到 `sys.path[0]`，就能在英文机器上造出中文路径故障做对照实验；
+  拆链接必须 `[System.IO.Directory]::Delete($link, $false)` ——
+  **`Remove-Item -Recurse` 会跟着把真实 PyQt5 删掉**。
 - **junction 坑**：Python `open()` 与 `adb.exe` 不跟随 `C:\PhoneHub`，一律用 `F:/` 实路径。
 - **外网：走代理但能通**（2026-09-24 更正"本机无外网"的说法）：
   环境有 `https_proxy=http://127.0.0.1:53845`，`curl` **必须加 `--ssl-no-revoke`**，
