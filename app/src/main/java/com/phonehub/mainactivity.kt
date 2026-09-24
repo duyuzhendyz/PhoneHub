@@ -141,6 +141,18 @@ class MainActivity : AppCompatActivity() {
     private var mirrorUiBtn: android.widget.Button? = null
     private var mirrorUiFps: TextView? = null
 
+    // 电脑画面的双指缩放/平移（相对"自适应铺满"基准的额外缩放与位移）
+    private var mirrorZoom = 1f
+    private var mirrorPanX = 0f
+    private var mirrorPanY = 0f
+    private val mirrorMatrix = android.graphics.Matrix()   // 当前生效的变换（用于坐标反算）
+    private var mirrorImgW = 0f
+    private var mirrorImgH = 0f
+    // 鼠标最后位置（单击画面只是移动鼠标，左右键按钮用它作为点击位置）
+    private var mirrorMouseX = 0.5f
+    private var mirrorMouseY = 0.5f
+    private var mirrorPcStreamOn = true          // 电脑画面推流开关的乐观状态
+
     private var isMirrorFullscreen = false
     private var mirrorFullscreenComponents: List<View?>? = null
     private var mirrorOriginalLp: android.view.ViewGroup.LayoutParams? = null
@@ -654,6 +666,10 @@ class MainActivity : AppCompatActivity() {
         mirrorFullscreenComponents = allUiComponents
         // Task 18.5：全屏时显示角落半透明退出按钮
         pageCache[8]?.findViewById<Button>(R.id.btnMirrorFullscreenExit)?.visibility = View.VISIBLE
+        // 全屏才显示三个操控按钮：虚拟键盘 / 鼠标左键 / 鼠标右键
+        pageCache[8]?.findViewById<LinearLayout>(R.id.mirrorFullCtrlRow)?.visibility = View.VISIBLE
+        // 画面区域尺寸变了，重算变换
+        mirrorImageView?.post { applyMirrorTransform() }
     }
 
     private fun exitMirrorFullscreen() {
@@ -686,8 +702,11 @@ class MainActivity : AppCompatActivity() {
         mirrorOriginalPageContainerLp = null
         // 保留电脑投屏：退出全屏不停止投屏、不清空画面，仅切换回竖屏布局
         pageCache[8]?.findViewById<TextView>(R.id.mirrorStatus)?.text = "已连接 - 正在查看电脑画面..."
-        // 隐藏全屏退出按钮
+        // 隐藏全屏退出按钮与三个操控按钮
         pageCache[8]?.findViewById<Button>(R.id.btnMirrorFullscreenExit)?.visibility = View.GONE
+        pageCache[8]?.findViewById<LinearLayout>(R.id.mirrorFullCtrlRow)?.visibility = View.GONE
+        // 竖屏尺寸和全屏不同，重算一遍变换
+        mirrorImageView?.post { applyMirrorTransform() }
     }
 
     /**
@@ -2978,9 +2997,13 @@ class MainActivity : AppCompatActivity() {
         // 进页面先按实际状态校准一次文案（投屏可能还在跑，或刚从电脑端发起）
         mirrorUiBtn?.text = if (isMirrorRunningActual()) "停止投屏" else "启动投屏"
         mirrorUiBtn?.setOnClickListener {
+            // 点了立刻变文案（授权/启停要几秒才有结果，不乐观更新会让人以为没点上）；
+            // 随后 setMirrorStatus 会按服务的真实状态再校准一次，失败时自动翻回去。
             if (isMirrorRunningActual()) {
+                mirrorUiBtn?.text = "启动投屏"
                 stopMirrorFlow()
             } else {
+                mirrorUiBtn?.text = "停止投屏"
                 startMirrorFlow(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull())
             }
         }
@@ -3038,89 +3061,130 @@ class MainActivity : AppCompatActivity() {
             exitMirrorFullscreen()
         }
 
-        // 停止接收电脑投屏
-        v.findViewById<Button>(R.id.btnStopPcStream)?.setOnClickListener {
-            ConnectionManager.sendMediaCommand("pc_stream_stop")
-            ConnectionManager.stopPcFramePolling()
-            mirrorImageView?.setImageBitmap(null)
-            mirrorFrame.visibility = View.GONE
-            status.text = "已停止接收电脑画面"
+        // 电脑画面推流开关：文案跟着**实际状态**走（点一下立刻变，状态回流再校准）
+        val pcStreamBtn = v.findViewById<Button>(R.id.btnStopPcStream)
+        fun renderPcStreamBtn() {
+            pcStreamBtn?.text = if (mirrorPcStreamOn) "停止电脑投屏" else "启动电脑投屏"
+        }
+        renderPcStreamBtn()
+        pcStreamBtn?.setOnClickListener {
+            // 乐观更新：点了立刻变文案，不用等电脑端回状态
+            if (mirrorPcStreamOn) {
+                mirrorPcStreamOn = false
+                renderPcStreamBtn()
+                ConnectionManager.sendMediaCommand("pc_stream_stop")
+                ConnectionManager.stopPcFramePolling()
+                mirrorImageView?.setImageBitmap(null)
+                status.text = "已停止接收电脑画面"
+            } else {
+                mirrorPcStreamOn = true
+                renderPcStreamBtn()
+                ConnectionManager.sendMediaCommand("pc_stream_start")
+                ConnectionManager.startPcFramePolling(controlMode = true)
+                mirrorFrame.visibility = View.VISIBLE
+                status.text = "已连接 - 正在查看电脑画面..."
+            }
         }
 
         // 电脑画面显示区域（动态创建 ImageView）
+        // 用 MATRIX：在"自适应铺满"基准之上再叠加用户的双指缩放/平移
         val frameImg = android.widget.ImageView(this).apply {
-            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER  // 保持原始比例，居中显示
+            scaleType = android.widget.ImageView.ScaleType.MATRIX
             setBackgroundColor(0xFF000000.toInt())
             minimumHeight = 400
         }
         mirrorImageView = frameImg
+        mirrorZoom = 1f
+        mirrorPanX = 0f
+        mirrorPanY = 0f
+        frameImg.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyMirrorTransform() }
 
-        // 操控模式：触摸事件转发给电脑（模拟触摸屏 + 鼠标指针跟随）
-        var touchStartTime = 0L
-        var longPressDone = false
-        var lastMoveSendTime = 0L  // Task 18.3：节流，降低操控延迟
-        val moveThrottleMs = 16L   // ~60fps 上限，避免洪泛发送
+        // 双指缩放
+        val scaleDetector = android.view.ScaleGestureDetector(this,
+            object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
+                    val k = detector.scaleFactor
+                    val oldZoom = mirrorZoom
+                    val newZoom = (mirrorZoom * k).coerceIn(1f, 8f)
+                    if (newZoom == oldZoom) return true
+                    // 以两指焦点为中心缩放：焦点下的图像点保持不动
+                    val fx = detector.focusX
+                    val fy = detector.focusY
+                    val vw = frameImg.width.toFloat()
+                    val vh = frameImg.height.toFloat()
+                    val base = mirrorBaseScale(vw, vh)
+                    val s = base * oldZoom
+                    val tx = (vw - mirrorImgW * s) / 2f + mirrorPanX
+                    val ty = (vh - mirrorImgH * s) / 2f + mirrorPanY
+                    val ratio = newZoom / oldZoom
+                    val tx2 = fx - ratio * (fx - tx)
+                    val ty2 = fy - ratio * (fy - ty)
+                    mirrorZoom = newZoom
+                    val s2 = base * newZoom
+                    mirrorPanX = tx2 - (vw - mirrorImgW * s2) / 2f
+                    mirrorPanY = ty2 - (vh - mirrorImgH * s2) / 2f
+                    clampMirrorPan()
+                    applyMirrorTransform()
+                    return true
+                }
+            })
+
+        // 触摸：单指 = 移动鼠标位置；双指 = 缩放 + 平移画面
+        var lastMoveSendTime = 0L
+        val moveThrottleMs = 16L
+        var lastMidX = 0f
+        var lastMidY = 0f
+        var hadTwoFingers = false
         frameImg.setOnTouchListener { _, event ->
             if (!ConnectionManager.pcFrameControlMode) return@setOnTouchListener false
-            // 精确计算归一化坐标（考虑 FIT_CENTER 的 letterbox）
-            val drawable = frameImg.drawable
-            var normX = 0.5f
-            var normY = 0.5f
-            if (drawable != null && drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
-                val imgW = drawable.intrinsicWidth.toFloat()
-                val imgH = drawable.intrinsicHeight.toFloat()
-                val viewW = frameImg.width.toFloat()
-                val viewH = frameImg.height.toFloat()
-                val scale = minOf(viewW / imgW, viewH / imgH)
-                val realImgW = imgW * scale
-                val realImgH = imgH * scale
-                val offsetX = (viewW - realImgW) / 2f
-                val offsetY = (viewH - realImgH) / 2f
-                normX = ((event.x - offsetX) / realImgW).coerceIn(0f, 1f)
-                normY = ((event.y - offsetY) / realImgH).coerceIn(0f, 1f)
-            } else if (frameImg.width > 0 && frameImg.height > 0) {
-                normX = (event.x / frameImg.width).coerceIn(0f, 1f)
-                normY = (event.y / frameImg.height).coerceIn(0f, 1f)
-            }
-            when (event.action) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    touchStartTime = System.currentTimeMillis()
-                    longPressDone = false
-                    ConnectionManager.sendAction("screen_click", mapOf(
-                        "x" to normX, "y" to normY, "op" to "down"
-                    ))
-                }
+            scaleDetector.onTouchEvent(event)
+
+            val twoFingers = event.pointerCount >= 2
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_POINTER_DOWN,
                 android.view.MotionEvent.ACTION_MOVE -> {
-                    if (!longPressDone) {
-                        val now = System.currentTimeMillis()
-                        // 长按超过2秒触发右键
-                        if (now - touchStartTime > 2000) {
-                            longPressDone = true
-                            ConnectionManager.sendAction("screen_click", mapOf(
-                                "x" to normX, "y" to normY, "op" to "up"
-                            ))
-                            ConnectionManager.sendAction("screen_click", mapOf(
-                                "x" to normX, "y" to normY, "op" to "right"
-                            ))
-                        } else if (now - lastMoveSendTime >= moveThrottleMs) {
-                            // Task 18.3：节流发送 move 事件，减少不必要的 delay
-                            lastMoveSendTime = now
-                            ConnectionManager.sendAction("screen_click", mapOf(
-                                "x" to normX, "y" to normY, "op" to "move"
-                            ))
+                    if (twoFingers) {
+                        val midX = (event.getX(0) + event.getX(1)) / 2f
+                        val midY = (event.getY(0) + event.getY(1)) / 2f
+                        if (!hadTwoFingers) {
+                            hadTwoFingers = true
+                        } else {
+                            // 双指整体移动 = 平移画面
+                            mirrorPanX += midX - lastMidX
+                            mirrorPanY += midY - lastMidY
+                            clampMirrorPan()
+                            applyMirrorTransform()
                         }
+                        lastMidX = midX
+                        lastMidY = midY
+                    } else if (event.actionMasked == android.view.MotionEvent.ACTION_MOVE) {
+                        // 单指移动：只移动鼠标位置，不点击
+                        sendMirrorMouseMove(event.x, event.y, frameImg, lastMoveSendTime, moveThrottleMs)
+                            .let { lastMoveSendTime = it }
                     }
                 }
-                android.view.MotionEvent.ACTION_UP -> {
-                    if (!longPressDone) {
-                        ConnectionManager.sendAction("screen_click", mapOf(
-                            "x" to normX, "y" to normY, "op" to "up"
-                        ))
-                    }
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    hadTwoFingers = false
+                    sendMirrorMouseMove(event.x, event.y, frameImg, lastMoveSendTime, moveThrottleMs)
+                        .let { lastMoveSendTime = it }
+                }
+                android.view.MotionEvent.ACTION_POINTER_UP,
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    hadTwoFingers = false
                 }
             }
             true
         }
+
+        // ===== 全屏后的三个按钮：虚拟键盘 / 鼠标左键 / 鼠标右键 =====
+        v.findViewById<Button>(R.id.btnMirrorKeyboard)?.setOnClickListener {
+            ConnectionManager.sendAction("open_keyboard")
+            Toast.makeText(this, "已请求打开电脑虚拟键盘", Toast.LENGTH_SHORT).show()
+        }
+        bindMirrorMouseButton(v.findViewById(R.id.btnMirrorMouseLeft), "down", "up")
+        bindMirrorMouseButton(v.findViewById(R.id.btnMirrorMouseRight), "rightdown", "rightup")
+
         // 将 ImageView 添加到页面（插入到状态文本后面）
         val parent = status.parent as? android.view.ViewGroup
         val statusIndex = parent?.indexOfChild(status) ?: -1
@@ -3129,6 +3193,120 @@ class MainActivity : AppCompatActivity() {
         }
 
         return v
+    }
+
+    // ============================== 电脑画面：缩放 / 平移 / 鼠标 ==============================
+
+    /** "自适应铺满"的基准缩放（FIT_CENTER 那个 min 比例） */
+    private fun mirrorBaseScale(viewW: Float, viewH: Float): Float {
+        if (mirrorImgW <= 0f || mirrorImgH <= 0f || viewW <= 0f || viewH <= 0f) return 1f
+        return minOf(viewW / mirrorImgW, viewH / mirrorImgH)
+    }
+
+    /** 把平移限制在画面范围内（缩放为 1 时不允许平移，否则会拖出黑边） */
+    private fun clampMirrorPan() {
+        val iv = mirrorImageView ?: return
+        val vw = iv.width.toFloat()
+        val vh = iv.height.toFloat()
+        val s = mirrorBaseScale(vw, vh) * mirrorZoom
+        val maxX = maxOf(0f, (mirrorImgW * s - vw) / 2f)
+        val maxY = maxOf(0f, (mirrorImgH * s - vh) / 2f)
+        mirrorPanX = mirrorPanX.coerceIn(-maxX, maxX)
+        mirrorPanY = mirrorPanY.coerceIn(-maxY, maxY)
+    }
+
+    /** 按 基准铺满 + 用户缩放 + 用户平移 重算 ImageView 的变换矩阵 */
+    private fun applyMirrorTransform() {
+        val iv = mirrorImageView ?: return
+        val d = iv.drawable ?: return
+        if (d.intrinsicWidth <= 0 || d.intrinsicHeight <= 0) return
+        mirrorImgW = d.intrinsicWidth.toFloat()
+        mirrorImgH = d.intrinsicHeight.toFloat()
+        val vw = iv.width.toFloat()
+        val vh = iv.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        clampMirrorPan()
+        val s = mirrorBaseScale(vw, vh) * mirrorZoom
+        val m = android.graphics.Matrix()
+        m.setScale(s, s)
+        m.postTranslate((vw - mirrorImgW * s) / 2f + mirrorPanX,
+                        (vh - mirrorImgH * s) / 2f + mirrorPanY)
+        iv.imageMatrix = m
+        mirrorMatrix.set(m)
+    }
+
+    /** 视图坐标 → 画面归一化坐标（要过一遍矩阵逆变换，因为画面可能被缩放/平移过） */
+    private fun mirrorNormFromView(x: Float, y: Float): Pair<Float, Float>? {
+        if (mirrorImgW <= 0f || mirrorImgH <= 0f) return null
+        val inv = android.graphics.Matrix()
+        if (!mirrorMatrix.invert(inv)) return null
+        val pts = floatArrayOf(x, y)
+        inv.mapPoints(pts)
+        return Pair((pts[0] / mirrorImgW).coerceIn(0f, 1f),
+                    (pts[1] / mirrorImgH).coerceIn(0f, 1f))
+    }
+
+    /** 单指移动：只把鼠标移到该位置，不发按下/抬起 */
+    private fun sendMirrorMouseMove(x: Float, y: Float, iv: android.widget.ImageView,
+                                    lastSend: Long, throttleMs: Long): Long {
+        val now = System.currentTimeMillis()
+        if (now - lastSend < throttleMs) return lastSend
+        val p = mirrorNormFromView(x, y) ?: return lastSend
+        mirrorMouseX = p.first
+        mirrorMouseY = p.second
+        ConnectionManager.sendAction("screen_click", mapOf(
+            "x" to p.first, "y" to p.second, "op" to "move"
+        ))
+        return now
+    }
+
+    /**
+     * 鼠标左/右键按钮：按下不足 0.5s 松手 = 单击；按住 ≥0.5s 视为长按 ——
+     * 到 0.5s 才真正按下并**保持**，松手时才抬键（这样才能拖拽/框选）。
+     */
+    private fun bindMirrorMouseButton(btn: android.widget.Button?, downOp: String, upOp: String) {
+        if (btn == null) return
+        val holdDelayMs = 500L
+        var holding = false
+        var holdRunnable: Runnable? = null
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        btn.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    holding = false
+                    val r = Runnable {
+                        holding = true
+                        ConnectionManager.sendAction("screen_click", mapOf(
+                            "x" to mirrorMouseX, "y" to mirrorMouseY, "op" to downOp
+                        ))
+                    }
+                    holdRunnable = r
+                    handler.postDelayed(r, holdDelayMs)
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    holdRunnable?.let { handler.removeCallbacks(it) }
+                    holdRunnable = null
+                    if (holding) {
+                        ConnectionManager.sendAction("screen_click", mapOf(
+                            "x" to mirrorMouseX, "y" to mirrorMouseY, "op" to upOp
+                        ))
+                    } else {
+                        // 快速单击：按下 + 抬起一起发
+                        ConnectionManager.sendAction("screen_click", mapOf(
+                            "x" to mirrorMouseX, "y" to mirrorMouseY, "op" to downOp
+                        ))
+                        ConnectionManager.sendAction("screen_click", mapOf(
+                            "x" to mirrorMouseX, "y" to mirrorMouseY, "op" to upOp
+                        ))
+                    }
+                    holding = false
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     // ============================== 摄像头 ==============================
@@ -5105,6 +5283,8 @@ class MainActivity : AppCompatActivity() {
                 if (bmp != null) {
                     withContext(Dispatchers.Main) {
                         mirrorImageView?.setImageBitmap(bmp)
+                        // 新帧尺寸可能变了（切画质/转屏），重新套一遍缩放平移
+                        applyMirrorTransform()
                         // 重置超时计时
                         mirrorFrameTimeoutRunnable?.let { frameTimeoutHandler.removeCallbacks(it) }
                         mirrorFrameTimeoutRunnable = Runnable {

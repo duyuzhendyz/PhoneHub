@@ -2,9 +2,11 @@ package com.phonehub
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
@@ -155,6 +157,30 @@ class PhoneHubAccessibilityService : AccessibilityService() {
     /** 锁屏 */
     fun performGlobalLock() {
         performGlobalActionSafe(GLOBAL_ACTION_LOCK_SCREEN, "锁屏")
+    }
+
+    /**
+     * 唤起：手机黑屏/熄屏时点亮屏幕到锁屏界面（等于按一下电源键），**不解锁**。
+     *
+     * 只能用 ACQUIRE_CAUSES_WAKEUP 的屏幕锁实现：MediaProjection/无障碍都没有"按电源键"的接口，
+     * GLOBAL_ACTION_LOCK_SCREEN 只有"锁"没有"开"。拿一次短锁点亮后立刻释放，
+     * 避免长期持有亮屏锁导致屏幕永不熄灭。
+     */
+    fun performWake() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
+            val lock = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP
+                        or PowerManager.ON_AFTER_RELEASE,
+                "PhoneHub:WakeScreen"
+            )
+            lock.setReferenceCounted(false)
+            lock.acquire(3000L)      // 3 秒足够点亮，超时自动释放
+            LogUtil.accI("performWake：已请求点亮屏幕")
+        } catch (e: Exception) {
+            LogUtil.accE("performWake 失败", e)
+        }
     }
 
     /** 回到桌面 */

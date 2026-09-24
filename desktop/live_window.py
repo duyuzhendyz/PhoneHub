@@ -64,6 +64,10 @@ def _secret_token():
 
 AUTH_HDR = {"Authorization": "Bearer " + _secret_token()}
 
+# 桌面端主服务（58627）：快捷控制要经它下发给手机。
+# 本窗口是独立进程，只连 5423 拿画面；控制手机得走主服务的 /api/local_cmd（同一份令牌鉴权）。
+MAIN_BASE = "http://127.0.0.1:%s" % os.environ.get("PHONEHUB_MAIN_PORT", "58627")
+
 BG = "#0d0d0d"
 BG_BAR = "#161616"
 FG = "#d0d0d0"
@@ -372,7 +376,7 @@ class LiveWindow:
 
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("手机屏幕 · 实时")
+        self.root.title("手机屏幕 · 无信号")
         self.root.configure(bg=BG)
         self.root.attributes("-topmost", False)   # 默认不置顶（按 T 可切换置顶）
         self.root.minsize(240, 360)
@@ -416,7 +420,52 @@ class LiveWindow:
             activeforeground="white", relief="flat",
             font=("Microsoft YaHei UI", 9), pady=3)
         self.swipe_btn.pack(side="top", fill="x")
+
+        # ---------- 快捷控制（与电脑端投屏页那套一致，这里竖着排列）----------
+        ctrl = tk.Frame(bottom, bg=BG)
+        ctrl.pack(side="top", fill="x")
+
+        vol_row = tk.Frame(ctrl, bg=BG)
+        vol_row.pack(side="top", fill="x")
+        tk.Label(vol_row, text="音量", bg=BG, fg=FG, width=5, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.vol_var = tk.IntVar(value=7)
+        self.vol_scale = tk.Scale(
+            vol_row, from_=0, to=15, orient="horizontal", showvalue=False,
+            variable=self.vol_var, bg=BG, fg=FG, troughcolor="#333333",
+            highlightthickness=0, bd=0, length=140,
+            command=lambda v: self._on_volume_change())
+        self.vol_scale.pack(side="left", fill="x", expand=True)
+        self.vol_value_label = tk.Label(vol_row, text="7", bg=BG, fg=FG, width=3,
+                                        font=("Microsoft YaHei UI", 9))
+        self.vol_value_label.pack(side="left")
+        self._vol_from_phone = False     # 手机端同步过来的值，不要再发回去
+
+        self.mute_btn = tk.Button(
+            ctrl, text="静音", command=self._toggle_mute,
+            bg="#37474f", fg="white", activebackground="#263238",
+            activeforeground="white", relief="flat",
+            font=("Microsoft YaHei UI", 9), pady=2)
+        self.mute_btn.pack(side="top", fill="x")
+
+        # 与电脑端投屏页「快捷控制」同一组指令，每行一个按钮
+        self._quick_buttons = {}
+        for _text, _cmd in (("锁屏", "lock"), ("唤起", "wake"), ("返回", "back"),
+                            ("主屏", "home"), ("最近任务", "recents"),
+                            ("通知栏", "open_notifications_panel"),
+                            ("控制中心", "control_center"),
+                            ("手机截图", "pc_screenshot")):
+            _b = tk.Button(
+                ctrl, text=_text, command=lambda c=_cmd: self._send_cmd(c),
+                bg="#37474f", fg="white", activebackground="#263238",
+                activeforeground="white", relief="flat",
+                font=("Microsoft YaHei UI", 9), pady=2)
+            _b.pack(side="top", fill="x")
+            self._quick_buttons[_cmd] = _b
+
         self._shown_rec_state = None
+        self.phone_locked = None   # 手机亮/灭屏（None=未知），窗口标题要用
+        self._phone_muted = False
         self.rclick_p1 = None      # 右键两点滑动的起点
         self._toast = ("", 0.0)    # (文本, 到期时间)：临时提示，避免被状态栏刷新冲掉
 
@@ -600,6 +649,62 @@ class LiveWindow:
                 pass
         threading.Thread(target=_send, daemon=True).start()
 
+    # ==================== 快捷控制（经桌面端主服务 58627 下发）====================
+
+    @staticmethod
+    def _main_cmd(cmd, extra=None):
+        """把指令交给桌面端主服务，由它入队给手机（本窗口是独立进程，拿不到消息队列）"""
+        try:
+            requests.post(MAIN_BASE + "/api/local_cmd",
+                          json={"cmd": cmd, "extra": extra or {}},
+                          timeout=2, headers=AUTH_HDR)
+            return True
+        except Exception:
+            return False
+
+    def _send_cmd(self, cmd):
+        def _send():
+            ok = self._main_cmd(cmd)
+            self.root.after(0, lambda: self._show_toast(
+                f"已发送：{cmd}" if ok else "发送失败（桌面端未运行？）", 2.0))
+        threading.Thread(target=_send, daemon=True).start()
+
+    def _on_volume_change(self):
+        """音量滑块：拖动即下发（手机端同步回来的值不再回发，避免抖动）"""
+        if self._vol_from_phone:
+            return
+        v = int(self.vol_var.get())
+        self.vol_value_label.configure(text=str(v))
+        now = time.time()
+        if now - getattr(self, "_last_vol_send", 0.0) < 0.05:
+            return
+        self._last_vol_send = now
+        threading.Thread(target=self._main_cmd, args=("set_volume", {"volume": v}),
+                         daemon=True).start()
+
+    def _toggle_mute(self):
+        self._phone_muted = not getattr(self, "_phone_muted", False)
+        self.mute_btn.configure(text="取消静音" if self._phone_muted else "静音")
+        threading.Thread(target=self._main_cmd, args=("vol_mute",), daemon=True).start()
+
+    def _poll_main_status(self):
+        """问主服务要手机状态：亮/灭屏 + 音量/静音（窗口标题与音量滑块要用）"""
+        try:
+            d = requests.get(MAIN_BASE + "/api/status", timeout=2, headers=AUTH_HDR).json()
+        except Exception:
+            return
+        locked = d.get("phone_locked")
+        self.phone_locked = None if locked is None else bool(locked)
+        vol, muted = d.get("phone_volume"), d.get("phone_muted")
+        if isinstance(vol, int):
+            self._vol_from_phone = True
+            self.vol_var.set(vol)
+            self.vol_value_label.configure(text=str(vol))
+            self._vol_from_phone = False
+        if isinstance(muted, bool) and muted != getattr(self, "_phone_muted", None):
+            self._phone_muted = muted
+            self.mute_btn.configure(text="取消静音" if muted else "静音")
+
     def _place_right(self):
         """默认贴在屏幕右侧，像个立在旁边的手机"""
         self.root.update_idletasks()
@@ -654,6 +759,7 @@ class LiveWindow:
         if time.time() - self._last_status_poll > 1.0:
             self._last_status_poll = time.time()
             threading.Thread(target=self._poll_status, daemon=True).start()
+            threading.Thread(target=self._poll_main_status, daemon=True).start()
 
         # 录制按钮状态跟随服务端（在主线程改控件）
         if self.rec_state != self._shown_rec_state:
@@ -754,7 +860,13 @@ class LiveWindow:
         if time.time() < self._toast[1]:          # 临时提示优先显示
             text = self._toast[0]
         self.bar.configure(text=text, fg=color)
-        self.root.title("手机屏幕 · 实时" + ("  " + " ".join(parts) if parts else ""))
+        # 标题只留两句有用的：手机当前状态 + 画面分辨率
+        if not snap["connected"] or self.frame_size[0] == 0:
+            state = "锁屏" if self.phone_locked else "无信号"
+        else:
+            state = "锁屏" if self.phone_locked else "正常"
+        reso = "%dx%d" % self.frame_size if self.frame_size[0] else ""
+        self.root.title(" · ".join([s for s in ("手机屏幕", state, reso) if s]))
 
     def run(self):
         t = threading.Thread(target=reader_thread, daemon=True)

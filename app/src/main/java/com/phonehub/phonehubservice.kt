@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -133,7 +135,48 @@ class PhoneHubService : Service() {
         // 启动定期续期（见 renewRunnable 注释：超时锁必须续，否则后台会掉线）
         renewHandler.removeCallbacks(renewRunnable)
         renewHandler.postDelayed(renewRunnable, WAKE_RENEW_INTERVAL_MS)
+        registerScreenReceiver()
         Log.i(TAG, "PhoneHubService created")
+    }
+
+    // ==================== 亮/灭屏上报 ====================
+    // 挂在保活服务上而不是 Activity 上：Activity 销毁后仍要能上报，
+    // 电脑端「手机屏幕」窗口的标题靠它显示"正常/锁屏"。
+    // SCREEN_ON/SCREEN_OFF 只能动态注册（清单注册收不到），所以只能这样挂。
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> ConnectionManager.sendPhoneScreenState(true)
+                Intent.ACTION_SCREEN_ON -> ConnectionManager.sendPhoneScreenState(false)
+                Intent.ACTION_USER_PRESENT -> ConnectionManager.sendPhoneScreenState(false)
+            }
+        }
+    }
+
+    private fun registerScreenReceiver() {
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(screenReceiver, filter)
+            }
+            // 注册完立刻补报一次当前状态，免得电脑端要等下一次亮灭屏才知道
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            ConnectionManager.sendPhoneScreenState(!pm.isInteractive)
+        } catch (e: Exception) {
+            Log.e(TAG, "registerScreenReceiver failed", e)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -158,6 +201,10 @@ class PhoneHubService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         renewHandler.removeCallbacks(renewRunnable)
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
         releaseWakeLock()
         instance = null
         Log.w(TAG, "PhoneHubService destroyed，尝试重启")

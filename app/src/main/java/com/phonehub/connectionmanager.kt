@@ -1782,6 +1782,10 @@ object ConnectionManager {
             "lock" -> {
                 PhoneHubAccessibilityService.instance?.performGlobalLock()
             }
+            "wake" -> {
+                // 唤起：黑屏/熄屏时点亮到锁屏界面（等于按一下电源键），不解锁
+                PhoneHubAccessibilityService.instance?.performWake()
+            }
             "screenshot" -> triggerScreenshot()
             "get_volume" -> sendCurrentVolume()
             "key" -> {
@@ -2799,6 +2803,18 @@ object ConnectionManager {
                   put("action", "volume_changed")
                   put("volume", volume)
                   if (muted) put("muted", muted)
+              }
+          }
+          scope.launch { sendRaw(msg.toString()) }
+      }
+
+      /** 上报手机亮/灭屏状态：电脑端「手机屏幕」窗口标题要显示"正常/锁屏" */
+      fun sendPhoneScreenState(locked: Boolean) {
+          val msg = buildJsonMessage {
+              put("source", "phone")
+              putJsonObject("data") {
+                  put("action", "phone_screen_state")
+                  put("locked", locked)
               }
           }
           scope.launch { sendRaw(msg.toString()) }

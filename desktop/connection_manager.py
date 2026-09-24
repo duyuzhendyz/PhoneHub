@@ -241,6 +241,13 @@ class ConnectionManager(QObject):
         self.msg_queue = deque(maxlen=500)  # 上限防手机断连期间无限堆积
         self.queue_lock = threading.Lock()
 
+        # 手机上报的亮/灭屏状态（None=从未上报过，视作未知）
+        self.phone_screen_locked = None
+        self.phone_screen_state_at = 0.0
+        # 手机端媒体音量/静音缓存（供外部进程从 /api/status 读取）
+        self.phone_volume = None
+        self.phone_muted = None
+
         # save.md 功能7：电脑→手机推流（手机轮询拉取 JPEG 帧）
         self._pc_stream_running = False
         self._pc_stream_thread = None
@@ -493,7 +500,13 @@ class ConnectionManager(QObject):
                 'disk': disk.percent,
                 'net_sent': net.bytes_sent,
                 'net_recv': net.bytes_recv,
-                'device_id': self.device_id
+                'device_id': self.device_id,
+                # 电脑画面推流是否在跑（手机端/「手机屏幕」窗口用来显示准确状态，不用猜）
+                'pc_stream': bool(self._pc_stream_running),
+                # 手机亮/灭屏：True=锁屏(灭屏) / False=正常(亮屏) / None=从未上报
+                'phone_locked': self.phone_screen_locked,
+                'phone_volume': self.phone_volume,
+                'phone_muted': self.phone_muted,
             }
 
         @self.app.route('/api/status', methods=['GET'])
@@ -501,6 +514,21 @@ class ConnectionManager(QObject):
             self.log_phone_request("获取电脑状态")
             _update_phone_connection()
             return jsonify(_get_system_status())
+
+        @self.app.route('/api/local_cmd', methods=['POST'])
+        def local_cmd():
+            """本机其它进程（如独立的「手机屏幕」窗口）向手机下发快捷指令。
+
+            与 /api/cmd（手机 → 电脑）方向相反：这条是 电脑 → 手机。
+            走全局 before_request 的 Bearer 鉴权，外部进程拿不到令牌就用不了。
+            """
+            data = request.get_json(force=True, silent=True) or {}
+            cmd = (data.get('cmd') or '').strip()
+            if not cmd:
+                return jsonify({'error': 'cmd required'}), 400
+            extra = data.get('extra') if isinstance(data.get('extra'), dict) else None
+            self.send_command(cmd, extra)
+            return jsonify({'ok': True, 'cmd': cmd})
 
         @self.app.route('/api/poll', methods=['GET'])
         def poll_all():
@@ -786,6 +814,13 @@ class ConnectionManager(QObject):
                 norm_y = body.get('y', 0.5)
                 op = body.get('op', 'click')
                 self._perform_pc_click(norm_x, norm_y, op)
+            elif action == 'open_keyboard':
+                # 手机端全屏按钮1：拉起电脑端的触摸键盘（tabtip）
+                self._open_pc_touch_keyboard()
+            elif action == 'phone_screen_state':
+                # 手机上报亮/灭屏状态，供「手机屏幕」窗口标题显示（正常/锁屏）
+                self.phone_screen_locked = bool(body.get('locked', False))
+                self.phone_screen_state_at = time.time()
             elif action == 'pc_screenshot':
                 # 截取电脑当前屏幕并发送给手机
                 self._take_screenshot_and_send()
@@ -797,13 +832,19 @@ class ConnectionManager(QObject):
                 try:
                     volume = int(body.get('volume', 0))
                     muted = body.get('muted')
+                    # 缓存一份，供「手机屏幕」窗口等外部进程从 /api/status 读取
+                    self.phone_volume = volume
                     self.phone_volume_received.emit(volume)
                     # 如果显式提供了 muted 状态，则更新静音状态
                     if muted is not None:
+                        self.phone_muted = bool(muted)
                         self.phone_mute_received.emit(bool(muted))
                     elif volume == 0:
                         # 音量为 0 时视为静音（兼容旧版本）
+                        self.phone_muted = True
                         self.phone_mute_received.emit(True)
+                    else:
+                        self.phone_muted = False
                 except Exception:
                     pass
             elif action == 'url_history_sync':
@@ -1495,6 +1536,14 @@ class ConnectionManager(QObject):
             threading.Thread(target=start_livemap_server, daemon=True).start()
         except Exception as e:
             self.log(f"[livemap] 移动路线图服务启动失败: {e}")
+        # 「电脑画面推流」开机即启动：手机端投屏页本来也会发 pc_stream_start，
+        # 但那要等手机进页面才生效；这里直接开，界面上的开关文案从一开始就是"关闭电脑画面推流"。
+        # （采集线程是 daemon，内部自己 import mss/PIL，不会挡住主窗口出现。）
+        try:
+            self.start_pc_stream()
+            self.log("[推流] 开机自动启动电脑画面推流：已开启")
+        except Exception as e:
+            self.log(f"[推流] 开机自动启动电脑画面推流失败: {e}")
         self._start_monitoring()
         # Cloudflare 隧道无需注册/轮询中继：手机通过公网地址直连本机 Flask
         # 先等待ADB连接（10秒），超时后切换到WiFi等待模式
@@ -3056,6 +3105,11 @@ class ConnectionManager(QObject):
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN)
             elif op == 'up':
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP)
+            elif op == 'rightdown':
+                # 手机端「右键」按钮按住：只按下不抬起，松手时才发 rightup（支持右键拖拽）
+                send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTDOWN)
+            elif op == 'rightup':
+                send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTUP)
             elif op == 'click':
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN)
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP)
@@ -3069,6 +3123,38 @@ class ConnectionManager(QObject):
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP)
         except Exception as e:
             print(f"PC click failed: {e}")
+
+    def _open_pc_touch_keyboard(self):
+        """拉起电脑端触摸键盘（TabTip）。
+
+        TabTip 在「桌面模式」下默认不会自动弹出，需要先置
+        HKCU\\Software\\Microsoft\\TabletTip\\1.7\\EnableDesktopModeAutoInvoke=1 再启动它。
+        TabTip.exe 不存在（精简版/旧系统）时退回经典屏幕键盘 osk.exe。
+        """
+        TABTIP = r"C:\Program Files\Common Files\microsoft shared\ink\TabTip.exe"
+        try:
+            import winreg
+            with winreg.CreateKeyEx(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\TabletTip\1.7",
+                    0, winreg.KEY_SET_VALUE) as k:
+                winreg.SetValueEx(k, "EnableDesktopModeAutoInvoke", 0, winreg.REG_DWORD, 1)
+        except Exception as e:
+            self.log(f"[键盘] 写入 EnableDesktopModeAutoInvoke 失败（忽略）: {e}")
+
+        if os.path.exists(TABTIP):
+            try:
+                subprocess.Popen([TABTIP], shell=False)
+                self.log("[键盘] 已拉起触摸键盘 TabTip")
+                return
+            except Exception as e:
+                self.log(f"[键盘] 启动 TabTip 失败: {e}")
+        # 退回经典屏幕键盘
+        try:
+            subprocess.Popen(["osk.exe"], shell=False)
+            self.log("[键盘] TabTip 不可用，已退回屏幕键盘 osk.exe")
+        except Exception as e:
+            self.log(f"[键盘] 启动 osk.exe 也失败: {e}")
 
     # 反向控制（点击/拖拽/两点滑动/坐标校准）已随投屏一起搬到参考工程那套：
     # 窗口直接 POST 5423 的 /remote_tap、/remote_swipe，手机端 MirrorService 自己执行。
