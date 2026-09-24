@@ -5,7 +5,7 @@
 # 国内网络加镜像更快：
 #   ... -i https://pypi.tuna.tsinghua.edu.cn/simple
 #
-# ── 四条硬性要求（都踩过坑，别改）────────────────────────────────────────
+# ── 五条硬性要求（都踩过坑，别改）────────────────────────────────────────
 # 1. GUI 包名是 PyQt-Fluent-Widgets，不是 qfluentwidgets。
 #    `qfluentwidgets` 只是 import 名，PyPI 上没有这个发行包（404），
 #    照着它写 pip 会直接报 No matching distribution found。
@@ -15,6 +15,9 @@
 #    写 winsdk>=1.0.0 永远解析不到（预发布版不满足普通版本范围）。
 # 4. PyQtWebEngine 不能漏：桌面端「移动路线图」页的内嵌地图靠它，
 #    缺了不会崩，但地图页一直空白。
+# 5. opencv-python 不能升到 4.12+：它对 Python>=3.9 要求 numpy>=2，
+#    与钉死的 numpy==1.24.4 冲突（报 ResolutionImpossible）。
+#    4.11.0.86 是 3.8/3.9 都能配 numpy 1.24 的最后版本。
 #
 # ── 运行环境 ──────────────────────────────────────────────────────────
 # · Python 3.8 ~ 3.9 均可用（下列包都有 cp38/cp39 的 Windows 轮子）。
@@ -40,7 +43,9 @@ pyperclip==1.8.2
 # 画面：电脑画面推流、截图、录制、5423 投屏服务
 mss==9.0.2
 pillow==10.2.0
-opencv-python==4.13.0.90
+# opencv 必须停在 4.11：4.12+ 对 Python>=3.9 要求 numpy>=2，会跟下面钉死的
+# numpy==1.24.4 直接冲突（ResolutionImpossible）。4.11 在 3.9 上只要 numpy>=1.19.3。
+opencv-python==4.11.0.86
 numpy==1.24.4
 
 # 电脑声音：采集（pyaudio 系列）、「手机屏幕」窗口本地试听、声音网页

@@ -28,7 +28,12 @@ grep -rn "已按需求\|已移除\|按需求去掉\|已去掉\|暂时禁用\|【
 - `desktop/screengrab.py` 的 **CAPTUREBLT**（去掉为消除鼠标闪烁）。
 - **`【禁止删除】PAW ...` 那批注释代码**（PAW 通道相关，必须保留）。
 
-### 3. 真机测试由用户亲自做
+### 3. 别把事情搞复杂，只要他要的东西
+2026-09-24 用户原话："唉没事，不用那么复杂，只给我 pip 模块就行了，别的我自己能解决。"
+→ 要清单就给清单，**不要附带一轮扫描/分析/额外建议**；能自己解决的他不需要我代劳。
+（与 karpathy 准则的"Simplicity First"同向。）
+
+### 4. 真机测试由用户亲自做
 手机端功能验证**用户自己做**，我不跑真机自动化（2026-09-11 被叫停过）。
 PC 侧可用合成数据/离屏自验。任务确认完成即止，不写冗长收尾客套。
 
@@ -82,10 +87,20 @@ PC 侧可用合成数据/离屏自验。任务确认完成即止，不写冗长�
   ② 漏 `PyQtWebEngine`（地图页要它）；③ `winsdk>=1.0.0` 装不上（PyPI 只有 `1.0.0b10`
   预发布版，必须写全版本）；④ 没有 `werkzeug==2.2.3` 的 pin —— 装到 3.x 会让 flask 2.0.1
   直接 `ImportError: cannot import name 'url_quote'`。
-  **Python 3.9 也能原样用这套 pin**（2026-09-24 逐包查过 PyPI 的 win_amd64 wheel 标签：
-  PyQt5/PyQtWebEngine 是 `cp38-abi3`、psutil/opencv 是 `cp37-abi3`（abi3=向下兼容），
-  numpy/pillow/websockets/pyaudio/pyaudiowpatch/winsdk 都有 `cp39` 原生轮子，
-  pyperclip 只有 sdist 但纯 Python 可装）。**代码层面 3.9 无影响**（源码全部在 3.8 上 ast.parse 通过）。
+  **Python 3.9 可用，但 opencv 不能升到 4.12+**（2026-09-24 实测踩到）：
+  `opencv-python` 4.12 起的元数据写着 `numpy>=2; python_version >= "3.9"`，
+  与钉死的 `numpy==1.24.4` 直接冲突（用户在新机器 py3.9 上报 `ResolutionImpossible`）。
+  **4.9 / 4.10 / 4.11 都行**（3.9 上只要 `numpy>=1.19.3`）；工程里用的
+  imdecode/imencode/resize/cvtColor/VideoCapture 这几个 API 在 4.9~4.11 完全一致。
+  requirements.txt 里钉的是 4.11.0.86，用户新机器实际装的 4.9.0.80 也验证可用。
+  **教训（重要）**：判断一个包在别的 Python 版本能不能装，**光看 wheel 标签不够**，
+  必须同时看 `requires_dist` 里的 `python_version` 条件 —— 条件在旧版本上不生效，
+  本地验证永远暴露不出来。查法：
+  `curl -sSL --ssl-no-revoke https://pypi.org/pypi/<包>/<版本>/json` 取 `info.requires_dist`。
+  其它包在 3.9 上没问题（PyQt5/PyQtWebEngine 是 `cp38-abi3`、psutil 是 `cp37-abi3`
+  （abi3=向下兼容），numpy/pillow/websockets/pyaudio/pyaudiowpatch/winsdk 都有 `cp39` 原生轮子，
+  pyperclip 只有 sdist 但纯 Python 可装）。**代码层面 3.9 无影响**
+  （源码全部在 3.8 上 ast.parse 通过；numpy 用法也全兼容 2.x）。
   **新机器必须 64 位 Python**（所有轮子都是 win_amd64）。
   非 pip 依赖：**ffmpeg**（录制收尾转 mp3/mp4）。`mirror_server.py` 查找顺序：
   `desktop/ffmpeg/bin/ffmpeg.exe` → `../ffmpeg/bin/` → `../../ffmpeg/bin/` → PATH
