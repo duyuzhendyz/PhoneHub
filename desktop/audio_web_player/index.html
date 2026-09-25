@@ -167,8 +167,12 @@ async function startHttpPull() {
       fails = 0;
     } catch (e) {
       fails++;
-      // 流式连续两次失败就别再试了，退回轮询（有的 WebView 不支持 response.body）
-      if (useStream && fails >= 2) { useStream = false; fails = 0; }
+      // 流式失败：被看门狗 abort（此代理不支持 chunked）就立刻退回轮询，别再试流式了；
+      // 其余异常连续两次失败也退回轮询（有的 WebView 不支持 response.body）。
+      if (useStream && (fails >= 2 || (e && e.name === "AbortError"))) {
+        useStream = false; fails = 0;
+        pullMode = "HTTP 拉流";
+      }
       setStatus("音频中断（" + ((e && e.message) || "网络错误") + "），重试中…");
       await sleep(Math.min(1000 * fails, 3000));
     }
@@ -177,20 +181,34 @@ async function startHttpPull() {
 
 /** 方式一（首选）：一条长连接持续流式下发 —— 没有"请求间隙"，不会一卡一卡。 */
 async function streamAudio() {
-  const r = await fetch("audio/stream", { cache: "no-store" });
+  const ctrl = new AbortController();
+  const r = await fetch("audio/stream", { cache: "no-store", signal: ctrl.signal });
   if (!r.ok) throw new Error("HTTP " + r.status);
   if (!r.body || typeof r.body.getReader !== "function") throw new Error("不支持流式读取");
   pullMode = "HTTP 流式";
   const reader = r.body.getReader();
+  // 看门狗：若 3.5 秒内一字节都没收到（此代理不支持 chunked 流式 / 头被缓冲），
+  // 主动 abort 并回退到按块轮询，保证至少能出声，而不是一直干等。
+  let firstData = false;
+  const watchdog = setTimeout(function () {
+    if (!firstData) { try { ctrl.abort(); } catch (e) {} }
+  }, 3500);
   setStatus("正在收听电脑声音");
-  while (httpRunning) {
-    const res = await reader.read();
-    if (res.done) throw new Error("流已结束");
-    lastMsgAt = Date.now();
-    handleBytes(res.value.buffer);
-    if (running && audioCtx && audioCtx.state === "suspended") {
-      try { audioCtx.resume(); } catch (e) {}
+  try {
+    while (httpRunning) {
+      const res = await reader.read();
+      if (res.done) throw new Error("流已结束");
+      if (res.value && res.value.byteLength) {
+        if (!firstData) { firstData = true; clearTimeout(watchdog); }
+        lastMsgAt = Date.now();
+        handleBytes(res.value.buffer);
+      }
+      if (running && audioCtx && audioCtx.state === "suspended") {
+        try { audioCtx.resume(); } catch (e) {}
+      }
     }
+  } finally {
+    clearTimeout(watchdog);
   }
 }
 

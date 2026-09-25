@@ -632,6 +632,12 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
+            # ⚠️ 关键：wfile 是带缓冲的，end_headers() 只把响应头写进缓冲区，
+            # 不 flush 的话头会一直卡着，直到第一个音频块被写出才跟着发出去。
+            # 流启动时 _http_buf 通常是空的（最多攒 3 秒），于是头永远发不出去 →
+            # 浏览器 fetch 的 promise 永远不 resolve → 手机端没声音且无法回退。
+            # 必须在 end_headers 之后立刻 flush，让响应头第一时间出去。
+            self.wfile.flush()
         except Exception:
             return
         _log("[audio_web_player] 流式音频客户端接入")
