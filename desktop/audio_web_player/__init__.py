@@ -533,9 +533,10 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             pass
         # 兼容「端口前缀没被剥掉」的代理：/4598/ 与 /4598 都当成根路径
-        path = raw_path.rstrip('/')
-        if path.endswith('/4598'):
-            path = path[:-len('/4598')] or '/'
+        # 兼容「端口前缀没被剥掉」的代理：/4598、/4598/、/4598/audio → /、/、/audio
+        path = raw_path.rstrip('/') or '/'
+        if path == '/4598' or path.startswith('/4598/'):
+            path = path[len('/4598'):] or '/'
         if path in ("", "/", "/index.html"):
             try:
                 with open(os.path.join(HERE, "index.html"), "rb") as f:
