@@ -24,6 +24,7 @@
 <script>
 let audioCtx = null, scriptNode = null, gainNode = null, ws = null;
 let pending = [], readPos = 0, cfg = null;
+let pcmTail = new Uint8Array(0); // 流式代理可能把 PCM 拆成奇数字节，留半个采样下次拼接
 let running = false;        // 手机端是否正在播放（= 是否在收听电脑声音）
 let userStopped = false;    // 用户主动停止收听（重连时不自动恢复）
 let lastAudioAt = 0;        // 最近一次「有声音」的时间戳
@@ -174,13 +175,20 @@ async function startHttpPull() {
   setStatus("HTTP 拉流连接中…");
   try {
     const r = await fetch("config", { cache: "no-store" });
-    if (r.ok) applyConfig(await r.json());
+    if (r.ok) {
+      const m = await r.json();
+      // 配置页必须不能把整个 HTTP 音频循环打死。部分 Android WebView 在
+      // createScriptProcessor/AudioContext 上会抛异常；即使播放图初始化失败，
+      // 也要继续请求音频，让诊断状态和后续重试能工作。
+      try { applyConfig(m); }
+      catch (e) { setStatus("播放图初始化失败，继续重试…"); }
+    }
   } catch (e) {
     setStatus("取音频配置失败，重试中…");
   }
   startConfigWatch();   // 周期回查格式（服务器切低带宽时及时跟着切，否则静音）
   let fails = 0;
-  let useStream = true;          // 首选长连接流式；连不上就退回按块拉取
+  let useStream = true;          // 首选长连接流式；代理断流后立刻退回按块拉取
   while (httpRunning) {
     try {
       if (useStream) await streamAudio();
@@ -188,14 +196,16 @@ async function startHttpPull() {
       fails = 0;
     } catch (e) {
       fails++;
-      // 流式失败：被看门狗 abort（此代理不支持 chunked）就立刻退回轮询，别再试流式了；
-      // 其余异常连续两次失败也退回轮询（有的 WebView 不支持 response.body）。
-      if (useStream && (fails >= 2 || (e && e.name === "AbortError"))) {
-        useStream = false; fails = 0;
+      // 只要流式连接出现一次异常/主动结束，就不要再次反复建立坏连接：
+      // Cloudflare 的端口代理可能接受 chunked 响应后又秒断，反复重试会导致
+      // 服务器日志只有 /audio/stream、手机永远没有 /audio 请求，表现为彻底没声。
+      if (useStream) {
+        useStream = false;
+        fails = 0;
         pullMode = "HTTP 拉流";
       }
       setStatus("音频中断（" + ((e && e.message) || "网络错误") + "），重试中…");
-      await sleep(Math.min(1000 * fails, 3000));
+      await sleep(Math.min(1000 * Math.max(fails, 1), 3000));
     }
   }
 }
@@ -270,7 +280,21 @@ function scheduleReconnect() {
 // ===== 收到一帧二进制 PCM(int16) =====
 function handleBytes(buf) {
   rxBytes += buf.byteLength || 0;
-  const arr = new Int16Array(buf);
+  // ReadableStream 的 chunk 边界不保证按 16bit 对齐；直接 new Int16Array(buf)
+  // 遇到奇数字节会抛 RangeError，并把整个 HTTP 拉流循环打断。保留尾字节，
+  // 下次收到数据时再拼上，不能因为代理分包方式而静音。
+  let bytes = new Uint8Array(buf);
+  if (pcmTail.length) {
+    const joined = new Uint8Array(pcmTail.length + bytes.length);
+    joined.set(pcmTail, 0); joined.set(bytes, pcmTail.length);
+    bytes = joined; pcmTail = new Uint8Array(0);
+  }
+  if (bytes.length & 1) {
+    pcmTail = bytes.slice(bytes.length - 1);
+    bytes = bytes.slice(0, bytes.length - 1);
+  }
+  if (!bytes.length) return;
+  const arr = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
   let peak = 0;
   for (let i = 0; i < arr.length; i++) { const v = arr[i]; if (v > peak) peak = v; else if (-v > peak) peak = -v; }
   if (peak > 400) lastAudioAt = Date.now();
