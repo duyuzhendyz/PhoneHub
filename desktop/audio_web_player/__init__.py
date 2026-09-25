@@ -522,17 +522,21 @@ async def ws_handler(websocket, path=None):
 # 4) HTTP 提供网页（端口 4598）
 # ----------------------------------------------------------------------------
 class HttpHandler(http.server.BaseHTTPRequestHandler):
+    # HTTP/1.1 + chunked 是流式传输的关键：HTTP/1.0 无 Content-Length 时，
+    # 某些代理会等连接结束才把响应交给手机，页面就会"一坨一坨"收到。
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
         # 关键诊断：手机那边到底有没有请求到这台电脑。
         # 以前这里完全静音，导致"没声音"分不清是【网页没连上来】还是【连上了但没声】。
         # 隧道是「本地端口代理」形式时 PC 应该看到 GET /；若看到 GET /4598/ 说明
         # 代理没剥掉端口前缀（下面顺带兼容这种情况）。
         raw_path = self.path.split('?')[0]
+        _query = self.path[len(raw_path):]      # 查询串（含前导 ?），/audio?ms= 用得上
         try:
             _log(f"[audio_web_player] HTTP GET {self.path} ← {self.client_address[0]}")
         except Exception:
             pass
-        # 兼容「端口前缀没被剥掉」的代理：/4598/ 与 /4598 都当成根路径
         # 兼容「端口前缀没被剥掉」的代理：/4598、/4598/、/4598/audio → /、/、/audio
         path = raw_path.rstrip('/') or '/'
         if path == '/4598' or path.startswith('/4598/'):
@@ -561,21 +565,30 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path in ("/audio", "/audio/chunk"):
-            self._serve_audio()
+            self._serve_audio(_query)
+        elif path == "/audio/stream":
+            self._serve_audio_stream()
         else:
             self.send_error(404)
 
-    def _serve_audio(self):
-        """HTTP 拉流端点：攒够约 400ms 音频就返回，网页侧用 fetch 循环拉。
+    def _serve_audio(self, query=""):
+        """HTTP 拉流端点：攒够约 1.2 秒音频就返回，网页侧用 fetch 循环拉。
 
         只走 4598 一个端口 —— 代理不支持 WebSocket 时的唯一出路。
+        块不能太小：隧道下每次往返几百毫秒，块越小 RTT 吃掉的吞吐比例越大（会一卡一卡）。
         （与 WS 客户端共用同一条采集流；两种客户端同时连会各拿到一部分数据，属预期。）
         """
         try:
             rate, ch = out_format()
-            want = max(4096, int(rate * 0.4 * ch * 2))
+            ms = 1200
+            if "ms=" in query:
+                try:
+                    ms = max(200, min(4000, int(query.split("ms=")[1].split("&")[0])))
+                except Exception:
+                    pass
+            want = max(4096, int(rate * (ms / 1000.0) * ch * 2))
         except Exception:
-            want = 16384
+            want = 57600
         deadline = time.time() + 2.5
         body = b""
         while time.time() < deadline:
@@ -602,6 +615,47 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_audio_stream(self):
+        """持续流式下发 PCM：**一条长连接，不再一问一答**（首选方案）。
+
+        按块拉取时，每一次 HTTP 往返（隧道下常常几百毫秒）都是一段「没有数据的空档」，
+        缓冲一空就卡 —— 用户实测就是"一卡一卡"。改成一条连接连续下发，间隙消失。
+        不设 Content-Length，浏览器会边收边给（HTTP/1.0 以连接关闭表示结束）。
+        网页侧用 `response.body.getReader()` 逐块读；读不到就退回 `_serve_audio` 轮询。
+        """
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store, no-transform")
+            self.send_header("X-Accel-Buffering", "no")   # 有的代理默认缓冲，显式关掉
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+        except Exception:
+            return
+        _log("[audio_web_player] 流式音频客户端接入")
+        try:
+            while running:
+                body = None
+                with _http_lock:
+                    if _http_buf:
+                        # 固定小块 + chunked：避免一次写几百 KB，代理/手机只在攒满后才交付。
+                        body = bytes(_http_buf[:4096])
+                        del _http_buf[:len(body)]
+                if body:
+                    self.wfile.write(("%x\r\n" % len(body)).encode("ascii"))
+                    self.wfile.write(body)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+                    # 384kbps 时 4096B 约 85ms，连续小块能把抖动压下去。
+                    time.sleep(0.01)
+                else:
+                    time.sleep(0.04)
+        except Exception:
+            pass
+        finally:
+            _log("[audio_web_player] 流式音频客户端断开")
 
     def log_message(self, *args):
         pass

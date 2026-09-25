@@ -45,7 +45,7 @@ function renderDiag() {
   el.textContent =
     "PhoneHub 电脑声音\n" +
     "状态: " + (lastStatusText || "启动中…") + "   格式: " + (lastInfoText || "—") + "\n" +
-    "传输: " + (useWs ? "WebSocket" : "HTTP 拉流") + "   WS: " + wsState +
+    "传输: " + (useWs ? "WebSocket" : (pullMode || "HTTP 拉流")) + "   WS: " + wsState +
     "   收帧: " + (rxBytesLast / 1024).toFixed(1) + " KB/s\n" +
     "距上次帧: " + age + "   最近有声: " + audioAge + "   播放中: " + (running ? "是" : "否");
 }
@@ -85,6 +85,7 @@ function setupGraph() {
     for (let c = 0; c < cfg.channels; c++) {
       const ch = out.getChannelData(c);
       for (let i = 0; i < frames; i++) {
+            // 以当前播放游标取样；数据流不是等时到达的，游标只在音频时钟下推进。
         const idx = readPos + i * cfg.channels + c;
         ch[i] = (idx < 0 || idx >= pending.length) ? 0 : pending[idx];
       }
@@ -128,6 +129,7 @@ function audioWsUrl() {
 // 不支持 WS 升级（2026-09-25 实测：页面能打开、WS 一直"已断开，正在重连"）。
 const useWs = (location.port === "4598");
 let httpRunning = false;
+let pullMode = "";                 // 实际在用的传输方式（诊断行显示用）
 
 function connect() {
   if (!useWs) { startHttpPull(); return; }
@@ -157,27 +159,59 @@ async function startHttpPull() {
     setStatus("取音频配置失败，重试中…");
   }
   let fails = 0;
+  let useStream = true;          // 首选长连接流式；连不上就退回按块拉取
   while (httpRunning) {
     try {
-      const r = await fetch("audio", { cache: "no-store" });
-      if (r.status === 204) { await sleep(60); continue; }
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      const buf = await r.arrayBuffer();
-      lastMsgAt = Date.now();
+      if (useStream) await streamAudio();
+      else await pollChunk();
       fails = 0;
-      handleBytes(buf);
-      if (running) {
-        if (audioCtx && audioCtx.state === "suspended") {
-          try { await audioCtx.resume(); } catch (e) {}
-        }
-        setStatus("正在收听电脑声音");
-      } else {
-        setStatus("已停止收听");
-      }
     } catch (e) {
       fails++;
-      setStatus("HTTP 拉流断开（" + ((e && e.message) || "网络错误") + "），重试中…");
-      await sleep(Math.min(1000 * fails, 5000));
+      // 流式连续两次失败就别再试了，退回轮询（有的 WebView 不支持 response.body）
+      if (useStream && fails >= 2) { useStream = false; fails = 0; }
+      setStatus("音频中断（" + ((e && e.message) || "网络错误") + "），重试中…");
+      await sleep(Math.min(1000 * fails, 3000));
+    }
+  }
+}
+
+/** 方式一（首选）：一条长连接持续流式下发 —— 没有"请求间隙"，不会一卡一卡。 */
+async function streamAudio() {
+  const r = await fetch("audio/stream", { cache: "no-store" });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  if (!r.body || typeof r.body.getReader !== "function") throw new Error("不支持流式读取");
+  pullMode = "HTTP 流式";
+  const reader = r.body.getReader();
+  setStatus("正在收听电脑声音");
+  while (httpRunning) {
+    const res = await reader.read();
+    if (res.done) throw new Error("流已结束");
+    lastMsgAt = Date.now();
+    handleBytes(res.value.buffer);
+    if (running && audioCtx && audioCtx.state === "suspended") {
+      try { audioCtx.resume(); } catch (e) {}
+    }
+  }
+}
+
+/** 方式二（兜底）：一问一答按块拉取。块要够大，否则往返延迟吃掉吞吐会卡。 */
+let pullMs = 1200;
+async function pollChunk() {
+  pullMode = "HTTP 拉流";
+  while (httpRunning) {
+    const r = await fetch("audio?ms=" + pullMs, { cache: "no-store" });
+    if (r.status === 204) { await sleep(60); continue; }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const buf = await r.arrayBuffer();
+    lastMsgAt = Date.now();
+    handleBytes(buf);
+    if (running) {
+      if (audioCtx && audioCtx.state === "suspended") {
+        try { audioCtx.resume(); } catch (e) {}
+      }
+      setStatus("正在收听电脑声音");
+    } else {
+      setStatus("已停止收听");
     }
   }
 }
@@ -203,8 +237,9 @@ function handleBytes(buf) {
   if (peak > 400) lastAudioAt = Date.now();
   for (let i = 0; i < arr.length; i++) pending.push(arr[i] / 32768);
   if (!cfg) return;
-  // HTTP 拉流是"攒一批再返回"，抖动比 WS 大，所以留 3 秒缓冲；WS 只要 1 秒（低延迟）
-  const secs = useWs ? 1 : 3;
+  // HTTP 流式首屏可能把 1~2 秒音频一起送到，先留 6 秒缓冲；WS 只要 1 秒（低延迟）。
+  // 缓冲太小会在隧道偶发 300ms 空档时立刻见底，听起来就是一卡一卡。
+  const secs = useWs ? 1 : 6;
   const max = cfg.rate * cfg.channels * secs;
   if (pending.length - readPos > max) {
     const drop = pending.length - readPos - max;
