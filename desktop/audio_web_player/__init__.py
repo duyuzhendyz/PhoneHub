@@ -168,6 +168,14 @@ _loop = None                           # 音频服务的事件循环（供跨线
 _audio_stat = {"pkts": 0, "peak": 0}   # 采集统计（audio_stats_loop 每 5 秒报一次）
 _channel_hint = "?"                    # 桌面端当前认定的通道（connection_manager 写入）
 
+# HTTP 拉流的广播缓冲。给「代理不支持 WebSocket」兜底：
+# 用户那侧的隧道（Cloudflare 本地端口代理）能转发普通 HTTP，但 WS 升级连不上 ——
+# 实测页面能打开、日志里却没有「客户端接入」。所以音频再提供一条纯 HTTP 的拉流端点，
+# 只走 4598 这一个已被证明可用的端口。
+_http_lock = threading.Lock()
+_http_buf = bytearray()
+_HTTP_BUF_MAX = 48000 * 2 * 2 * 3      # 约 3 秒（按最高格式 48k 立体声估）
+
 
 def set_channel_hint(ch):
     """由 connection_manager 在通道变化时写入，只为了在每 5 秒那条日志里显示。
@@ -322,6 +330,14 @@ async def pump():
                 q.put_nowait(data)
             except asyncio.QueueFull:
                 pass
+        # 同时喂给 HTTP 拉流缓冲（隧道下 WebSocket 不可用时走这条路）
+        try:
+            with _http_lock:
+                _http_buf.extend(data)
+                if len(_http_buf) > _HTTP_BUF_MAX:
+                    del _http_buf[:len(_http_buf) - _HTTP_BUF_MAX]
+        except Exception:
+            pass
 
 
 # ----------------------------------------------------------------------------
@@ -532,8 +548,59 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path in ("/config", "/audio/config"):
+            # HTTP 拉流模式下网页拿不到 WS 的 config 帧，用它问格式
+            rate, ch = out_format()
+            body = json.dumps({"type": "config", "rate": rate,
+                               "channels": ch, "fmt": "int16"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path in ("/audio", "/audio/chunk"):
+            self._serve_audio()
         else:
             self.send_error(404)
+
+    def _serve_audio(self):
+        """HTTP 拉流端点：攒够约 400ms 音频就返回，网页侧用 fetch 循环拉。
+
+        只走 4598 一个端口 —— 代理不支持 WebSocket 时的唯一出路。
+        （与 WS 客户端共用同一条采集流；两种客户端同时连会各拿到一部分数据，属预期。）
+        """
+        try:
+            rate, ch = out_format()
+            want = max(4096, int(rate * 0.4 * ch * 2))
+        except Exception:
+            want = 16384
+        deadline = time.time() + 2.5
+        body = b""
+        while time.time() < deadline:
+            with _http_lock:
+                if len(_http_buf) >= want:
+                    body = bytes(_http_buf[:want])
+                    del _http_buf[:want]
+                    break
+            time.sleep(0.03)
+        if not body:
+            with _http_lock:
+                if _http_buf:
+                    body = bytes(_http_buf)
+                    _http_buf.clear()
+        if not body:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass

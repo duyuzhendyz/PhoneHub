@@ -100,6 +100,11 @@ class MainActivity : AppCompatActivity() {
 
     // 电脑声音：常驻 WebView（退出界面后仍在后台播放），以及其后台容器
     private var pcAudioWebView: WebView? = null
+    // 「电脑声音」网页是否真的加载成功过。
+    // 关键：enablePcAudio() 原来只在**首次创建** WebView 时调 loadUrl，
+    // 一旦第一次没加载成功（隧道没通/页面被回收），之后把开关关掉再打开也永远不会重载 ——
+    // 这正是 2026-09-25「手机端啥也听不到、桌面日志里连 HTTP 请求都没有」的根因。
+    private var pcAudioPageLoaded = false
     private var pcAudioHost: FrameLayout? = null
     // 「电脑声音」页已并入「远程控制」页：收听开关在远程控制页里，
     // 这里记住开关状态与控件引用，好让通知栏的停止动作也能把开关同步回关闭。
@@ -4597,7 +4602,25 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             cacheMode = WebSettings.LOAD_NO_CACHE
         }
-        web.webViewClient = WebViewClient()
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                pcAudioPageLoaded = true
+                LogUtil.connI("[电脑声音] 网页加载完成: $url")
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?,
+                error: android.webkit.WebResourceError?
+            ) {
+                // 只认主文档的失败；子资源（favicon 等）失败不算
+                if (request?.isForMainFrame == true) {
+                    pcAudioPageLoaded = false
+                    LogUtil.connW("[电脑声音] 网页加载失败: ${request.url} " +
+                            "code=${error?.errorCode} ${error?.description}")
+                }
+            }
+        }
         // JS 桥：网页里的播放/暂停/上一曲/下一曲按钮调用它来控制手机端与电脑端
         web.addJavascriptInterface(PcAudioBridge(), "PcAudioBridge")
         web.setBackgroundColor(0xFF1e1e1e.toInt())
@@ -4605,9 +4628,11 @@ class MainActivity : AppCompatActivity() {
         // Cloudflare 隧道下音频网页端口（4598）不可达，此时返回 null，明确提示而不是白屏等超时
         val audioUrl = ConnectionManager.getPcAudioWebUrl()
         if (audioUrl == null) {
+            LogUtil.connW("[电脑声音] 隧道方式取不到 4598 地址，无法加载网页")
             Toast.makeText(this, "当前隧道方式不支持电脑声音（根地址直连主端口，无法访问 4598）",
                 Toast.LENGTH_LONG).show()
         } else {
+            LogUtil.connI("[电脑声音] 加载网页: $audioUrl")
             web.loadUrl(audioUrl)
         }
     }
@@ -4686,8 +4711,19 @@ class MainActivity : AppCompatActivity() {
         var web = pcAudioWebView
         if (web == null) {
             web = WebView(this)
-            configurePcAudioWebView(web)   // 内部会加载音频网页
             pcAudioWebView = web
+            pcAudioPageLoaded = false
+            configurePcAudioWebView(web)   // 内部会加载音频网页
+        } else {
+            // 已有 WebView：上次可能没加载成功（当时隧道没通 / 页面被回收 / WebView 被系统回收过）。
+            // 必须补一次 loadUrl —— 否则「关掉开关再打开」永远救不回来，
+            // 表现就是"开关是开的、但桌面端连一条 HTTP 请求都收不到"。
+            val want = ConnectionManager.getPcAudioWebUrl()
+            if (want != null && (web.url != want || !pcAudioPageLoaded)) {
+                LogUtil.connI("[电脑声音] 重新加载网页: $want（上次" +
+                        (if (pcAudioPageLoaded) "已加载" else "未加载成功") + "）")
+                web.loadUrl(want)
+            }
         }
         val host = ensurePcAudioHost()
         if (web.parent !== host) {
