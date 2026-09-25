@@ -1376,6 +1376,14 @@ class ConnectionManager(QObject):
         was_connected = self.phone_connected
         old_channel = self.current_channel
         self._apply_channel(channel)
+        # 电脑声音走隧道时自动降到单声道 24kHz（1536 → 384 kbps）：
+        # 手机流量经 Cloudflare 根本喂不动原始 PCM，不降就是一片卡顿。
+        # 局域网/ADB 保持原始立体声 48kHz 不变。
+        try:
+            from audio_web_player import set_low_bandwidth
+            set_low_bandwidth(self.current_channel == CHANNEL_CLOUDFLARE)
+        except Exception:
+            pass
         if was_connected != self.phone_connected:
             names = {CHANNEL_ADB: "USB数据线", CHANNEL_WIFI: "WiFi直连",
                      CHANNEL_CLOUDFLARE: "Cloudflare隧道"}

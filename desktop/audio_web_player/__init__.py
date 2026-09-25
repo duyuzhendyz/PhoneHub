@@ -29,6 +29,15 @@ HTTP_PORT = 4598
 WS_PORT = 4599
 FRAME_MS = 20          # 每片时长，约 20ms 一片
 
+# ----------------------------------------------------------------------------
+# 0) 低带宽模式（Cloudflare 隧道 / 弱网）
+# ----------------------------------------------------------------------------
+# 原始格式 48000Hz 立体声 int16 = 1536 kbps，手机流量走隧道时根本喂不动（卡成一片）。
+# 隧道通道自动切成「单声道 24kHz」= 384 kbps（降到 1/4），局域网/ADB 保持原始格式不变。
+LOW_BW_RATE = 24000
+LOW_BW_CHANNELS = 1
+low_bw = False
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # 封面压缩+缓存（与 58627 主通道共用同一份实现）。
@@ -139,10 +148,85 @@ def capture_thread():
         if not data:
             time.sleep(0.01)
             continue
+        if low_bw:
+            data = _to_low_bw(data, capture.rate, capture.channels)
+            if not data:
+                continue
         try:
             audio_q.put_nowait(data)
         except queue.Full:
             pass
+
+
+def out_format():
+    """当前**实际推给手机**的格式。
+
+    低带宽模式下是转换后的格式（单声道 24kHz），不是采集设备的原始格式 ——
+    config 帧必须报这个，否则网页会按错误的采样率/声道数去解。
+    """
+    if low_bw:
+        return LOW_BW_RATE, LOW_BW_CHANNELS
+    if capture is None:
+        return 48000, 2
+    return capture.rate, capture.channels
+
+
+def _to_low_bw(data, src_rate, src_ch):
+    """采集的原始 PCM(int16) → 单声道 24kHz int16。
+
+    先按声道下混，再重采样。48000→24000 是整数倍，用相邻样本平均做抗混叠抽取
+    （直接丢点会把高频折叠成刺耳噪声）。没有 numpy 就原样返回，宁可不降也不要出声变味。
+    """
+    try:
+        import numpy as np
+    except Exception:
+        return data
+    try:
+        a = np.frombuffer(data, dtype="<i2")
+        if a.size < src_ch:
+            return b""
+        frames = a.size // src_ch
+        a = a[:frames * src_ch].reshape(frames, src_ch)
+        mono = a.mean(axis=1) if src_ch > 1 else a[:, 0].astype(np.float32)
+        if src_rate != LOW_BW_RATE and frames > 0:
+            if src_rate % LOW_BW_RATE == 0:
+                k = src_rate // LOW_BW_RATE
+                n = frames // k
+                if n > 0:
+                    mono = mono[:n * k].reshape(n, k).mean(axis=1)
+            else:
+                n = int(frames * LOW_BW_RATE / src_rate)
+                if n > 0:
+                    idx = (np.arange(n) * (src_rate / float(LOW_BW_RATE))).astype(np.int64)
+                    mono = mono[np.clip(idx, 0, frames - 1)]
+        return np.clip(mono, -32768, 32767).astype("<i2").tobytes()
+    except Exception:
+        return data
+
+
+def set_low_bandwidth(on):
+    """由 connection_manager 在通道切换时调用（Cloudflare 隧道 → True）。
+
+    已连上的客户端会立刻收到一帧新的 config，网页侧 ensureCtx/setupGraph 会按新格式
+    重建音频图，不需要断开重连。
+    """
+    global low_bw
+    on = bool(on)
+    if on == low_bw:
+        return
+    low_bw = on
+    print("[audio_web_player] 低带宽模式: %s"
+          % ("开（单声道 24kHz，约 384 kbps）" if on else "关（原始格式）"))
+    try:
+        rate, ch = out_format()
+        frame = json.dumps({"type": "config", "rate": rate, "channels": ch, "fmt": "int16"})
+        for q in list(subscribers):
+            try:
+                q.put_nowait(frame)
+            except asyncio.QueueFull:
+                pass
+    except Exception:
+        pass
 
 
 async def pump():
@@ -299,10 +383,11 @@ async def media_pump():
 # 3) WebSocket 推流（端口 4599）
 # ----------------------------------------------------------------------------
 async def ws_handler(websocket, path=None):
+    _rate, _ch = out_format()
     cfg = json.dumps({
         "type": "config",
-        "rate": capture.rate,
-        "channels": capture.channels,
+        "rate": _rate,
+        "channels": _ch,
         "fmt": "int16",
     })
     await websocket.send(cfg)

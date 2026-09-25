@@ -137,10 +137,16 @@ async function onMsg(ev) {
     if (msg.type === "media_info") { updateMedia(msg); return; }
     if (msg.type === "media_status") { updateMedia({ status: msg.status }); return; }
     // 配置帧
+    const fmtChanged = (!cfg || cfg.rate !== msg.rate || cfg.channels !== msg.channels);
     cfg = msg;
     ensureCtx(cfg.rate);
     running = !userStopped;
     if (running) { try { await audioCtx.resume(); } catch (e) {} }
+    if (fmtChanged) {
+      // 换格式（例如切隧道时立体声→单声道）必须清掉旧缓冲：
+      // 里面还按旧声道数交错排着，不清会被按新布局解出来一段噪声。
+      pending = []; readPos = 0;
+    }
     setupGraph();
     updateToggleBtn();
     brSetListening(running);

@@ -201,10 +201,15 @@ PC 侧可用合成数据/离屏自验。任务确认完成即止，不写冗长�
   轮询、handleCommand、文件传输、通知）；`mainactivity.kt`（4500+ 行，13 个页面）。
 - 桌面端 `connection_manager.py`（Flask **58627** + token 鉴权），13 个页面。
 - 端口：**58627** 主通道 / **5423** 手机→电脑投屏（mirror_server.py + live_window.py，
-  协议与参考工程一字不改）/ **5678** 路线图 / **4598-4599** 电脑声音网页 / **1845** web_pcscreen
-  / **5430** 用户自建 FTP（凭据 `duyuzhen / 1q2w3e4r5t6y7u8i9o0p`，虚拟根="/"列磁盘、`/C:` 进盘）。
+  协议与参考工程一字不改）/ **5678** 路线图 / **4598-4599** 电脑声音网页 / **1845** web_pcscreen  / **5430** 用户自建 FTP（凭据 `duyuzhen / 1q2w3e4r5t6y7u8i9o0p`，虚拟根="/"列磁盘、`/C:` 进盘）。
 - 手机端 `ftpclient.kt` 是**手写零依赖 FTP 客户端**（`--offline` 加不了 commons-net）。
 - 桌面端数据目录 `~/PhoneHub/data/`；录制产物 `desktop/output/`。
+- **电脑声音（4598 网页 / 4599 WS）带宽**：原始格式 48000Hz 立体声 int16 = **1536 kbps**，
+  手机流量走隧道喂不动。`audio_web_player.set_low_bandwidth()` 在 **Cloudflare 通道自动切
+  单声道 24kHz（384 kbps，1/4）**，局域网/ADB 保持原始格式。
+  改格式时给已连接 WS 补推一帧 `config` 即可，网页会按新采样率重建音频图，**不用断连**；
+  但网页收到新 config 必须清 `pending/readPos`（旧缓冲按旧声道数交错排着）。
+  `config` 帧报的必须是**转换后**的格式（`out_format()`），不是采集格式。
 - Cloudflare 通道：**两端都禁止自动获取公网地址，只能用户手填**（用户明确要求）。
 - 三份 map.html 必须同步：`desktop/livemap/map.html` → cp 到 `app/src/main/assets/map.html`
   与 `cs_apps/LiveMap/shared/map.html` → 重编 APK。
