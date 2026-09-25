@@ -166,6 +166,18 @@ running = True
 capture = None
 _loop = None                           # 音频服务的事件循环（供跨线程投递用）
 _audio_stat = {"pkts": 0, "peak": 0}   # 采集统计（audio_stats_loop 每 5 秒报一次）
+_channel_hint = "?"                    # 桌面端当前认定的通道（connection_manager 写入）
+
+
+def set_channel_hint(ch):
+    """由 connection_manager 在通道变化时写入，只为了在每 5 秒那条日志里显示。
+
+    排查「手机到底走哪个通道」时这一项最关键：手机若以为自己在 WiFi，
+    它会去连 <电脑局域网IP>:4598，而手机在外网 → 请求根本到不了电脑
+    （日志里就只有采集行、没有任何 HTTP GET / 客户端接入）。
+    """
+    global _channel_hint
+    _channel_hint = str(ch or "?")
 
 
 def capture_thread():
@@ -208,11 +220,13 @@ async def audio_stats_loop():
         _audio_stat["pkts"] = 0
         _audio_stat["peak"] = 0
         if pkts == 0:
-            _log("[audio_web_player] 最近 5 秒没采到任何音频 ← 电脑本机没在放声音"
-                 "（远程桌面把音频重定向到客户端时就是这样：媒体信息有、但声卡上是静音）")
+            _log("[audio_web_player] 通道=%s 最近 5 秒没采到任何音频 ← 电脑本机没在放声音"
+                 "（远程桌面把音频重定向到客户端时就是这样：媒体信息有、但声卡上是静音）"
+                 % _channel_hint)
         else:
-            _log("[audio_web_player] 最近 5 秒采集 %d 片，峰值 %d%s"
-                 % (pkts, peak, "  ← 电平接近 0，等于静音！" if peak < 50 else ""))
+            _log("[audio_web_player] 通道=%s 最近 5 秒采集 %d 片，峰值 %d%s"
+                 % (_channel_hint, pkts, peak,
+                    "  ← 电平接近 0，等于静音！" if peak < 50 else ""))
 
 
 def out_format():

@@ -457,6 +457,14 @@ class ConnectionManager(QObject):
             # Cloudflare 隧道：手机通过公网地址直连，经 cloudflared 本机转发后 remote_addr 为 127.0.0.1，
             # 用手机端上报的 X-Channel 头区分（与 ADB 的 127.0.0.1 不混淆）
             phone_channel = request.headers.get('X-Channel', '').lower()
+            # 记一次通道判定依据（来源+手机自称的通道，变了才记）：
+            # 排查「手机以为自己在哪个通道」最直接 —— 它若以为在 WiFi，就会去连
+            # <电脑局域网IP>:4598，而手机在外网时那个请求永远到不了电脑。
+            _key = (remote_ip, phone_channel)
+            if _key != getattr(self, '_last_chan_key', None):
+                self._last_chan_key = _key
+                self.log(f"[通道] 请求来自 {remote_ip} · 手机自称 X-Channel={phone_channel or '（无）'}"
+                         f" · 当前通道 {self.current_channel}")
             self.last_phone_seen = time.time()
             if phone_channel == CHANNEL_CLOUDFLARE:
                 if not self.phone_connected or self.current_channel == CHANNEL_NONE:
@@ -1380,8 +1388,9 @@ class ConnectionManager(QObject):
         # 手机流量经 Cloudflare 根本喂不动原始 PCM，不降就是一片卡顿。
         # 局域网/ADB 保持原始立体声 48kHz 不变。
         try:
-            from audio_web_player import set_low_bandwidth
+            from audio_web_player import set_low_bandwidth, set_channel_hint
             set_low_bandwidth(self.current_channel == CHANNEL_CLOUDFLARE)
+            set_channel_hint(self.current_channel)
         except Exception:
             pass
         if was_connected != self.phone_connected:
