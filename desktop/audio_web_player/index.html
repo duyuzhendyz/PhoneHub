@@ -188,7 +188,9 @@ async function startHttpPull() {
   }
   startConfigWatch();   // 周期回查格式（服务器切低带宽时及时跟着切，否则静音）
   let fails = 0;
-  let useStream = true;          // 首选长连接流式；代理断流后立刻退回按块拉取
+  // Android WebView + Cloudflare 端口代理会让 response.body.getReader() 长时间挂住，
+  // 即使 AbortController 超时也不一定能打断；隧道直接使用已验证的分块接口。
+  let useStream = false;         // HTTP 隧道禁用 chunked 流式，避免 reader.read() 卡死
   while (httpRunning) {
     try {
       if (useStream) await streamAudio();
