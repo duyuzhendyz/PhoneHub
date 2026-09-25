@@ -147,6 +147,27 @@ function connect() {
 
 function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
 
+// ===== 配置看门狗：HTTP 拉流/流式没有像 WS 那样的 config 推送帧 =====
+// 服务器会在「切到 Cloudflare 隧道」时把格式从 48k 立体声切成单声道 24k（低带宽），
+// 若手机端一直按旧格式解包 → 采样率/声道数全错 → 缓冲被抽干 → 静音。
+// 所以必须周期性回查 /config，格式一变就重建音频图（旧缓冲会被 applyConfig 清掉）。
+let cfgWatchTimer = null;
+function startConfigWatch() {
+  if (cfgWatchTimer) return;
+  cfgWatchTimer = setInterval(function () {
+    if (!httpRunning) return;
+    fetch("config", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (m) {
+        if (!m) return;
+        if (!cfg || m.rate !== cfg.rate || m.channels !== cfg.channels || m.fmt !== cfg.fmt) {
+          applyConfig(m);   // 只有格式真变了才重建，避免反复拆音频图造成爆音
+        }
+      })
+      .catch(function () {});
+  }, 2000);
+}
+
 // ===== HTTP 拉流（隧道下用，只走 4598 这一个端口）=====
 async function startHttpPull() {
   if (httpRunning) return;
@@ -158,6 +179,7 @@ async function startHttpPull() {
   } catch (e) {
     setStatus("取音频配置失败，重试中…");
   }
+  startConfigWatch();   // 周期回查格式（服务器切低带宽时及时跟着切，否则静音）
   let fails = 0;
   let useStream = true;          // 首选长连接流式；连不上就退回按块拉取
   while (httpRunning) {

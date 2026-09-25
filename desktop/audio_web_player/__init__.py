@@ -175,6 +175,7 @@ _channel_hint = "?"                    # 桌面端当前认定的通道（connec
 _http_lock = threading.Lock()
 _http_buf = bytearray()
 _HTTP_BUF_MAX = 48000 * 2 * 2 * 3      # 约 3 秒（按最高格式 48k 立体声估）
+_active_stream = None                 # 当前唯一"活着"的流式连接（手机重连产生的旧连接要被顶掉）
 
 
 def set_channel_hint(ch):
@@ -641,8 +642,21 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return
         _log("[audio_web_player] 流式音频客户端接入")
+        global _active_stream
+        # 只保留最新一条流式连接：手机重连/切后台会再发一条 /audio/stream，
+        # 旧的那条若不退出会和新的抢同一份 _http_buf，把活连接饿死 → 没声。
+        # 新连接接入时把 _active_stream 指向自己，旧连接的循环下一轮看到
+        # 「self 已不是最新」就主动退出。
+        # 给连接加写超时：正常流式客户端每 10~40ms 就读，绝不会触发；
+        # 只有"僵尸连接写不出去"（对端不再读、缓冲写满）才会超时 —— 那时
+        # write 抛异常 → 退出，守卫才能真正生效（否则会卡在 write 里回不到循环判断）。
         try:
-            while running:
+            self.connection.settimeout(4.0)
+        except Exception:
+            pass
+        _active_stream = self
+        try:
+            while running and _active_stream is self:
                 body = None
                 with _http_lock:
                     if _http_buf:
@@ -650,10 +664,14 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
                         body = bytes(_http_buf[:4096])
                         del _http_buf[:len(body)]
                 if body:
-                    self.wfile.write(("%x\r\n" % len(body)).encode("ascii"))
-                    self.wfile.write(body)
-                    self.wfile.write(b"\r\n")
-                    self.wfile.flush()
+                    try:
+                        self.wfile.write(("%x\r\n" % len(body)).encode("ascii"))
+                        self.wfile.write(body)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                    except Exception:
+                        # 客户端断开（写不进去了）→ 直接退出，别空转占着缓冲
+                        break
                     # 384kbps 时 4096B 约 85ms，连续小块能把抖动压下去。
                     time.sleep(0.01)
                 else:
@@ -661,6 +679,8 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             pass
         finally:
+            if _active_stream is self:
+                _active_stream = None
             _log("[audio_web_player] 流式音频客户端断开")
 
     def log_message(self, *args):
