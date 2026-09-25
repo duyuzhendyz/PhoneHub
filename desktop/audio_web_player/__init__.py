@@ -140,6 +140,7 @@ audio_q = queue.Queue(maxsize=40)     # 采集线程写入（封顶≈0.8s，避
 subscribers = set()                    # 每个 WS 客户端一个 asyncio.Queue
 running = True
 capture = None
+_loop = None                           # 音频服务的事件循环（供跨线程投递用）
 
 
 def capture_thread():
@@ -209,6 +210,11 @@ def set_low_bandwidth(on):
 
     已连上的客户端会立刻收到一帧新的 config，网页侧 ensureCtx/setupGraph 会按新格式
     重建音频图，不需要断开重连。
+
+    ⚠️ 本函数是**从 Flask 请求线程**调用的，而 subscribers 里的 asyncio.Queue 属于音频
+    服务自己的事件循环 —— 必须经 call_soon_threadsafe 投递，直接 put_nowait 是跨线程
+    操作事件循环对象，不安全（唤醒不了、甚至崩）。新连上的客户端在 ws_handler 里本来
+    就会拿到正确格式，所以这里没投递成功也不影响功能。
     """
     global low_bw
     on = bool(on)
@@ -217,14 +223,22 @@ def set_low_bandwidth(on):
     low_bw = on
     print("[audio_web_player] 低带宽模式: %s"
           % ("开（单声道 24kHz，约 384 kbps）" if on else "关（原始格式）"))
+
+    def _notify():
+        try:
+            rate, ch = out_format()
+            frame = json.dumps({"type": "config", "rate": rate, "channels": ch, "fmt": "int16"})
+            for q in list(subscribers):
+                try:
+                    q.put_nowait(frame)
+                except asyncio.QueueFull:
+                    pass
+        except Exception:
+            pass
+
     try:
-        rate, ch = out_format()
-        frame = json.dumps({"type": "config", "rate": rate, "channels": ch, "fmt": "int16"})
-        for q in list(subscribers):
-            try:
-                q.put_nowait(frame)
-            except asyncio.QueueFull:
-                pass
+        if _loop is not None and not _loop.is_closed():
+            _loop.call_soon_threadsafe(_notify)
     except Exception:
         pass
 
@@ -453,7 +467,8 @@ def lan_ips():
 
 
 async def main():
-    global capture
+    global capture, _loop
+    _loop = asyncio.get_event_loop()
     capture = Capture()
     threading.Thread(target=capture_thread, daemon=True).start()
     asyncio.ensure_future(pump())
