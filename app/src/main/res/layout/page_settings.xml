@@ -132,6 +132,41 @@
 
         </LinearLayout>
 
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#2d2d2d"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="显示设置"
+                android:textColor="#ffffff"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="12dp" />
+
+            <Switch
+                android:id="@+id/swShowInRecents"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="在后台任务中显示本应用"
+                android:textColor="#ffffff"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="关闭后不会出现在「最近任务」卡片堆叠里（默认关闭）。改完立即生效，无需重启。"
+                android:textColor="#808080"
+                android:textSize="11sp"
+                android:layout_marginTop="4dp" />
+
+        </LinearLayout>
+
         <Button
             android:id="@+id/disconnectBtn2"
             android:layout_width="match_parent"

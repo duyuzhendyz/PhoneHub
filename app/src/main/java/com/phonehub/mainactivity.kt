@@ -491,6 +491,9 @@ class MainActivity : AppCompatActivity() {
         rootFrame = findViewById(R.id.rootFrame)
         instance = this
 
+        // 按设置应用「是否出现在最近任务卡片堆叠里」（清单默认排除，这里按用户设置覆盖）
+        applyRecentsVisibility()
+
         // IP/端口/Token 缓存
         val prefs = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
         ConnectionManager.getCachedIp()?.let { ipInput.setText(it) }
@@ -4862,7 +4865,45 @@ class MainActivity : AppCompatActivity() {
         
         infoIp?.text = "IP: ${ConnectionManager.getPcIp() ?: "未知"}"
 
+        // 显示设置：是否出现在「最近任务」卡片堆叠里（默认关，改完立即生效）
+        val swShowInRecents = v.findViewById<android.widget.Switch>(R.id.swShowInRecents)
+        val prefsRecents = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
+        swShowInRecents?.isChecked = prefsRecents.getBoolean(KEY_SHOW_IN_RECENTS, false)
+        swShowInRecents?.setOnCheckedChangeListener { _, checked ->
+            prefsRecents.edit().putBoolean(KEY_SHOW_IN_RECENTS, checked).apply()
+            applyRecentsVisibility()
+            Toast.makeText(
+                this,
+                if (checked) "已允许在后台任务中显示（切到最近任务即可看到）"
+                else "已从后台任务中隐藏",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
         return v
+    }
+
+    // ============================== 后台任务显示开关 ==============================
+
+    /** 「在后台任务中显示本应用」的设置键。默认 false —— 与原来 excludeFromRecents 的行为一致。 */
+    private val KEY_SHOW_IN_RECENTS = "show_in_recents"
+
+    /**
+     * 按设置决定本应用是否出现在「最近任务」卡片堆叠里。
+     *
+     * 清单里 MainActivity 带 `android:excludeFromRecents="true"`（安全默认值：不出现），
+     * 用户想要显示时用 [android.app.ActivityManager.AppTask.setExcludeFromRecents] 在运行时覆盖。
+     * 该方法是公开 API（已用本机 android.jar 的 javap 核对过）。
+     */
+    private fun applyRecentsVisibility() {
+        try {
+            val show = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
+                .getBoolean(KEY_SHOW_IN_RECENTS, false)
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            am.appTasks.forEach { it.setExcludeFromRecents(!show) }
+        } catch (e: Exception) {
+            LogUtil.connW("[显示] 设置后台任务可见性失败: ${e.message}")
+        }
     }
 
     // ============================== 文字发送弹窗 ==============================
