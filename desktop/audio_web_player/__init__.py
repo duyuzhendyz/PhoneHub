@@ -415,7 +415,12 @@ async def ws_handler(websocket, path=None):
                     json.dumps({"type": "media_info", **latest_media}, ensure_ascii=False))
             except Exception:
                 pass
-    print(f"[audio_web_player] 客户端接入（当前 {len(subscribers)}）")
+    # 记下 path 与来源：隧道若把端口前缀带进来（/4599/audio），这里能直接看出来
+    try:
+        _peer = websocket.remote_address
+    except Exception:
+        _peer = None
+    print(f"[audio_web_player] 客户端接入（path={path} 来自 {_peer} 当前 {len(subscribers)}）")
     try:
         while True:
             data = await q.get()
@@ -432,7 +437,20 @@ async def ws_handler(websocket, path=None):
 # ----------------------------------------------------------------------------
 class HttpHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        # 关键诊断：手机那边到底有没有请求到这台电脑。
+        # 以前这里完全静音，导致"没声音"分不清是【网页没连上来】还是【连上了但没声】。
+        # 隧道是「本地端口代理」形式时 PC 应该看到 GET /；若看到 GET /4598/ 说明
+        # 代理没剥掉端口前缀（下面顺带兼容这种情况）。
+        raw_path = self.path.split('?')[0]
+        try:
+            print(f"[audio_web_player] HTTP GET {self.path} ← {self.client_address[0]}")
+        except Exception:
+            pass
+        # 兼容「端口前缀没被剥掉」的代理：/4598/ 与 /4598 都当成根路径
+        path = raw_path.rstrip('/')
+        if path.endswith('/4598'):
+            path = path[:-len('/4598')] or '/'
+        if path in ("", "/", "/index.html"):
             try:
                 with open(os.path.join(HERE, "index.html"), "rb") as f:
                     body = f.read()
