@@ -284,19 +284,44 @@ def _to_low_bw(data, src_rate, src_ch):
         return data
 
 
+# 低带宽模式防抖：通道判定有时会在 Cloudflare↔ADB/WiFi 之间抖（隧道转发到本机 127.0.0.1 的
+# 某次请求没带 X-Channel 被误判），若每次抖动都立刻切音频格式，客户端缓冲被反复清空 → 静音。
+# 目标状态稳定保持 5 秒才真正切换，抖动被吸收。
+_low_bw_req = None
+_low_bw_timer = None
+
+
 def set_low_bandwidth(on):
     """由 connection_manager 在通道切换时调用（Cloudflare 隧道 → True）。
 
-    已连上的客户端会立刻收到一帧新的 config，网页侧 ensureCtx/setupGraph 会按新格式
+    已连上的 WS 客户端会立刻收到一帧新的 config，网页侧 ensureCtx/setupGraph 会按新格式
     重建音频图，不需要断开重连。
-
-    ⚠️ 本函数是**从 Flask 请求线程**调用的，而 subscribers 里的 asyncio.Queue 属于音频
-    服务自己的事件循环 —— 必须经 call_soon_threadsafe 投递，直接 put_nowait 是跨线程
-    操作事件循环对象，不安全（唤醒不了、甚至崩）。新连上的客户端在 ws_handler 里本来
-    就会拿到正确格式，所以这里没投递成功也不影响功能。
     """
-    global low_bw
+    global low_bw, _low_bw_req, _low_bw_timer
     on = bool(on)
+    if _low_bw_req == on:
+        return
+    _low_bw_req = on
+    if _low_bw_timer is not None:
+        try:
+            _low_bw_timer.cancel()
+        except Exception:
+            pass
+    _low_bw_timer = threading.Timer(5.0, _apply_low_bw, args=(on,))
+    try:
+        _low_bw_timer.daemon = True
+    except Exception:
+        pass
+    _low_bw_timer.start()
+
+
+def _apply_low_bw(on):
+    global low_bw, _low_bw_req
+    try:
+        if _low_bw_req != on:
+            return   # 防抖窗口内又有新请求，等新的定时器
+    except Exception:
+        pass
     if on == low_bw:
         return
     low_bw = on
