@@ -52,6 +52,7 @@
 - 手机端 `ftpclient.kt` 是**手写零依赖 FTP 客户端**（`--offline` 加不了 commons-net）。桌面数据 `~/PhoneHub/data/`；录制 `desktop/output/`。
 - **电脑声音带宽**：原始 48000Hz 立体声 int16 = **1536 kbps**；**Cloudflare 通道自动切单声道 24kHz（384 kbps）**（`set_low_bandwidth`），局域网/ADB 保持原始。改格式给已连 WS 补推 `config` 帧，网页按新采样率重建音频图（**必须清 pending/readPos**）；`config` 报 `out_format()`（转换后格式）。
   - 隧道下 WS 不通 → 纯 HTTP 拉流（只走 4598）：`/config` 取格式，`/audio?ms=N` 按块拉，`/audio/stream` 为 HTTP/1.1 **chunked 长连接流式**（首选）。**流式端点 `end_headers()` 后必须 `wfile.flush()`**，否则响应头卡缓冲、手机 fetch 永不 resolve → 没声且无回退。网页 `streamAudio` 带 **3.5s 看门狗 AbortController**，收不到字节就回退 `/audio?ms=` 轮询。
+  - **HTTP 拉流/流式没有 config 推送帧**：服务器切低带宽（48k 立体声→单声道24k）时只补推 WS 订阅者，HTTP 客户端若不主动回查就会按旧格式解包→静音。**网页必须每 2s 回查 `/config` 并在格式变化时 `applyConfig` 重建音频图**（已在 `startConfigWatch` 实现）。另：同一时刻只让一条流式连接消费 `_http_buf`（`_active_stream` 顶掉旧连接），否则手机重连的僵尸连接会抢缓冲把活连接饿死。
 - **Cloudflare 通道：两端都禁止自动获取公网地址，只能用户手填**（用户明确要求）。
 - 三份 `map.html` 同步：`desktop/livemap/map.html` → cp 到 `app/src/main/assets/map.html` 与 `cs_apps/LiveMap/shared/map.html` → 重编 APK。
 
