@@ -40,6 +40,30 @@ low_bw = False
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# 与桌面端主服务共用同一份落盘日志（connection_manager 的 RotatingFileHandler 也写它）
+_LOG_PATH = os.path.join(os.path.expanduser("~"), "PhoneHub", "log_desktop.txt")
+
+
+def _log(msg):
+    """同时打到控制台和落盘日志。
+
+    ⚠️ 只 print 是不够的：用户在 `log_desktop.txt` 里什么都看不到 —— 而排查
+    「手机到底有没有请求到电脑」恰恰只能靠这份日志（2026-09-25 踩过：
+    诊断信息全在控制台，用户贴日志时一条都看不到，白加）。
+    """
+    try:
+        sys.stdout.write(str(msg) + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        import datetime
+        os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
+        with open(_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (datetime.datetime.now().strftime("%H:%M:%S"), msg))
+    except Exception:
+        pass
+
 # 封面压缩+缓存（与 58627 主通道共用同一份实现）。
 # 桌面端以 desktop/ 为工作目录运行，直接 import；被当作包导入时退回 desktop.media_cover。
 try:
@@ -89,9 +113,9 @@ class Capture:
                     format=pyaudio.paInt16, channels=self.channels, rate=self.rate,
                     input=True, input_device_index=dev["index"],
                     frames_per_buffer=self.frames_per_buffer)
-            print(f"[audio_web_player] loopback: {self.rate}Hz / {self.channels}ch  ({dev.get('name')})")
+            _log(f"[audio_web_player] loopback: {self.rate}Hz / {self.channels}ch  ({dev.get('name')})")
         except Exception as e:
-            print(f"[audio_web_player] 采集不可用: {e}（网页仍可用，但不会出声）")
+            _log(f"[audio_web_player] 采集不可用: {e}（网页仍可用，但不会出声）")
             self.stream = None
 
     @staticmethod
@@ -116,7 +140,7 @@ class Capture:
                                     exception_on_overflow=False)
             return data if isinstance(data, (bytes, bytearray)) else b""
         except Exception as e:
-            print(f"[audio_web_player] read 异常: {e}")
+            _log(f"[audio_web_player] read 异常: {e}")
             return b""
 
     def close(self):
@@ -141,6 +165,7 @@ subscribers = set()                    # 每个 WS 客户端一个 asyncio.Queue
 running = True
 capture = None
 _loop = None                           # 音频服务的事件循环（供跨线程投递用）
+_audio_stat = {"pkts": 0, "peak": 0}   # 采集统计（audio_stats_loop 每 5 秒报一次）
 
 
 def capture_thread():
@@ -153,10 +178,41 @@ def capture_thread():
             data = _to_low_bw(data, capture.rate, capture.channels)
             if not data:
                 continue
+        _audio_stat["pkts"] += 1
+        try:
+            import numpy as np
+            a = np.frombuffer(data, dtype="<i2")
+            if a.size:
+                p = int(np.abs(a).max())
+                if p > _audio_stat["peak"]:
+                    _audio_stat["peak"] = p
+        except Exception:
+            pass
         try:
             audio_q.put_nowait(data)
         except queue.Full:
             pass
+
+
+async def audio_stats_loop():
+    """每 5 秒报一次采集情况（有没有数据 / 电平多大）。
+
+    这是判断"到底有没有声音"的唯一硬指标，而且**必须在没有数据时也能报** ——
+    WASAPI loopback 在电脑没放声音时 `read()` 会一直阻塞，采集线程里根本走不到打日志那步，
+    所以统计只能放在这个独立的定时任务里（2026-09-25 踩过：日志里什么都没有，无法判断）。
+    """
+    while running:
+        await asyncio.sleep(5.0)
+        pkts = _audio_stat["pkts"]
+        peak = _audio_stat["peak"]
+        _audio_stat["pkts"] = 0
+        _audio_stat["peak"] = 0
+        if pkts == 0:
+            _log("[audio_web_player] 最近 5 秒没采到任何音频 ← 电脑本机没在放声音"
+                 "（远程桌面把音频重定向到客户端时就是这样：媒体信息有、但声卡上是静音）")
+        else:
+            _log("[audio_web_player] 最近 5 秒采集 %d 片，峰值 %d%s"
+                 % (pkts, peak, "  ← 电平接近 0，等于静音！" if peak < 50 else ""))
 
 
 def out_format():
@@ -221,7 +277,7 @@ def set_low_bandwidth(on):
     if on == low_bw:
         return
     low_bw = on
-    print("[audio_web_player] 低带宽模式: %s"
+    _log("[audio_web_player] 低带宽模式: %s"
           % ("开（单声道 24kHz，约 384 kbps）" if on else "关（原始格式）"))
 
     def _notify():
@@ -326,7 +382,7 @@ def get_media_info():
             }
         return asyncio.run(_get())
     except Exception as e:
-        print(f"[audio_web_player] 获取媒体信息失败: {e}")
+        _log(f"[audio_web_player] 获取媒体信息失败: {e}")
         return None
 
 
@@ -420,7 +476,7 @@ async def ws_handler(websocket, path=None):
         _peer = websocket.remote_address
     except Exception:
         _peer = None
-    print(f"[audio_web_player] 客户端接入（path={path} 来自 {_peer} 当前 {len(subscribers)}）")
+    _log(f"[audio_web_player] 客户端接入（path={path} 来自 {_peer} 当前 {len(subscribers)}）")
     try:
         while True:
             data = await q.get()
@@ -429,7 +485,7 @@ async def ws_handler(websocket, path=None):
         pass
     finally:
         subscribers.discard(q)
-        print(f"[audio_web_player] 客户端断开（剩余 {len(subscribers)}）")
+        _log(f"[audio_web_player] 客户端断开（剩余 {len(subscribers)}）")
 
 
 # ----------------------------------------------------------------------------
@@ -443,7 +499,7 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         # 代理没剥掉端口前缀（下面顺带兼容这种情况）。
         raw_path = self.path.split('?')[0]
         try:
-            print(f"[audio_web_player] HTTP GET {self.path} ← {self.client_address[0]}")
+            _log(f"[audio_web_player] HTTP GET {self.path} ← {self.client_address[0]}")
         except Exception:
             pass
         # 兼容「端口前缀没被剥掉」的代理：/4598/ 与 /4598 都当成根路径
@@ -492,18 +548,19 @@ async def main():
     asyncio.ensure_future(pump())
     threading.Thread(target=media_thread, daemon=True).start()
     asyncio.ensure_future(media_pump())
+    asyncio.ensure_future(audio_stats_loop())
 
     # 网页服务（线程）
     httpd = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), HttpHandler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
-    print("=" * 50)
-    print("电脑声音 → 手机 网页服务已启动（内嵌）")
+    _log("=" * 50)
+    _log("电脑声音 → 手机 网页服务已启动（内嵌）")
     for ip in lan_ips():
-        print(f"  手机打开: http://{ip}:{HTTP_PORT}/")
-    print(f"  本机调试      : http://127.0.0.1:{HTTP_PORT}/")
-    print(f"  (音频 WS 在端口 {WS_PORT})")
-    print("=" * 50)
+        _log(f"  手机打开: http://{ip}:{HTTP_PORT}/")
+    _log(f"  本机调试      : http://127.0.0.1:{HTTP_PORT}/")
+    _log(f"  (音频 WS 在端口 {WS_PORT})")
+    _log("=" * 50)
 
     async with websockets.serve(ws_handler, "0.0.0.0", WS_PORT):
         await asyncio.Future()      # 永久运行
@@ -522,4 +579,4 @@ def _serve():
     try:
         asyncio.run(main())
     except Exception as e:
-        print(f"[audio_web_player] 启动失败: {e}")
+        _log(f"[audio_web_player] 启动失败: {e}")
