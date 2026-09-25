@@ -18,6 +18,9 @@
 </style>
 </head>
 <body>
+<!-- 只保留一行诊断状态：手机在外网时 adb 连不上、看不了 App 日志，
+     只能靠页面自己说明「WebSocket 通没通、有没有在收帧」。播放界面仍然是移除状态。 -->
+<div id="diag" style="position:fixed;left:0;right:0;top:0;z-index:99;padding:8px 10px;background:#111;border-bottom:1px solid #333;color:#8ab4f8;font:12px/1.6 Consolas,monospace;white-space:pre-wrap">PhoneHub 电脑声音 · 启动中…</div>
 <script>
 let audioCtx = null, scriptNode = null, gainNode = null, ws = null;
 let pending = [], readPos = 0, cfg = null;
@@ -29,10 +32,25 @@ let lastPcPlaying = null;   // 上报给安卓的「电脑端是否在放声音�
 let reconnectDelay = 1000, reconnectTimer = null;
 
 const $ = (id) => document.getElementById(id);
-// 界面已移除，状态/信息只留在内存里供调试用（不再写 DOM）
+// 播放界面（按钮/封面）保持移除；只留一行诊断状态，见 <div id="diag"> 的说明。
 let lastStatusText = "", lastInfoText = "";
-function setStatus(t) { lastStatusText = t || ""; }
-function setInfo(t) { lastInfoText = t || ""; }
+let rxBytes = 0, rxBytesLast = 0;
+function renderDiag() {
+  const el = document.getElementById("diag");
+  if (!el) return;
+  const wsState = !ws ? "未建立"
+    : (ws.readyState === 1 ? "已连接" : "readyState=" + ws.readyState);
+  const age = lastMsgAt ? ((Date.now() - lastMsgAt) / 1000).toFixed(1) + "s" : "—";
+  const audioAge = lastAudioAt ? ((Date.now() - lastAudioAt) / 1000).toFixed(1) + "s" : "—";
+  el.textContent =
+    "PhoneHub 电脑声音\n" +
+    "状态: " + (lastStatusText || "启动中…") + "   格式: " + (lastInfoText || "—") + "\n" +
+    "WS: " + wsState + "   收帧: " + (rxBytesLast / 1024).toFixed(1) + " KB/s\n" +
+    "距上次帧: " + age + "   最近有声: " + audioAge + "   播放中: " + (running ? "是" : "否");
+}
+setInterval(function () { rxBytesLast = rxBytes; rxBytes = 0; renderDiag(); }, 1000);
+function setStatus(t) { lastStatusText = t || ""; renderDiag(); }
+function setInfo(t) { lastInfoText = t || ""; renderDiag(); }
 
 // ===== 安卓 JS 桥（普通浏览器打开时为 undefined，需容错） =====
 function brSetListening(on) { try { if (window.PcAudioBridge) PcAudioBridge.setPlaying(!!on); } catch (e) {} }
@@ -163,6 +181,7 @@ async function onMsg(ev) {
     return;
   }
   // 二进制 PCM(int16)：写入缓冲并检测「是否有声音」
+  rxBytes += ev.data.byteLength || 0;
   const arr = new Int16Array(ev.data);
   let peak = 0;
   for (let i = 0; i < arr.length; i++) { const v = arr[i]; if (v > peak) peak = v; else if (-v > peak) peak = -v; }
