@@ -642,6 +642,8 @@ async def main():
         _log(f"  手机打开: http://{ip}:{HTTP_PORT}/")
     _log(f"  本机调试      : http://127.0.0.1:{HTTP_PORT}/")
     _log(f"  (音频 WS 在端口 {WS_PORT})")
+    # 有这行才说明跑的是「隧道下走 HTTP 拉流」这版；看不到就是旧代码没重启
+    _log(f"  拉流端点      : /config 与 /audio（隧道下 WebSocket 不通时走这条）")
     _log("=" * 50)
 
     async with websockets.serve(ws_handler, "0.0.0.0", WS_PORT):
