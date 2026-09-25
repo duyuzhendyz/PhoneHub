@@ -67,11 +67,10 @@ function ensureCtx(rate) {
   if (!audioCtx) {
     try { audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: rate || 48000 }); }
     catch (e) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
-  } else if (rate && audioCtx.sampleRate !== rate) {
-    const old = audioCtx;
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: rate });
-    old.close();
   }
+  // 绝不在这里重建 AudioContext：一旦新建，新 context 处于 suspended 且不在用户手势窗口内，
+  // resume() 唤不醒 → 永久静音（2026-09-25 踩坑：48k↔24k 切换触发重建 → 静音）。
+  // 采样率/声道一律以 cfg 为准，scriptNode 按 cfg 读取 pending；context 速率不匹配最多音高偏移，不会静音。
   return audioCtx;
 }
 
@@ -381,6 +380,17 @@ document.addEventListener("visibilitychange", () => {
 });
 
 updateToggleBtn();
+
+// 保险：任何用户触摸/点击都尝试唤醒被挂起的 AudioContext
+// （部分 WebView 在切后台/息屏后会挂起，且原生开关的 evaluateJavascript 不在手势窗口内，resume 可能失败）
+["touchstart", "pointerdown", "click"].forEach(function (ev) {
+  document.addEventListener(ev, function () {
+    if (audioCtx && audioCtx.state === "suspended") {
+      try { audioCtx.resume(); } catch (e) {}
+    }
+  }, { passive: true });
+});
+
 connect();
 </script>
 </body>

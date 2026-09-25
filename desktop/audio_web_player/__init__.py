@@ -289,6 +289,7 @@ def _to_low_bw(data, src_rate, src_ch):
 # 目标状态稳定保持 5 秒才真正切换，抖动被吸收。
 _low_bw_req = None
 _low_bw_timer = None
+_low_bw_initialized = False   # 首次通道判定：立即生效，不做 5s 防抖
 
 
 def set_low_bandwidth(on):
@@ -296,10 +297,21 @@ def set_low_bandwidth(on):
 
     已连上的 WS 客户端会立刻收到一帧新的 config，网页侧 ensureCtx/setupGraph 会按新格式
     重建音频图，不需要断开重连。
+
+    注意「首次判定立即生效」：避免启动期出现 48k↔24k 的格式切换。那种切换会让网页
+    在「用户手势窗口之外」重建 AudioContext，新 context 无法 resume() → 永久静音
+    （2026-09-25 实测：加了 5s 防抖后，启动先 48k 后 24k，手机端从第二次 config 起就再没声）。
+    后续的真实抖动仍走 5s 防抖吸收。
     """
-    global low_bw, _low_bw_req, _low_bw_timer
+    global low_bw, _low_bw_req, _low_bw_timer, _low_bw_initialized
     on = bool(on)
     if _low_bw_req == on:
+        return
+    if not _low_bw_initialized:
+        # 首次确定通道：立刻生效，给手机一个稳定的初始格式（不再有启动期 48k→24k 切换）
+        _low_bw_initialized = True
+        _low_bw_req = on
+        _apply_low_bw(on)
         return
     _low_bw_req = on
     if _low_bw_timer is not None:
