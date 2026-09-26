@@ -348,6 +348,22 @@ def load_page():
                 f"找不到地图页面：{PAGE_PATH}<br>{e}</body>")
 
 
+def _norm_path(path):
+    """兼容「隧道没剥掉端口前缀」的代理：把 /5678/api/push 归一成 /api/push。
+
+    手机端经 Cloudflare 隧道访问时，电脑那侧是「本地端口代理」，地址形如
+    <隧道根>/5678/api/push。代理若没把 /5678 前缀剥掉，这里收到的就是 /5678/api/push，
+    直接比对路由会全部 404（表现：局域网直连正常，换成隧道就一个点也传不上来）。
+    与 audio_web_player 的 /4598 前缀处理保持同一套做法。
+    """
+    prefix = "/%d" % PORT_NOW
+    if path == prefix:
+        return "/"
+    if path.startswith(prefix + "/"):
+        return path[len(prefix):]
+    return path
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LiveMap/2.0"
 
@@ -389,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- GET ----
     def do_GET(self):
         u = urlparse(self.path)
-        path, q = u.path, parse_qs(u.query)
+        path, q = _norm_path(u.path), parse_qs(u.query)
 
         if path in ("/", "/index.html", "/map"):
             self._send(200, load_page(), "text/html; charset=utf-8")
@@ -429,7 +445,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- POST ----
     def do_POST(self):
-        path = urlparse(self.path).path
+        path = _norm_path(urlparse(self.path).path)
         if READ_ONLY and not is_self(self.client_address[0]):
             self._json({"ok": False, "error": "服务处于只读模式，局域网其他设备只能查看"}, 403)
             return
