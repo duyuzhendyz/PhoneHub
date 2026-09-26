@@ -37,9 +37,25 @@ object SyncApi {
         return s
     }
 
-    fun base(ctx: Context): String = normalizeBase(
-        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(KEY_BASE, DEFAULT_BASE)
-    )
+    /**
+     * 当前实际要用的电脑端地址（上传/查询/删除全都走这里）。
+     *
+     * 用户填过自定义地址（非空、且不是内置的局域网默认值）→ 用他的；
+     * 否则（从没填过 / 还是默认值）→ **按当前连接通道推导**（隧道 → <隧道根>/5678）。
+     *
+     * 这一步必须做：只改「移动路线图」输入框的显示是没用的 —— 实际请求都从这里取地址，
+     * 若这里仍回落到局域网默认值，就会出现「输入框显示隧道地址、实际却往局域网 IP 上传」。
+     */
+    fun base(ctx: Context): String {
+        val saved = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getString(KEY_BASE, "") ?: ""
+        if (saved.isNotBlank() && saved != DEFAULT_BASE) return normalizeBase(saved)
+        return try {
+            normalizeBase(com.phonehub.ConnectionManager.getLiveMapBaseUrl())
+        } catch (_: Exception) {
+            normalizeBase(saved)
+        }
+    }
 
     fun device(ctx: Context): String {
         val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
