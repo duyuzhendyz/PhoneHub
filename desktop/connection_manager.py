@@ -596,6 +596,15 @@ class ConnectionManager(QObject):
                 # 手机端「电脑声音实时收听」开/关上报。与投屏「试听手机声音」互斥：
                 # 两者同开会形成 扬声器→拾音→扬声器 的反馈回路（啸叫），必须二选一。
                 on = bool(body.get('on'))
+                # 手机端会重复上报同一状态（页面加载、切页面、applyConfig 都会上报），
+                # 只在真正变化时记一条日志，这样日志里每个收听会话就只剩一头一尾两条。
+                if getattr(self, '_pc_audio_listen_on', None) != on:
+                    self._pc_audio_listen_on = on
+                    try:
+                        from audio_web_player import log_listen
+                        log_listen(on)
+                    except Exception:
+                        pass
                 monitor_on = False
                 try:
                     import requests as _rq

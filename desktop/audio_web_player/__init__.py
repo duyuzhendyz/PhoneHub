@@ -165,7 +165,6 @@ subscribers = set()                    # 每个 WS 客户端一个 asyncio.Queue
 running = True
 capture = None
 _loop = None                           # 音频服务的事件循环（供跨线程投递用）
-_audio_stat = {"pkts": 0, "peak": 0}   # 采集统计（audio_stats_loop 每 5 秒报一次）
 _channel_hint = "?"                    # 桌面端当前认定的通道（connection_manager 写入）
 
 # HTTP 拉流的广播缓冲。给「代理不支持 WebSocket」兜底：
@@ -179,7 +178,7 @@ _active_stream = None                 # 当前唯一"活着"的流式连接（�
 
 
 def set_channel_hint(ch):
-    """由 connection_manager 在通道变化时写入，只为了在每 5 秒那条日志里显示。
+    """由 connection_manager 在通道变化时写入，供「手机开启接收」那条日志标注当前通道。
 
     排查「手机到底走哪个通道」时这一项最关键：手机若以为自己在 WiFi，
     它会去连 <电脑局域网IP>:4598，而手机在外网 → 请求根本到不了电脑
@@ -187,6 +186,18 @@ def set_channel_hint(ch):
     """
     global _channel_hint
     _channel_hint = str(ch or "?")
+
+
+def log_listen(on):
+    """手机端开启/关闭「接收电脑声音」时记一条。
+
+    由 connection_manager 在收到 pc_audio_listen 上报时调用，且只在开关真正变化时调用，
+    所以每个收听会话在日志里就只有这一头一尾两条（原先每 5 秒一条的采集统计已去掉）。
+    """
+    if on:
+        _log("[audio_web_player] 手机开启接收电脑声音（通道=%s）" % _channel_hint)
+    else:
+        _log("[audio_web_player] 手机关闭接收电脑声音")
 
 
 def capture_thread():
@@ -199,43 +210,10 @@ def capture_thread():
             data = _to_low_bw(data, capture.rate, capture.channels)
             if not data:
                 continue
-        _audio_stat["pkts"] += 1
-        try:
-            import numpy as np
-            a = np.frombuffer(data, dtype="<i2")
-            if a.size:
-                p = int(np.abs(a).max())
-                if p > _audio_stat["peak"]:
-                    _audio_stat["peak"] = p
-        except Exception:
-            pass
         try:
             audio_q.put_nowait(data)
         except queue.Full:
             pass
-
-
-async def audio_stats_loop():
-    """每 5 秒报一次采集情况（有没有数据 / 电平多大）。
-
-    这是判断"到底有没有声音"的唯一硬指标，而且**必须在没有数据时也能报** ——
-    WASAPI loopback 在电脑没放声音时 `read()` 会一直阻塞，采集线程里根本走不到打日志那步，
-    所以统计只能放在这个独立的定时任务里（2026-09-25 踩过：日志里什么都没有，无法判断）。
-    """
-    while running:
-        await asyncio.sleep(5.0)
-        pkts = _audio_stat["pkts"]
-        peak = _audio_stat["peak"]
-        _audio_stat["pkts"] = 0
-        _audio_stat["peak"] = 0
-        if pkts == 0:
-            _log("[audio_web_player] 通道=%s 最近 5 秒没采到任何音频 ← 电脑本机没在放声音"
-                 "（远程桌面把音频重定向到客户端时就是这样：媒体信息有、但声卡上是静音）"
-                 % _channel_hint)
-        else:
-            _log("[audio_web_player] 通道=%s 最近 5 秒采集 %d 片，峰值 %d%s"
-                 % (_channel_hint, pkts, peak,
-                    "  ← 电平接近 0，等于静音！" if peak < 50 else ""))
 
 
 def out_format():
@@ -747,7 +725,6 @@ async def main():
     asyncio.ensure_future(pump())
     threading.Thread(target=media_thread, daemon=True).start()
     asyncio.ensure_future(media_pump())
-    asyncio.ensure_future(audio_stats_loop())
 
     # 网页服务（线程）
     httpd = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), HttpHandler)
