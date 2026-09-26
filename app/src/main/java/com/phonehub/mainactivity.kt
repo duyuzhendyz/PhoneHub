@@ -3156,49 +3156,98 @@ class MainActivity : AppCompatActivity() {
                 }
             })
 
-        // 触摸：单指 = 移动鼠标位置；双指 = 缩放 + 平移画面
+        // 触摸：
+        //  · 单指 = 移动鼠标位置（不点击）
+        //  · 双指 = 先判定意图（带容差），再二选一：
+        //      上下滑 → 模拟鼠标滚轮；否则 → 拖拽画面 + 双指缩放
+        //    双指期间**绝不移动鼠标**（否则滑动/缩放会把电脑光标带跑）。
         var lastMoveSendTime = 0L
         val moveThrottleMs = 16L
         var lastMidX = 0f
         var lastMidY = 0f
-        var hadTwoFingers = false
+        var lastSpan = 0f
+        // 双指意图：0=未定 1=拖拽/缩放 2=滚轮
+        var twoMode = 0
+        var accX = 0f
+        var accY = 0f
+        var spanAcc = 0f
+        var wheelAcc = 0f
+        val decidePx = dp(16).toFloat()       // 位移超过这么多才开始判定意图
+        val wheelNotchPx = dp(30).toFloat()   // 每滑这么多像素 = 滚轮一格
+        val verticalBias = 1.4f               // 纵向要明显大于横向才算「上下滑」（容差）
+
+        fun midOf(e: android.view.MotionEvent): FloatArray =
+            floatArrayOf((e.getX(0) + e.getX(1)) / 2f, (e.getY(0) + e.getY(1)) / 2f)
+
+        fun spanOf(e: android.view.MotionEvent): Float =
+            kotlin.math.hypot((e.getX(0) - e.getX(1)).toDouble(),
+                              (e.getY(0) - e.getY(1)).toDouble()).toFloat()
+
         frameImg.setOnTouchListener { _, event ->
             if (!ConnectionManager.pcFrameControlMode) return@setOnTouchListener false
-            scaleDetector.onTouchEvent(event)
+            // 已判定为「滚轮」后不再喂缩放检测器，避免上下滑时顺带把画面缩了
+            if (twoMode != 2) scaleDetector.onTouchEvent(event)
 
             val twoFingers = event.pointerCount >= 2
             when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_POINTER_DOWN,
+                android.view.MotionEvent.ACTION_POINTER_DOWN -> {
+                    // 第二根手指落下：重置判定状态，此后不再移动鼠标
+                    twoMode = 0; accX = 0f; accY = 0f; spanAcc = 0f; wheelAcc = 0f
+                    val m = midOf(event)
+                    lastMidX = m[0]; lastMidY = m[1]
+                    lastSpan = spanOf(event)
+                }
                 android.view.MotionEvent.ACTION_MOVE -> {
                     if (twoFingers) {
-                        val midX = (event.getX(0) + event.getX(1)) / 2f
-                        val midY = (event.getY(0) + event.getY(1)) / 2f
-                        if (!hadTwoFingers) {
-                            hadTwoFingers = true
-                        } else {
-                            // 双指整体移动 = 平移画面
-                            mirrorPanX += midX - lastMidX
-                            mirrorPanY += midY - lastMidY
+                        val m = midOf(event)
+                        val dx = m[0] - lastMidX
+                        val dy = m[1] - lastMidY
+                        lastMidX = m[0]; lastMidY = m[1]
+                        val span = spanOf(event)
+                        spanAcc += kotlin.math.abs(span - lastSpan)
+                        lastSpan = span
+                        if (twoMode == 0) {
+                            accX += dx; accY += dy
+                            // 双指间距变化明显 → 是捏合缩放，直接归到「拖拽/缩放」
+                            if (spanAcc >= decidePx) {
+                                twoMode = 1
+                            } else if (kotlin.math.hypot(accX.toDouble(), accY.toDouble()) >=
+                                decidePx.toDouble()) {
+                                twoMode = if (kotlin.math.abs(accY) >
+                                    kotlin.math.abs(accX) * verticalBias) 2 else 1
+                            }
+                        }
+                        if (twoMode == 2) {
+                            // 上下滑 → 滚轮（正=上滚、负=下滚，跟着手指方向）
+                            wheelAcc += dy
+                            val notches = (wheelAcc / wheelNotchPx).toInt()
+                            if (notches != 0) {
+                                wheelAcc -= notches * wheelNotchPx
+                                sendMirrorWheel(notches)
+                            }
+                        } else if (twoMode == 1) {
+                            // 双指整体移动 = 平移画面（缩放交给 scaleDetector）
+                            mirrorPanX += dx
+                            mirrorPanY += dy
                             clampMirrorPan()
                             applyMirrorTransform()
                         }
-                        lastMidX = midX
-                        lastMidY = midY
-                    } else if (event.actionMasked == android.view.MotionEvent.ACTION_MOVE) {
+                        // twoMode==0（还没判定）时什么都不做，更不会移动鼠标
+                    } else {
                         // 单指移动：只移动鼠标位置，不点击
                         sendMirrorMouseMove(event.x, event.y, frameImg, lastMoveSendTime, moveThrottleMs)
                             .let { lastMoveSendTime = it }
                     }
                 }
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    hadTwoFingers = false
+                    twoMode = 0; accX = 0f; accY = 0f; spanAcc = 0f; wheelAcc = 0f
                     sendMirrorMouseMove(event.x, event.y, frameImg, lastMoveSendTime, moveThrottleMs)
                         .let { lastMoveSendTime = it }
                 }
                 android.view.MotionEvent.ACTION_POINTER_UP,
                 android.view.MotionEvent.ACTION_UP,
                 android.view.MotionEvent.ACTION_CANCEL -> {
-                    hadTwoFingers = false
+                    twoMode = 0; accX = 0f; accY = 0f; spanAcc = 0f; wheelAcc = 0f
                 }
             }
             true
@@ -3288,6 +3337,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 双指上下滑 → 电脑端鼠标滚轮。notches>0 = 上滚，<0 = 下滚。
+     * 位置用当前鼠标位置（双指手势本身不移动光标）。
+     */
+    private fun sendMirrorWheel(notches: Int) {
+        if (notches == 0) return
+        ConnectionManager.sendAction("screen_click", mapOf(
+            "x" to mirrorMouseX, "y" to mirrorMouseY,
+            "op" to "wheel", "delta" to notches
+        ))
+    }
+
+    /**
      * 鼠标左/右键按钮：按下不足 0.5s 松手 = 单击；按住 ≥0.5s 视为长按 ——
      * 到 0.5s 才真正按下并**保持**，松手时才抬键（这样才能拖拽/框选）。
      */
@@ -3320,12 +3381,12 @@ class MainActivity : AppCompatActivity() {
                             "x" to mirrorMouseX, "y" to mirrorMouseY, "op" to upOp
                         ))
                     } else {
-                        // 快速单击：按下 + 抬起一起发
+                        // 快速单击：**一次请求**里让电脑端 down+up（op=click / right）。
+                        // 原先拆成 down、up 两次请求，隧道往返延迟会把电脑端看到的
+                        // 「按住时长」拉长到几百毫秒，于是被系统判成长按（实测问题）。
                         ConnectionManager.sendAction("screen_click", mapOf(
-                            "x" to mirrorMouseX, "y" to mirrorMouseY, "op" to downOp
-                        ))
-                        ConnectionManager.sendAction("screen_click", mapOf(
-                            "x" to mirrorMouseX, "y" to mirrorMouseY, "op" to upOp
+                            "x" to mirrorMouseX, "y" to mirrorMouseY,
+                            "op" to (if (upOp == "rightup") "right" else "click")
                         ))
                     }
                     holding = false
