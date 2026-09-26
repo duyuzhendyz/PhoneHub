@@ -74,6 +74,8 @@ object ConnectionManager {
     private const val DEFAULT_IP = "192.168.3.9"
     /** 电脑声音网页服务端口（HTTP 4598 提供网页 / WS 4599 推音频），见 desktop/audio_web_player */
     private const val AUDIO_HTTP_PORT = 4598
+    /** 移动路线图（LiveMap）电脑端服务端口，见 desktop/livemap/livemap_server.py */
+    private const val LIVEMAP_PORT = 5678
 
     // 重连参数
     private const val RECONNECT_FAIL_THRESHOLD = 3
@@ -5512,6 +5514,28 @@ object ConnectionManager {
             "${u.protocol}://${u.host}:$AUDIO_HTTP_PORT/"
         } catch (_: Exception) {
             "http://127.0.0.1:$AUDIO_HTTP_PORT/"
+        }
+    }
+
+    /**
+     * 手机端「移动路线图（LiveMap）」要连的电脑端地址（LiveMap 服务在电脑端 5678）。
+     *
+     * 与「电脑声音」同一套逻辑：隧道访问时电脑那侧是「本地端口代理」，
+     * 必须用 <隧道根>/<端口> 的形式 —— 否则 LiveMap 页里那个写死的局域网默认地址
+     * 在外网根本到不了电脑，表现就是「只能用局域网，切不到 Cloudflare」。
+     *   - ADB 通道：http://127.0.0.1:5678
+     *   - LAN/WiFi ：http://<电脑IP>:5678
+     *   - PAW 隧道 ：<隧道根>/5678
+     */
+    fun getLiveMapBaseUrl(): String {
+        return when (_currentChannel.value) {
+            ChannelType.PAW -> {
+                val root = pawRoot()
+                if (root.isEmpty()) "http://${pcIp ?: DEFAULT_IP}:$LIVEMAP_PORT"
+                else "$root/$LIVEMAP_PORT"
+            }
+            ChannelType.ADB -> "http://127.0.0.1:$LIVEMAP_PORT"
+            else -> "http://${pcIp ?: DEFAULT_IP}:$LIVEMAP_PORT"
         }
     }
 

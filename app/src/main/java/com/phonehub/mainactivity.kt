@@ -2370,12 +2370,31 @@ class MainActivity : AppCompatActivity() {
         // 卡片1：电脑端地址 + 开始/停止
         val card1 = card()
         card1.addView(sectionLabel("电脑端地址（局域网 http://IP:5678 或 Cloudflare 隧道）"))
+        val savedBase = getSharedPreferences(SyncApi.PREF, MODE_PRIVATE)
+            .getString(SyncApi.KEY_BASE, "") ?: ""
+        // 没填过、或还是内置的局域网默认值 → 直接用「当前连接通道」换算出的地址。
+        // 在外网（Cloudflare 隧道）时那个局域网 IP 根本到不了电脑，
+        // 这正是「只能用局域网、切不到 Cloudflare」的直接原因。
+        val initBase = if (savedBase.isBlank() || savedBase == SyncApi.DEFAULT_BASE)
+            ConnectionManager.getLiveMapBaseUrl() else savedBase
         val baseEt = styledEt(
-            "https://xxxx.trycloudflare.com  或  http://192.168.3.x:5678",
-            getSharedPreferences(SyncApi.PREF, MODE_PRIVATE)
-                .getString(SyncApi.KEY_BASE, SyncApi.DEFAULT_BASE)
+            "https://xxxx.trycloudflare.com/5678  或  http://192.168.3.x:5678",
+            initBase
         )
         card1.addView(baseEt)
+        // 一键按当前通道换算地址（隧道/WiFi/ADB 各不相同），省得手写隧道地址
+        val useNowBtn = Button(this).apply {
+            text = "用当前连接地址"
+            setOnClickListener {
+                baseEt.setText(ConnectionManager.getLiveMapBaseUrl())
+                Toast.makeText(this@MainActivity, "已填入当前连接地址", Toast.LENGTH_SHORT).show()
+            }
+        }
+        useNowBtn.applyDarkTheme(false)
+        useNowBtn.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) }
+        card1.addView(useNowBtn)
         val startBtn = Button(this).apply {
             text = "开始记录"
             setOnClickListener { toggleLocation() }
