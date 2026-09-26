@@ -54,8 +54,20 @@ _known_tables_lock = threading.Lock()
 _SERVER = None                                  # 给桌面端 connection_manager 用：当前运行的 HTTP 服务实例
 
 
+# 与 connection_manager / audio_web_player 共用同一份落盘日志。
+# 手机在外网时只能靠这份文件排查「轨迹到底有没有传上来」；只 print 的话
+# 用户在 log_desktop.txt 里一条都看不到（audio_web_player 已经踩过同样的坑）。
+_LOG_PATH = os.path.join(os.path.expanduser("~"), "PhoneHub", "log_desktop.txt")
+
+
 def log(msg):
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+    try:
+        os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
+        with open(_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s  [LiveMap] %s\n" % (datetime.now().strftime("%H:%M:%S"), msg))
+    except Exception:
+        pass
 
 
 # ============================== 数据库 ==============================
@@ -441,6 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        log(f"未匹配的 GET {self.path} ← {self.client_address[0]}")
         self._send(404, "not found", "text/plain; charset=utf-8")
 
     # ---- POST ----
@@ -465,6 +478,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "dropped_tables": n})
             return
 
+        log(f"未匹配的 POST {self.path} ← {self.client_address[0]}")
         self._json({"ok": False, "error": "unknown endpoint"}, 404)
 
     def log_message(self, fmt, *args):      # 静默默认访问日志（自己按需 print）
