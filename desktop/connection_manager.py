@@ -830,7 +830,8 @@ class ConnectionManager(QObject):
                 norm_x = body.get('x', 0.5)
                 norm_y = body.get('y', 0.5)
                 op = body.get('op', 'click')
-                self._perform_pc_click(norm_x, norm_y, op)
+                # delta 只有滚轮用：正=上滚、负=下滚，单位「格」
+                self._perform_pc_click(norm_x, norm_y, op, body.get('delta', 0))
             elif action == 'open_keyboard':
                 # 手机端全屏按钮1：拉起电脑端的触摸键盘（tabtip）
                 self._open_pc_touch_keyboard()
@@ -3075,8 +3076,8 @@ class ConnectionManager(QObject):
         except Exception as e:
             print(f"[process] PID {pid} priority change failed: {e}")
 
-    def _perform_pc_click(self, norm_x, norm_y, op='click'):
-        """手机操控电脑：在电脑屏幕上执行点击/拖拽/右键操作
+    def _perform_pc_click(self, norm_x, norm_y, op='click', delta=0):
+        """手机操控电脑：在电脑屏幕上执行点击/拖拽/右键/滚轮操作
         使用 ctypes SendInput 直接发送鼠标事件，避免 pyautogui 导致的光标闪烁
         """
         try:
@@ -3096,6 +3097,7 @@ class ConnectionManager(QObject):
             MOUSEEVENTF_LEFTUP = 0x0004
             MOUSEEVENTF_RIGHTDOWN = 0x0008
             MOUSEEVENTF_RIGHTUP = 0x0010
+            MOUSEEVENTF_WHEEL = 0x0800
             MOUSEEVENTF_ABSOLUTE = 0x8000
 
             # 归一化绝对坐标 (0-65535)
@@ -3119,10 +3121,12 @@ class ConnectionManager(QObject):
                 _anonymous_ = ("_input",)
                 _fields_ = [("type", wintypes.DWORD), ("_input", _INPUT)]
 
-            def send_mouse(flags, dx=abs_x, dy=abs_y):
+            def send_mouse(flags, dx=abs_x, dy=abs_y, wheel=0):
                 inp = INPUT()
                 inp.type = 0  # INPUT_MOUSE
-                inp.mi = MOUSEINPUT(dx=dx, dy=dy, mouseData=0,
+                # mouseData 对滚轮是「格数 × WHEEL_DELTA(120)」的有符号 32 位值，
+                # 按位与成无符号再存进 DWORD（否则负值会溢出错位）。
+                inp.mi = MOUSEINPUT(dx=dx, dy=dy, mouseData=wheel & 0xFFFFFFFF,
                                     dwFlags=flags, time=0,
                                     dwExtraInfo=ctypes.pointer(wintypes.ULONG(0)))
                 user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
@@ -3144,6 +3148,17 @@ class ConnectionManager(QObject):
             elif op == 'right':
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTDOWN)
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_RIGHTUP)
+            elif op == 'wheel':
+                # 手机端双指上下滑 → 滚轮。delta 单位「格」，1 格 = WHEEL_DELTA(120)；
+                # 正=上滚、负=下滚（跟着手指方向）。位置用请求里的 x/y（不移动光标）。
+                try:
+                    notches = int(delta or 0)
+                except Exception:
+                    notches = 0
+                notches = max(-20, min(20, notches))
+                if notches:
+                    send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_WHEEL,
+                               wheel=notches * 120)
             else:
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN)
                 send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP)
