@@ -12,7 +12,6 @@ from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel,
                             InfoBar, InfoBarPosition,
                             setFont, FluentIcon as FIF)
 from styles import get_theme, _c, set_item_text_color, dark_dialog_style, dark_msg_box
-from pages.receive_popup import ReceivePopupWindow
 
 
 class ConflictDialog(QDialog):
@@ -634,8 +633,7 @@ class FileTransferPage(QWidget):
         record = f"[{time.strftime('%H:%M:%S')}] 已接收: {name}"
         self._completed_records.append(record)
         self._show_completion_ui()
-        # 接收完成：弹出独立接收提示框（页面内显示保留不动）
-        self._popup_file_received(name, file_path)
+        # 接收完成不再弹独立提示框（用户要求删掉：页面里已有"已接收"记录，弹窗反而打断操作）
 
     def _on_receive_started(self, file_name, file_size, file_id):
         # 手机端发来的文件：弹出重名选择（非阻塞），选择后由回调接受/拒绝
@@ -682,12 +680,5 @@ class FileTransferPage(QWidget):
         self.done_btn.setVisible(True)
         self.done_btn.setEnabled(True)
 
-    def _popup_file_received(self, name, file_path):
-        """收到文件时弹出独立提示框（页面内显示保留）"""
-        try:
-            if not hasattr(self, '_receive_popup') or self._receive_popup is None:
-                self._receive_popup = ReceivePopupWindow(parent=None)
-            recv_dir = getattr(self.manager, 'receive_dir', '')
-            self._receive_popup.show_file(name, self._current_file_size, file_path, fallback_dir=recv_dir)
-        except Exception:
-            pass
+    # 收到文件的独立弹窗已按用户要求删除（_popup_file_received 已移除）。
+    # 页面内的"已接收"记录保留，够看；需要时可用 text_share 那套弹窗类再加回来。

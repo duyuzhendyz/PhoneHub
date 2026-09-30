@@ -121,12 +121,19 @@ class FileManagerPage(QWidget):
         self.grant_perm_btn.clicked.connect(self._grant_storage_permission)
         self._pending_open_after_download = None
         self._download_progress_dlg = None
+        self._dlg_name = "文件"        # 进度弹窗里显示的文件名
+        self._dlg_total = 0           # 进度弹窗里的总字节数（0 = 未知，转圈）
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.tree.customContextMenuRequested.connect(self._on_tree_menu)
         try:
             self.manager.connection_status_changed.connect(lambda c, ch: self._update_channel_label())
             self.manager.file_list_received.connect(self._populate_from_json)
             self.manager.file_transfer_complete.connect(self._on_file_transfer_complete)
+            # 下载（手机→电脑）的真实进度：弹窗显示百分比 + 已传/总量。
+            # 只是显示，不动静默下载的流程（收到文件仍自动落盘、不需要用户点接收）。
+            self.manager.file_receive_started.connect(self._on_receive_started)
+            self.manager.file_transfer_progress.connect(self._on_transfer_progress)
+            self.manager.file_transfer_cancelled.connect(self._on_transfer_cancelled)
         except Exception:
             pass
         self._update_channel_label()
@@ -280,13 +287,38 @@ class FileManagerPage(QWidget):
         ok = dlg.exec_() == QInputDialog.Accepted
         return dlg.textValue(), ok
 
-    def _start_download_progress(self, caption, filename):
-        """显示不确定进度的传输弹窗，ADB/WiFi 下载共用。"""
+    @staticmethod
+    def _fmt_bytes(n):
+        """人类可读的字节数（进度弹窗里显示用）"""
+        try:
+            n = float(n)
+        except Exception:
+            return "-"
+        if n >= 1024 * 1024 * 1024:
+            return "%.1f GB" % (n / 1024.0 / 1024.0 / 1024.0)
+        if n >= 1024 * 1024:
+            return "%.1f MB" % (n / 1024.0 / 1024.0)
+        if n >= 1024:
+            return "%.0f KB" % (n / 1024.0)
+        return "%d B" % int(n)
+
+    def _start_download_progress(self, caption, filename, total=0):
+        """下载进度弹窗。
+
+        - `total > 0`：确定进度（百分比 + 已传/总量），走 WiFi 时手机那边会给文件大小；
+        - `total <= 0`：退回不确定进度（转圈）—— ADB 那套 `adb pull` 拿不到进度，只能用这个。
+
+        **非模态、不阻塞**：这窗只是"让你看见进度"，静默下载照旧在后台跑；
+        关掉它只是关掉显示，不影响文件继续下载完成。
+        """
         if self._download_progress_dlg and self._download_progress_dlg.isVisible():
             self._download_progress_dlg.close()
-        dlg = QProgressDialog(caption, "取消", 0, 0, self)
-        dlg.setWindowTitle("正在传输文件")
-        dlg.setWindowModality(Qt.WindowModal)
+        dlg = QProgressDialog(caption, "取消", 0, 100 if total > 0 else 0, self)
+        dlg.setWindowTitle("正在下载文件")
+        dlg.setWindowModality(Qt.NonModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
         self._remove_help_button(dlg)
         try:
             from styles import apply_dark_title_bar
@@ -294,8 +326,49 @@ class FileManagerPage(QWidget):
         except Exception:
             pass
         dlg.setStyleSheet(dark_dialog_style())
+        try:
+            dlg.canceled.connect(self._on_download_canceled)
+        except Exception:
+            pass
+        dlg.setValue(0)
         dlg.show()
         self._download_progress_dlg = dlg
+
+    # ---------------- 下载进度（手机→电脑）----------------
+
+    def _on_receive_started(self, name, total, file_id):
+        """手机端开始发文件过来 → 弹确定进度窗（下载流程本身不变，仍是静默接收）"""
+        self._dlg_name = str(name or "文件")
+        self._dlg_total = int(total or 0)
+        self._start_download_progress("正在下载: " + self._dlg_name, self._dlg_name, self._dlg_total)
+
+    def _on_transfer_progress(self, file_id, written, total, _ts):
+        dlg = self._download_progress_dlg
+        if dlg is None or not dlg.isVisible():
+            return
+        try:
+            total = int(total or 0) or self._dlg_total
+            written = int(written or 0)
+            if total > 0 and dlg.maximum() > 0:
+                pct = max(0, min(100, int(written * 100.0 / total)))
+                dlg.setValue(pct)
+                dlg.setLabelText("正在下载: %s\n%s / %s  (%d%%)" % (
+                    self._dlg_name, self._fmt_bytes(written), self._fmt_bytes(total), pct))
+            else:
+                dlg.setLabelText("正在下载: %s\n已接收 %s" % (self._dlg_name, self._fmt_bytes(written)))
+        except Exception:
+            pass
+
+    def _on_download_canceled(self):
+        """弹窗上点「取消」→ 真的取消这次传输（和文件传输页的取消一样）"""
+        try:
+            self.manager.cancel_transfer()
+        except Exception:
+            pass
+        self._close_download_progress()
+
+    def _on_transfer_cancelled(self, file_id):
+        self._close_download_progress()
 
     def _close_download_progress(self):
         if self._download_progress_dlg and self._download_progress_dlg.isVisible():

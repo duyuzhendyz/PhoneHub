@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LiveMap</string>
+    <string name="notif_channel">LiveMap 轨迹记录</string>
+    <string name="view_title">移动路线图</string>
+</resources>

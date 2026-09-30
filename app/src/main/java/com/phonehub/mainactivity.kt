@@ -178,8 +178,12 @@ class MainActivity : AppCompatActivity() {
     // 摄像头采集目标分辨率。原先写死 1920x1080：手机端要为每帧做 RGBA 转换 + 旋转/镜像 +
     // JPEG 压缩，1080p 下这条链路成本很高，帧率上不去（用户反馈「两端都卡」）。
     // 降到 720p 后帧率明显更稳，画面在电脑窗口里看也足够清晰。
-    private val CAMERA_TARGET_W = 1280
-    private val CAMERA_TARGET_H = 720
+    // 摄像头推流分辨率：原来 1280x720。
+    // 每帧要「整帧像素拷贝 → 旋转/镜像 → 720p JPEG 编码」，手机上太重 → 用户反馈"画面太太太卡"。
+    // 降到 960x540：单帧成本大约砍一半（像素数少 44%），清晰度依然够看，优先保证流畅。
+    // 想更清晰就把这两个值调大，但卡顿会回来。
+    private val CAMERA_TARGET_W = 960
+    private val CAMERA_TARGET_H = 540
 
     private val SELECT_FILE_CODE = 1001
     private val SELECT_APK_CODE = 1002
@@ -3540,8 +3544,9 @@ class MainActivity : AppCompatActivity() {
                     private var localFrameTimeoutRunnable: Runnable? = null
                     override fun analyze(image: androidx.camera.core.ImageProxy) {
                         frameCount++
-                        // 跳帧：每3帧处理1帧，减少CPU负载避免卡顿
-                        if (frameCount % 3 != 0L) {
+                        // 跳帧：每 2 帧处理 1 帧（原来是每 3 帧 1 帧，配合分辨率下调后
+                        // 单帧成本已降下来，这里就不用砍那么狠了，观感更跟手）
+                        if (frameCount % 2 != 0L) {
                             image.close()
                             return
                         }
@@ -3725,9 +3730,23 @@ class MainActivity : AppCompatActivity() {
         // 无论当前是否在推流，都切换镜头方向
         switchCameraLens()
         if (cameraPreviewRunning) {
-            // 正在推流：停止当前预览，用新镜头重新启动
+            // 正在推流：停止当前预览，用新镜头重新启动。
+            // **必须隔一小会儿再重启**：CameraX 的 unbind 是异步收尾的，解绑还没落定就立刻
+            // bind 新镜头，常常静默失败（表现就是"点了切换但画面没变"）。300ms 足够，
+            // 又不至于让用户觉得切换很慢。
             stopCameraPreview()
-            cameraPreviewView?.let { startCameraPreview(CAMERA_TARGET_W, CAMERA_TARGET_H, it) }
+            val view = cameraPreviewView
+            if (view != null) {
+                view.postDelayed({
+                    try {
+                        if (cameraPreviewRunning || pageCache[9] != null) {
+                            startCameraPreview(CAMERA_TARGET_W, CAMERA_TARGET_H, view)
+                        }
+                    } catch (e: Exception) {
+                        LogUtil.scrE("[相机] 切换后重启预览失败", e)
+                    }
+                }, 300)
+            }
         }
         val facing = if (cameraLensFacing == androidx.camera.core.CameraSelector.LENS_FACING_BACK) "back" else "front"
         ConnectionManager.sendCameraSwitch(facing)
