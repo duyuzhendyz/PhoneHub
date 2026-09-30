@@ -1002,10 +1002,30 @@ def api_audio_start():
     ch = int(request.args.get("ch", 2))
     bits = int(request.args.get("bits", 16))
     mode = str(request.args.get("mode", "0"))     # 0=音视频 1=仅音频 2=仅画面
+    # 【默认不落盘】只有 PC 端点了「● 开始录制」（_recording 为 True）时才开文件写 PCM；
+    # 否则手机推上来的音频只用于实时试听（/audio_stream），不写进 OUTPUT_DIR，
+    # 也就不会产生 audio_*.wav/mp3。PC 中途点录制时，由 /record/start 里的
+    # _open_audio_segment_locked() 按当前采样参数开一段；会话中途手机改档再发
+    # /audio_start 时，若正在录制则按新参数重开一段（与原来行为一致）。
     with _audio_lock:
         _audio_rate, _audio_ch, _audio_bits = rate, ch, bits
-        _open_audio_segment_locked()
-        _audio_arrivals = []
+        if _recording:
+            _open_audio_segment_locked()
+            _audio_arrivals = []
+        else:
+            # 不录制：丢掉上一段可能残留的临时文件状态，仅保留采样参数供 PC 开录时使用
+            if _audio_f is not None:
+                try:
+                    _audio_f.close()
+                except Exception:
+                    pass
+                _audio_f = None
+            _audio_pcm_path = ""
+            _audio_active = False
+            _audio_chunks = 0
+            _audio_bytes = 0
+            _audio_arrivals = []
+            _audio_last_wav = None
     # 仅音频模式：手机不发画面，换成「仅音频」占位图，避免窗口一直显示上一次停止时的旧帧
     if mode in ("1", "audio_only"):
         _set_live_placeholder()
