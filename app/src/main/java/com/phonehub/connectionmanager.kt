@@ -5186,7 +5186,7 @@ object ConnectionManager {
                 background = android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL
                     setColor(0x3300E676)
-                    setStroke(4, 0xFF00E676.toInt())
+                    setStroke(4, 0xFF7BD88F.toInt())
                 }
             }
             val lp = android.view.WindowManager.LayoutParams(

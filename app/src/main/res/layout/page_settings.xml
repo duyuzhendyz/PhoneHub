@@ -2,7 +2,7 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#1e1e1e"
+    android:background="#111318"
     android:padding="16dp">
 
     <LinearLayout
@@ -14,7 +14,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="设置"
-            android:textColor="#ffffff"
+            android:textColor="#e2e2e9"
             android:textSize="20sp"
             android:textStyle="bold"
             android:layout_marginBottom="16dp" />
@@ -22,7 +22,7 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#2d2d2d"
+            android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="16dp"
             android:layout_marginBottom="12dp">
@@ -31,7 +31,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="Cloudflare 隧道（异地访问）"
-                android:textColor="#ffffff"
+                android:textColor="#e2e2e9"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="12dp" />
@@ -40,7 +40,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="公网地址（自己填写；端口由 App 拼接）"
-                android:textColor="#b0b0b0"
+                android:textColor="#c4c6cf"
                 android:textSize="12sp"
                 android:layout_marginBottom="4dp" />
 
@@ -49,9 +49,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:hint="https://xxx.trycloudflare.com"
-                android:textColor="#ffffff"
-                android:textColorHint="#808080"
-                android:background="#3a3a3a"
+                android:textColor="#e2e2e9"
+                android:textColorHint="#8a8d96"
+                android:background="@drawable/bg_input"
                 android:padding="10dp"
                 android:textSize="13sp"
                 android:inputType="textUri"
@@ -61,7 +61,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="连接令牌 (Token)"
-                android:textColor="#b0b0b0"
+                android:textColor="#c4c6cf"
                 android:textSize="12sp"
                 android:layout_marginBottom="4dp" />
 
@@ -70,9 +70,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:hint="phonehub_default_secret_token"
-                android:textColor="#ffffff"
-                android:textColorHint="#808080"
-                android:background="#3a3a3a"
+                android:textColor="#e2e2e9"
+                android:textColorHint="#8a8d96"
+                android:background="@drawable/bg_input"
                 android:padding="10dp"
                 android:textSize="13sp"
                 android:inputType="textPassword"
@@ -88,7 +88,7 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#2d2d2d"
+            android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="16dp"
             android:layout_marginBottom="12dp">
@@ -97,7 +97,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="连接信息"
-                android:textColor="#ffffff"
+                android:textColor="#e2e2e9"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="12dp" />
@@ -107,7 +107,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="状态: 未连接"
-                android:textColor="#d13438"
+                android:textColor="#f2b8b5"
                 android:textSize="13sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="4dp" />
@@ -117,7 +117,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="IP: 未知"
-                android:textColor="#b0b0b0"
+                android:textColor="#c4c6cf"
                 android:textSize="13sp"
                 android:layout_marginBottom="4dp" />
 
@@ -126,7 +126,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="通道: 无"
-                android:textColor="#b0b0b0"
+                android:textColor="#c4c6cf"
                 android:textSize="13sp"
                 android:layout_marginBottom="4dp" />
 
@@ -135,7 +135,7 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#2d2d2d"
+            android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="16dp"
             android:layout_marginBottom="12dp">
@@ -144,7 +144,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="显示设置"
-                android:textColor="#ffffff"
+                android:textColor="#e2e2e9"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="12dp" />
@@ -154,18 +154,143 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="在后台任务中显示本应用"
-                android:textColor="#ffffff"
+                android:textColor="#e2e2e9"
                 android:textSize="13sp" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="关闭后不会出现在「最近任务」卡片堆叠里（默认关闭）。改完立即生效，无需重启。"
-                android:textColor="#808080"
+                android:textColor="#8a8d96"
                 android:textSize="11sp"
                 android:layout_marginTop="4dp" />
 
         </LinearLayout>
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="界面背景"
+                android:textColor="#e2e2e9"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="4dp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="纯色 / 渐变 / 图片 / 图片虚化"
+                android:textColor="#8a8d96"
+                android:textSize="11sp"
+                android:layout_marginBottom="12dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnBgSolid"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:text="纯色" />
+
+                <Button
+                    android:id="@+id/btnBgGrad"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:text="渐变" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginTop="8dp">
+
+                <Button
+                    android:id="@+id/btnBgImage"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:text="图片" />
+
+                <Button
+                    android:id="@+id/btnBgBlur"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:text="图片虚化" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btnBgPick"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="8dp"
+                android:text="从相册选择图片" />
+
+            <Button
+                android:id="@+id/btnBgReset"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="8dp"
+                android:text="恢复默认背景" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="主题色（点击 / 选中反馈）"
+                android:textColor="#c4c6cf"
+                android:textSize="12sp"
+                android:layout_marginTop="14dp"
+                android:layout_marginBottom="8dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button android:id="@+id/btnAccent0" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" />
+                <Button android:id="@+id/btnAccent1" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginStart="6dp" />
+                <Button android:id="@+id/btnAccent2" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginStart="6dp" />
+                <Button android:id="@+id/btnAccent3" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginStart="6dp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginTop="6dp">
+
+                <Button android:id="@+id/btnAccent4" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" />
+                <Button android:id="@+id/btnAccent5" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginStart="6dp" />
+                <Button android:id="@+id/btnAccent6" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginStart="6dp" />
+                <Button android:id="@+id/btnAccent7" android:layout_width="0dp" android:layout_height="36dp" android:layout_weight="1" android:layout_marginStart="6dp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvBgStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="当前：默认"
+                android:textColor="#c4c6cf"
+                android:textSize="12sp"
+                android:layout_marginTop="8dp" />
+        </LinearLayout>
+
+
 
         <Button
             android:id="@+id/disconnectBtn2"

@@ -2,7 +2,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#1e1e1e"
+    android:background="#111318"
     android:orientation="vertical"
     android:padding="12dp">
 
@@ -10,7 +10,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="推送网页"
-        android:textColor="#ffffff"
+        android:textColor="#e2e2e9"
         android:textSize="20sp"
         android:textStyle="bold"
         android:layout_marginBottom="8dp" />
@@ -18,10 +18,10 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#2d2d2d"
+        android:background="@drawable/bg_card"
         android:padding="12dp"
         android:text="输入 URL 推送到电脑打开。历史记录标注传输方向。"
-        android:textColor="#b0b0b0"
+        android:textColor="#c4c6cf"
         android:textSize="12sp"
         android:layout_marginBottom="12dp" />
 
@@ -29,7 +29,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="URL"
-        android:textColor="#b0b0b0"
+        android:textColor="#c4c6cf"
         android:textSize="13sp"
         android:layout_marginBottom="4dp" />
 
@@ -37,10 +37,10 @@
         android:id="@+id/urlInput"
         android:layout_width="match_parent"
         android:layout_height="48dp"
-        android:background="#2d2d2d"
+        android:background="@drawable/bg_card"
         android:hint="https://..."
-        android:textColorHint="#666666"
-        android:textColor="#ffffff"
+        android:textColorHint="#8a8d96"
+        android:textColor="#e2e2e9"
         android:paddingHorizontal="12dp"
         android:textSize="13sp"
         android:inputType="textUri"
@@ -57,7 +57,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="历史"
-        android:textColor="#ffffff"
+        android:textColor="#e2e2e9"
         android:textSize="14sp"
         android:layout_marginTop="16dp"
         android:layout_marginBottom="8dp" />
@@ -68,6 +68,6 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:scrollbars="vertical"
-        android:divider="#404040"
+        android:divider="#2e333b"
         android:dividerHeight="1dp" />
 </LinearLayout>

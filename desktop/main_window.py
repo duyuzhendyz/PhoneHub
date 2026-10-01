@@ -9,6 +9,7 @@ from qfluentwidgets.components.widgets.stacked_widget import EntranceTransitionS
 
 from styles import apply_dark_title_bar, _c, get_theme
 from connection_manager import ConnectionManager
+import bg_manager
 
 # 页面导入
 from pages.dashboard import DashboardPage
@@ -52,6 +53,13 @@ class MainWindow(FluentWindow):
 
         # 深色标题栏
         apply_dark_title_bar(self)
+
+        # 自定义界面背景（纯色/渐变/图片/图片虚化）
+        try:
+            bg_manager.apply_background(self)
+            bg_manager.apply_accent()
+        except Exception:
+            pass
 
         # 启动服务器
         self.manager.start_server()

@@ -26,20 +26,20 @@
         <item name="android:windowEnterAnimation">@anim/mtrl_bottom_sheet_slide_in</item>
         <item name="android:windowExitAnimation">@anim/mtrl_bottom_sheet_slide_out</item>
     </style>
-    <style name="AppTheme" parent="@style/Theme.AppCompat.NoActionBar">
-        <item name="android:colorBackground">#ff1e1e1e</item>
-        <item name="android:textColorPrimary">#ffffffff</item>
-        <item name="android:textColorSecondary">#ffb0b0b0</item>
-        <item name="android:windowBackground">#ff1e1e1e</item>
+    <style name="AppTheme" parent="@style/Theme.Material3.Dark.NoActionBar">
+        <item name="android:colorBackground">#ff111318</item>
+        <item name="android:textColorPrimary">#ffe2e2e9</item>
+        <item name="android:textColorSecondary">#ffc4c6cf</item>
+        <item name="android:windowBackground">#ff111318</item>
         <item name="android:textColor">#ffffffff</item>
-        <item name="android:statusBarColor">#ff1e1e1e</item>
-        <item name="android:navigationBarColor">#ff1e1e1e</item>
-        <item name="colorAccent">#ff0078d4</item>
-        <item name="colorControlActivated">#ff0078d4</item>
+        <item name="android:statusBarColor">#ff111318</item>
+        <item name="android:navigationBarColor">#ff111318</item>
+        <item name="colorAccent">#ffa9c7ff</item>
+        <item name="colorControlActivated">#ffa9c7ff</item>
         <item name="colorControlHighlight">#ff3d3d3d</item>
         <item name="colorControlNormal">#ff404040</item>
-        <item name="colorPrimary">#ff0078d4</item>
-        <item name="colorPrimaryDark">#ff005a9e</item>
+        <item name="colorPrimary">#ffa9c7ff</item>
+        <item name="colorPrimaryDark">#ff00497d</item>
     </style>
     <style name="Base.AlertDialog.AppCompat" parent="@android:style/Widget">
         <item name="android:layout">@layout/abc_alert_dialog_material</item>
