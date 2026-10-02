@@ -15,11 +15,13 @@
         android:textStyle="bold"
         android:layout_marginBottom="8dp" />
 
+    <!-- 提示文字：用「正文/提示文本」样式，不用卡片/容器背景。
+         原来套了 @drawable/bg_card，看起来像一张卡片而不是说明文字。 -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@drawable/bg_card"
-        android:padding="12dp"
+        android:paddingHorizontal="2dp"
+        android:paddingVertical="2dp"
         android:text="输入 URL 推送到电脑打开。历史记录标注传输方向。"
         android:textColor="?attr/colorOnSurfaceVariant"
         android:textSize="12sp"

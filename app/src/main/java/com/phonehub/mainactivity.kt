@@ -1129,6 +1129,9 @@ class MainActivity : AppCompatActivity() {
                 newView.translationX = startX
                 oldView.alpha = 1f
                 newView.doOnPreDraw {
+                    // 滑动切换（底栏 / 左右滑）同样要组件渐显 —— 之前这条分支里没有 stagger，
+                    // 于是从底栏切页、滑动切页时组件都是硬出现，看着就是「所有界面都没有渐显」。
+                    staggerChildrenIn(newView, animMs(60L))
                     // M3 emphasized 曲线：起步快、尾巴长，比纯减速更有「惯性」
                     val curve = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
                     newView.animate()
@@ -1153,8 +1156,7 @@ class MainActivity : AppCompatActivity() {
                         .start()
                 }
             } else {
-                pageContainer.removeAllViews()
-                pageContainer.addView(newView)
+                showNewPageWithStagger(newView)
             }
         } else {
             // 圆形揭示：半径 0 ↔ 画面对角线。
@@ -1194,8 +1196,7 @@ class MainActivity : AppCompatActivity() {
                         }, REVEAL_MS + 40L)
                     }
                 } else {
-                    pageContainer.removeAllViews()
-                    pageContainer.addView(newView)
+                    showNewPageWithStagger(newView)
                 }
             } else {
                 if (oldView != null && oldView !== newView) {
@@ -1207,6 +1208,9 @@ class MainActivity : AppCompatActivity() {
                     pageContainer.addView(oldView)
                     oldView.doOnPreDraw {
                         if (oldView.parent != null) {
+                            // 返回时露出的新页面（通常是首页）同样逐项渐显 —— 之前反向分支
+                            // 只做了圆形收回，没给新页面做 stagger，返回时组件是硬出现的。
+                            staggerChildrenIn(newView, animMs(60L))
                             // 关闭同样是「反向的开启动画」：先铺同款深色底，
                             // 圆收回圆心的同时把深色底一起淡出，进出观感对称。
                             val scrim = addRevealScrim(oldView)
@@ -1217,8 +1221,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } else {
-                    pageContainer.removeAllViews()
-                    pageContainer.addView(newView)
+                    showNewPageWithStagger(newView)
                 }
             }
         }
@@ -1344,7 +1347,7 @@ class MainActivity : AppCompatActivity() {
         FuncInfo("文件传输", "📁", 1),
         FuncInfo("剪贴板", "📋", 4),
         FuncInfo("文字互传", "💬", -1),
-        FuncInfo("远程控制", "🎮", 2),
+        FuncInfo("媒体控制", "🎮", 2),
         // 投屏页：手机→电脑(5423) 与 电脑→手机(58627) 双向都在本页；电脑→手机进页自动拉取显示
         FuncInfo("投屏", "🖥️", 8),
         FuncInfo("摄像头", "📷", 9),
@@ -1584,9 +1587,23 @@ class MainActivity : AppCompatActivity() {
      *
      * @param startDelayMs 整体起始延迟：等揭示动画的覆盖率过 85% 再开始交错
      */
+    /**
+     * 没有旧页面的切页（首次显示 / 缓存重建）：直接把新页面装上，并让它逐项渐显。
+     *
+     * 之前这几个分支只有 removeAllViews + addView，组件是硬出现的 ——
+     * 应用启动进首页、以及任何走「无旧页」路径的切换，都会看着「没有渐显」。
+     * 统一收敛到这里，保证「所有界面」进入时的观感一致。
+     */
+    private fun showNewPageWithStagger(newView: View) {
+        pageContainer.removeAllViews()
+        pageContainer.addView(newView)
+        newView.doOnPreDraw { staggerChildrenIn(newView, 0L) }
+    }
+
     private fun staggerChildrenIn(root: View, startDelayMs: Long): Long {
         val items = ArrayList<View>()
         collectStaggerItems(root, items, 0)
+        android.util.Log.i("PHStagger", "stagger root=${root.javaClass.simpleName} items=${items.size} scale=${animScale()}")
         if (items.isEmpty()) return 0L
         // 需求：严格**从上到下**渐显。collectStaggerItems 是深度优先遍历，
         // 得到的顺序取决于视图树结构，跟屏幕上的上下位置并不一致；
@@ -2961,6 +2978,15 @@ class MainActivity : AppCompatActivity() {
             setTextColor(0xFFFFFFFF.toInt())
             textSize = 14f
             minHeight = dp(60)
+            // 当前剪贴板内容很长时，给它一个有上限的滚动区域：
+            // 内容不设限会长到把下方「搜索/历史列表」整个挤出屏幕，而页面本身是
+            // match_parent 的 LinearLayout，没法整页下拖。限高 + 内部垂直滚动后，
+            // 长内容可以在框内滚动查看，下方组件也始终可见。
+            maxHeight = dp(180)
+            maxLines = 12
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            isVerticalScrollBarEnabled = true
+            movementMethod = android.text.method.ScrollingMovementMethod()
             setPadding(dp(8), dp(8), dp(8), dp(8))
             setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
         }
@@ -3929,7 +3955,11 @@ class MainActivity : AppCompatActivity() {
         // （电脑端 connection_manager 已支持 pc_stream_start 命令，等价于点它界面上那个按钮）。
         ConnectionManager.sendMediaCommand("pc_stream_start")
         ConnectionManager.startPcFramePolling(controlMode = true)
-        mirrorFrame.visibility = View.VISIBLE
+        // 先不显示画面层：等真的收到第一帧再显示。
+        // 原来一进来就 VISIBLE，而「2 秒无帧自动收起」的计时器是**收到帧才启动**的 ——
+        // 电脑端始终没推画面时，这个黑底 + SurfaceView 就一直留着，
+        // 全屏后更是压在其它页面最底层，透明页面（推送网页）能透出来。
+        mirrorFrame.visibility = View.GONE
         status.text = "已连接 - 正在查看电脑画面..."
 
         // 全屏：点击最大化投屏区域，隐藏页面其他组件
@@ -4719,16 +4749,28 @@ class MainActivity : AppCompatActivity() {
                 b.textSize = 12f
                 b.isAllCaps = false
                 val selected = (pkg == filterPkg)
-                // 关键：M3 下 Button 由 MaterialButton 自绘背景，backgroundTint 会整片
-                // 覆盖 setBackgroundColor 设的 ColorDrawable —— 原来所有筛选条都被 tint
-                // 成同一个浅蓝，选中/未选中分不出来，浅蓝底 + 浅色文字也看不清。
-                // 改用 backgroundTintList 才能真正改到背景色。
+                // 通知分类（应用筛选条）：圆角 + 与「设置」一致的 M3 主题配色。
+                // 背景/文字/边框/选中态全部引用主题变量，不硬编码颜色：
+                //   选中  = 强调色底 + onAccent 文字；
+                //   未选中 = surfaceContainerHigh 底 + onSurface 文字 + outline 描边。
+                // M3 下 Button 是 MaterialButton，自绘背景，用 backgroundTintList + cornerRadius，
+                // 不能靠 setBackgroundColor（会被 tint 覆盖）。
+                val accent = AppBackground.accent
+                val onAccent = 0xFF10131A.toInt()
+                val bgUnsel = resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)
+                val fgUnsel = resolveAttrColor(com.google.android.material.R.attr.colorOnSurface)
+                val strokeUnsel = resolveAttrColor(com.google.android.material.R.attr.colorOutline)
                 b.applySolidStyle(
-                    bgColor = if (selected) 0xFF7BD88F.toInt()
-                              else resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh),
-                    textColor = if (selected) 0xFF10241A.toInt()
-                                else resolveAttrColor(android.R.attr.textColorPrimary)
+                    bgColor = if (selected) accent else bgUnsel,
+                    textColor = if (selected) onAccent else fgUnsel
                 )
+                if (b is com.google.android.material.button.MaterialButton) {
+                    b.cornerRadius = dp(18)
+                    b.strokeWidth = if (selected) 0 else dp(1)
+                    if (!selected) {
+                        b.strokeColor = android.content.res.ColorStateList.valueOf(strokeUnsel)
+                    }
+                }
                 b.setPadding(26, 4, 26, 4)
                 b.setOnClickListener { filterPkg = pkg; refresh() }
                 val lp = LinearLayout.LayoutParams(
@@ -6497,6 +6539,11 @@ class MainActivity : AppCompatActivity() {
                 val bmp = android.graphics.BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
                 if (bmp != null) {
                     withContext(Dispatchers.Main) {
+                        // 收到第一帧才把画面层显示出来（离开本页后 pageCache[8] 仍在，
+                        // 所以只在当前确实停在投屏页时才动它的可见性）。
+                        if (currentTab == 8) {
+                            pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.visibility = View.VISIBLE
+                        }
                         mirrorImageView?.setImageBitmap(bmp)
                         // 新帧尺寸可能变了（切画质/转屏），重新套一遍缩放平移
                         applyMirrorTransform()
@@ -6507,6 +6554,11 @@ class MainActivity : AppCompatActivity() {
                                 exitMirrorFullscreen()
                             }
                             mirrorImageView?.setImageBitmap(null)
+                            // 没有画面：把整个投屏层收起来。
+                            // 只清 bitmap 不够 —— FrameLayout(mirrorFrame) 仍是 VISIBLE，
+                            // 它的黑底 + SurfaceView 会一直留在页面里；不透明页面看不见，
+                            // 但「推送网页」这种透明背景页会透出下面那层，看着像投屏层穿透了。
+                            pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.visibility = View.GONE
                             ConnectionManager.sendMediaCommand("pc_stream_stop")
                             ConnectionManager.stopPcFramePolling()
                         }.also { frameTimeoutHandler.postDelayed(it, 2000) }
