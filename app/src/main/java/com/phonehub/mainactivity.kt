@@ -1098,6 +1098,9 @@ class MainActivity : AppCompatActivity() {
                     // doOnPreDraw：在首次绘制之前就把圆形裁切装上，避免先完整显示一帧再出现裁切
                     newView.doOnPreDraw {
                         if (newView.parent != null) {
+                            // 顺序很重要：先在首帧前把「菜单项」置零，再开揭示。
+                            // 揭示的覆盖率过 85% 后，这些项按每项 4 帧交错淡入。
+                            staggerChildrenIn(newView, STAGGER_START_MS)
                             revealCircle(newView, localCenterOf(newView, lastRevealCenter), 0f, maxRadius) {}
                             newView.postDelayed({
                                 if (oldView.parent != null && oldView !== newView) pageContainer.removeView(oldView)
@@ -1289,6 +1292,18 @@ class MainActivity : AppCompatActivity() {
     private val REVEAL_MS = 480L
     private val SLIDE_MS = 380L
 
+    /**
+     * 交错进入的起始时刻：揭示动画的**覆盖率过 85%** 之后才开始逐项淡入。
+     *
+     * 揭示用的是 DecelerateInterpolator(1.6)，半径占比 f(t) = 1-(1-t)^3.2；
+     * 圆面积覆盖率 ≈ (r/R)²，要求 ≥0.85 → r/R ≥ 0.922 → 解出 t ≈ 0.549，
+     * 取 55% 的时长（480ms × 0.55 ≈ 264ms）。
+     */
+    private val STAGGER_START_MS = REVEAL_MS * 55 / 100
+
+    /** 交错进入的总时长上限：项数多时压缩每项间隔，避免整页要等一秒多才出现。 */
+    private val STAGGER_BUDGET_MS = 800L
+
     /** 底栏连点防抖窗口（要略大于转场时长，避免动画没播完就被下一次切换打断）。 */
     private val BOTTOM_DEBOUNCE_MS = 420L
 
@@ -1369,27 +1384,50 @@ class MainActivity : AppCompatActivity() {
         anim.start()
     }
 
-    /** 菜单项等按每项 4 帧（约 64ms）交错淡入。 */
-    private fun staggerChildrenIn(root: View) {
+    /**
+     * 菜单项等「按每项 4 帧交错淡入」。
+     *
+     * ⚠️ **必须在首帧绘制之前调用**（放在 doOnPreDraw 里）。
+     * 上一轮这个函数被删掉，就是因为调用时机不对 —— 页面先正常画了一帧、
+     * 再把 alpha 置 0 淡入，等于「内容先出现 → 被抹掉 → 再淡入」，
+     * 看起来就是一闪一闪。在 doOnPreDraw 里置 0，这些 item 从没被画出来过，就不会闪。
+     *
+     * @param startDelayMs 整体起始延迟：等揭示动画的覆盖率过 85% 再开始交错
+     */
+    private fun staggerChildrenIn(root: View, startDelayMs: Long) {
         val items = ArrayList<View>()
         collectStaggerItems(root, items, 0)
-        val frameMs = 16L
+        if (items.isEmpty()) return
+        // 每项 4 帧（64ms）；但整页项数多时按比例压缩，保证交错总时长不超过
+        // STAGGER_BUDGET_MS —— 否则 16 项就是 1 秒多，整页要等很久才出现。
+        val perItemMs = minOf(4L * 16L, STAGGER_BUDGET_MS / items.size)
         for ((i, k) in items.withIndex()) {
             k.alpha = 0f
             k.animate().alpha(1f)
-                .setStartDelay(i * 4L * frameMs)
+                .setStartDelay(startDelayMs + i * perItemMs)
                 .setDuration(180L)
                 .start()
         }
     }
 
-    /** 收集需要交错进入的「菜单项」：向下最多两层，取按钮 / 图标 / 卡片容器。 */
+    /**
+     * 收集需要交错进入的「菜单项」。
+     *
+     * 只收 **isClickable** 的东西 —— 那才是"菜单项"（功能格子 / 按钮 / 可点卡片）。
+     * 收纯文字标签的话，首页光状态卡片里的文字就能占满名额，功能网格反而排不上。
+     * 可点击的容器整体算一项（View 的 alpha 会连带整棵子树，图标+文字一起淡入），
+     * 不再往里钻。列表（AdapterView）的行会被复用，整个跳过。
+     */
     private fun collectStaggerItems(v: View, out: MutableList<View>, depth: Int) {
-        if (out.size >= 12) return
+        if (out.size >= 16 || depth > 6) return
+        if (v is android.widget.AdapterView<*>) return
         if (v is ViewGroup) {
-            if (depth >= 2) return
+            if (depth > 0 && v.isClickable) {
+                out.add(v)
+                return
+            }
             for (i in 0 until v.childCount) collectStaggerItems(v.getChildAt(i), out, depth + 1)
-        } else if (depth > 0) {
+        } else if (depth > 0 && v.isClickable) {
             out.add(v)
         }
     }
