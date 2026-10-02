@@ -1721,9 +1721,10 @@ class MainActivity : AppCompatActivity() {
         if (animate) {
             // 需求：优化切换动画，解决僵硬问题 —— 用带轻微回弹的减速插值，
             // 并同时做宽高过渡，比原来线性 220ms 平移自然得多。
+            // 时长跟着页面转场一起放慢（原 280ms），让指示块和页面进场节奏一致。
             indicator.animate()
                 .x(left.toFloat())
-                .setDuration(280L)
+                .setDuration(340L)
                 .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f))
                 .start()
         } else {
@@ -4348,26 +4349,11 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("取消", null)
             .create()
         dialog.show()
-        // 深色主题弹窗
-        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)))
-        dialog.listView?.roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
-        dialog.listView?.divider = android.graphics.drawable.ColorDrawable(0xFF2E333B.toInt())
-        dialog.listView?.dividerHeight = 1
-        for (i in 0 until dialog.listView.count) {
-            val view = dialog.listView.getChildAt(i) ?: continue
-            if (view is android.widget.CheckedTextView) {
-                view.setTextColor(0xFFFFFFFF.toInt())
-            }
-        }
-        // 通过 post 方式延迟设置文字颜色（确保已创建完成）
-        dialog.listView.post {
-            for (i in 0 until dialog.listView.count) {
-                val view = dialog.listView.getChildAt(i)
-                if (view is android.widget.CheckedTextView) {
-                    view.setTextColor(0xFFFFFFFF.toInt())
-                }
-            }
-        }
+        // 底色 / 圆角 / 文字色全部交给 Material3 主题。
+        // 原来这里手动 setBackgroundDrawable(纯色) + 逐行 setTextColor(白) + roundedBg
+        // 是为了救 android.app.AlertDialog（走系统对话框主题、不跟 AppTheme）；
+        // 换成 MaterialAlertDialog 之后这些覆盖反而有害 —— 把 M3 的圆角 surface
+        // 换成直角纯色块，就是「弹窗主题不对」的观感。
     }
 
     private fun getNotificationsView(): View {
@@ -4376,8 +4362,8 @@ class MainActivity : AppCompatActivity() {
         v.findViewById<Button>(R.id.btnNotifWhitelist)?.applyDarkTheme()
         v.findViewById<Button>(R.id.btnNotifPermission)?.applyDarkTheme()
         v.findViewById<Button>(R.id.btnNotifRefresh)?.applyDarkTheme()
-        v.findViewById<Button>(R.id.btnNotifActiveTab)?.applyDarkTheme()
-        v.findViewById<Button>(R.id.btnNotifHistoryTab)?.applyDarkTheme()
+        // 两个 Tab 按钮不在这里统一刷亮色底 —— 它们要区分选中/未选中，
+        // 由下面的 styleNotifTabs() 统一上色（亮底黑字 / 深底浅字）。
         val activeList = v.findViewById<ListView>(R.id.notifActiveList)
         val historyList = v.findViewById<ListView>(R.id.notifHistoryList)
         val empty = v.findViewById<TextView>(R.id.notifEmpty)
@@ -4511,20 +4497,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Tab 切换
+        // 两态配色都必须走 backgroundTintList：
+        //   选中 = 主题亮色底 + 黑字；未选中 = 深色容器底 + 浅字。
+        // 原来选中态把文字设成白色，而按钮底是 applyDarkTheme 给的浅蓝 #A9C7FF
+        // —— 白字配浅底根本看不清；未选中的浅灰字同样压在浅蓝底上，两个态都是浅底浅字。
+        fun styleNotifTabs(which: String) {
+            val selBg = resolveAttrColor(com.google.android.material.R.attr.colorPrimary)
+            val unselBg = resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)
+            val unselFg = resolveAttrColor(android.R.attr.textColorPrimary)
+            btnActiveTab?.applySolidStyle(
+                if (which == "active") selBg else unselBg,
+                if (which == "active") 0xFF000000.toInt() else unselFg
+            )
+            btnHistoryTab?.applySolidStyle(
+                if (which == "history") selBg else unselBg,
+                if (which == "history") 0xFF000000.toInt() else unselFg
+            )
+        }
+
         btnActiveTab?.setOnClickListener {
             currentTab = "active"
             activeList.visibility = View.VISIBLE
             historyList.visibility = View.GONE
-            btnActiveTab.setTextColor(0xFFFFFFFF.toInt())
-            btnHistoryTab.setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            styleNotifTabs("active")
             refresh()
         }
         btnHistoryTab?.setOnClickListener {
             currentTab = "history"
             activeList.visibility = View.GONE
             historyList.visibility = View.VISIBLE
-            btnHistoryTab.setTextColor(0xFFFFFFFF.toInt())
-            btnActiveTab.setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            styleNotifTabs("history")
             refresh()
         }
         // 默认选中"当前通知"Tab
