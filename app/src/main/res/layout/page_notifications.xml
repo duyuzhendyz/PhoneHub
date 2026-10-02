@@ -2,7 +2,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#111318"
+    android:background="?android:attr/colorBackground"
     android:orientation="vertical"
     android:padding="12dp">
 
@@ -10,7 +10,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="通知列表"
-        android:textColor="#e2e2e9"
+        android:textColor="?attr/colorOnSurface"
         android:textSize="20sp"
         android:textStyle="bold"
         android:layout_marginBottom="8dp" />
@@ -19,7 +19,7 @@
         android:id="@+id/notifPermissionBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#3d2d1d"
+        android:background="?attr/colorErrorContainer"
         android:orientation="horizontal"
         android:padding="10dp"
         android:layout_marginBottom="8dp"
@@ -31,7 +31,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="通知监听权限未开启，无法获取通知"
-            android:textColor="#ffb900"
+            android:textColor="?attr/colorOnErrorContainer"
             android:textSize="13sp" />
 
         <Button
@@ -55,10 +55,10 @@
             android:layout_width="0dp"
             android:layout_height="40dp"
             android:layout_weight="1"
-            android:background="#111318"
+            android:background="?android:attr/colorBackground"
             android:hint="搜索应用名 / 通知内容…"
-            android:textColorHint="#8a8d96"
-            android:textColor="#e2e2e9"
+            android:textColorHint="?attr/colorOnSurfaceVariant"
+            android:textColor="?attr/colorOnSurface"
             android:paddingHorizontal="8dp"
             android:textSize="12sp" />
 
@@ -125,7 +125,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:scrollbars="vertical"
-        android:divider="#2e333b"
+        android:divider="?attr/colorOutlineVariant"
         android:dividerHeight="1dp" />
 
     <!-- 历史记录列表 -->
@@ -135,7 +135,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:scrollbars="vertical"
-        android:divider="#2e333b"
+        android:divider="?attr/colorOutlineVariant"
         android:dividerHeight="1dp"
         android:visibility="gone" />
 
@@ -144,7 +144,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="暂无通知"
-        android:textColor="#8a8d96"
+        android:textColor="?attr/colorOnSurfaceVariant"
         android:textSize="13sp"
         android:layout_gravity="center"
         android:visibility="gone" />

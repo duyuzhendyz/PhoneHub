@@ -2,7 +2,7 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#111318"
+    android:background="?android:attr/colorBackground"
     android:padding="16dp">
 
     <LinearLayout
@@ -14,7 +14,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="设置"
-            android:textColor="#e2e2e9"
+            android:textColor="?attr/colorOnSurface"
             android:textSize="20sp"
             android:textStyle="bold"
             android:layout_marginBottom="16dp" />
@@ -31,7 +31,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="Cloudflare 隧道（异地访问）"
-                android:textColor="#e2e2e9"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="12dp" />
@@ -40,7 +40,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="公网地址（自己填写；端口由 App 拼接）"
-                android:textColor="#c4c6cf"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="12sp"
                 android:layout_marginBottom="4dp" />
 
@@ -49,8 +49,8 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:hint="https://xxx.trycloudflare.com"
-                android:textColor="#e2e2e9"
-                android:textColorHint="#8a8d96"
+                android:textColor="?attr/colorOnSurface"
+                android:textColorHint="?attr/colorOnSurfaceVariant"
                 android:background="@drawable/bg_input"
                 android:padding="10dp"
                 android:textSize="13sp"
@@ -61,7 +61,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="连接令牌 (Token)"
-                android:textColor="#c4c6cf"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="12sp"
                 android:layout_marginBottom="4dp" />
 
@@ -70,8 +70,8 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:hint="phonehub_default_secret_token"
-                android:textColor="#e2e2e9"
-                android:textColorHint="#8a8d96"
+                android:textColor="?attr/colorOnSurface"
+                android:textColorHint="?attr/colorOnSurfaceVariant"
                 android:background="@drawable/bg_input"
                 android:padding="10dp"
                 android:textSize="13sp"
@@ -97,7 +97,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="连接信息"
-                android:textColor="#e2e2e9"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="12dp" />
@@ -107,7 +107,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="状态: 未连接"
-                android:textColor="#f2b8b5"
+                android:textColor="?attr/colorError"
                 android:textSize="13sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="4dp" />
@@ -117,7 +117,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="IP: 未知"
-                android:textColor="#c4c6cf"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="13sp"
                 android:layout_marginBottom="4dp" />
 
@@ -126,7 +126,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="通道: 无"
-                android:textColor="#c4c6cf"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="13sp"
                 android:layout_marginBottom="4dp" />
 
@@ -144,24 +144,26 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="显示设置"
-                android:textColor="#e2e2e9"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="12dp" />
 
+            <!-- 主题开关：同远程控制页 —— 不写死 thumbTint/trackTint，
+                 交给 AppTheme 的 switchStyle（Widget.Material3.CompoundButton.Switch）。 -->
             <Switch
                 android:id="@+id/swShowInRecents"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="在后台任务中显示本应用"
-                android:textColor="#e2e2e9"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="13sp" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="关闭后不会出现在「最近任务」卡片堆叠里（默认关闭）。改完立即生效，无需重启。"
-                android:textColor="#8a8d96"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="11sp"
                 android:layout_marginTop="4dp" />
 
@@ -178,7 +180,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="界面背景"
-                android:textColor="#e2e2e9"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="4dp" />
@@ -187,7 +189,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="纯色 / 渐变 / 图片 / 图片虚化"
-                android:textColor="#8a8d96"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="11sp"
                 android:layout_marginBottom="12dp" />
 
@@ -252,7 +254,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="主题色（点击 / 选中反馈）"
-                android:textColor="#c4c6cf"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="12sp"
                 android:layout_marginTop="14dp"
                 android:layout_marginBottom="8dp" />
@@ -285,7 +287,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="当前：默认"
-                android:textColor="#c4c6cf"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="12sp"
                 android:layout_marginTop="8dp" />
         </LinearLayout>

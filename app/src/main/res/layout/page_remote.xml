@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#111318"
+    android:background="?android:attr/colorBackground"
     android:padding="16dp">
 
     <LinearLayout
@@ -14,7 +15,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="媒体控制"
-            android:textColor="#e2e2e9"
+            android:textColor="?attr/colorOnSurface"
             android:textSize="16sp"
             android:textStyle="bold"
             android:layout_marginBottom="4dp" />
@@ -24,7 +25,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:background="#252525"
+            android:background="?attr/colorSurfaceVariant"
             android:padding="12dp"
             android:layout_marginBottom="8dp"
             android:gravity="center_horizontal">
@@ -44,7 +45,7 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="center_horizontal"
                 android:text="未检测到媒体播放"
-                android:textColor="#8a8d96"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="12sp"
                 android:maxLines="2"
                 android:ellipsize="end"
@@ -57,7 +58,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="电脑声音"
-            android:textColor="#e2e2e9"
+            android:textColor="?attr/colorOnSurface"
             android:textSize="16sp"
             android:textStyle="bold"
             android:layout_marginBottom="4dp" />
@@ -66,7 +67,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            android:background="#252525"
+            android:background="?attr/colorSurfaceVariant"
             android:padding="12dp"
             android:layout_marginBottom="16dp"
             android:gravity="center_vertical">
@@ -76,15 +77,19 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:text="接收电脑声音"
-                android:textColor="#e2e2e9"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="14sp" />
 
+            <!-- 主题开关：不要自己写 thumbTint / trackTint。
+                 写死单一颜色会让开/关两态颜色一样、看不出状态（就是「开关样式不对」）。
+                 AppTheme 的 switchStyle 已是 Widget.Material3.CompoundButton.Switch，
+                 开=主题色、关=表面变体色，交给主题处理才是正确做法。 -->
             <Switch
                 android:id="@+id/swPcAudio"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:checked="false"
-                android:textColor="#e2e2e9" />
+                android:textColor="?attr/colorOnSurface" />
         </LinearLayout>
 
         <LinearLayout
@@ -98,7 +103,7 @@
                 android:layout_width="0dp"
                 android:layout_height="56dp"
                 android:layout_weight="1"
-                android:text="⏮"
+                app:icon="@drawable/ic_ph_prev" app:iconPadding="6dp" app:iconGravity="textStart" android:text="上一曲"
                 android:layout_marginEnd="4dp" />
 
             <Button
@@ -106,7 +111,7 @@
                 android:layout_width="0dp"
                 android:layout_height="56dp"
                 android:layout_weight="1"
-                android:text="⏯"
+                app:icon="@drawable/ic_ph_pause" app:iconPadding="6dp" app:iconGravity="textStart" android:text="暂停"
                 android:layout_marginHorizontal="4dp" />
 
             <Button
@@ -114,7 +119,7 @@
                 android:layout_width="0dp"
                 android:layout_height="56dp"
                 android:layout_weight="1"
-                android:text="⏭"
+                app:icon="@drawable/ic_ph_next" app:iconPadding="6dp" app:iconGravity="textStart" android:text="下一曲"
                 android:layout_marginStart="4dp" />
         </LinearLayout>
 
@@ -129,7 +134,7 @@
                 android:layout_width="0dp"
                 android:layout_height="56dp"
                 android:layout_weight="1"
-                android:text="🔉"
+                app:icon="@drawable/ic_ph_voldown" app:iconPadding="6dp" app:iconGravity="textStart" android:text="音量减"
                 android:layout_marginEnd="4dp" />
 
             <Button
@@ -137,7 +142,7 @@
                 android:layout_width="0dp"
                 android:layout_height="56dp"
                 android:layout_weight="1"
-                android:text="🔊"
+                app:icon="@drawable/ic_ph_volup" app:iconPadding="6dp" app:iconGravity="textStart" android:text="音量加"
                 android:layout_marginStart="4dp" />
         </LinearLayout>
 
@@ -145,7 +150,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="电源"
-            android:textColor="#e2e2e9"
+            android:textColor="?attr/colorOnSurface"
             android:textSize="16sp"
             android:textStyle="bold"
             android:layout_marginBottom="12dp" />
@@ -160,7 +165,7 @@
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_weight="1"
-                android:text="🔒 锁屏"
+                app:icon="@drawable/ic_ph_lock" app:iconPadding="6dp" app:iconGravity="textStart" android:text="锁屏"
                 android:layout_marginEnd="4dp" />
 
             <Button
@@ -168,7 +173,7 @@
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_weight="1"
-                android:text="📷 截图"
+                app:icon="@drawable/ic_ph_shot" app:iconPadding="6dp" app:iconGravity="textStart" android:text="截图"
                 android:layout_marginEnd="4dp" />
 
             <Button
@@ -176,7 +181,7 @@
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_weight="1"
-                android:text="⌨ 键盘"
+                app:icon="@drawable/ic_ph_kbd" app:iconPadding="6dp" app:iconGravity="textStart" android:text="键盘"
                 android:layout_marginStart="4dp" />
         </LinearLayout>
     </LinearLayout>

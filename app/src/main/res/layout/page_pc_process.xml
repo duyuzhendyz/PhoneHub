@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout android:orientation="vertical" android:background="#ff111318" android:padding="16.0dip" android:layout_width="fill_parent" android:layout_height="fill_parent"
+<LinearLayout android:orientation="vertical" android:background="?android:attr/colorBackground" android:padding="16.0dip" android:layout_width="fill_parent" android:layout_height="fill_parent"
   xmlns:android="http://schemas.android.com/apk/res/android">
-    <TextView android:textSize="20.0sp" android:textStyle="bold" android:textColor="#ffe2e2e9" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginBottom="12.0dip" android:text="进程管理" />
+    <TextView android:textSize="20.0sp" android:textStyle="bold" android:textColor="?attr/colorOnSurface" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginBottom="12.0dip" android:text="进程管理" />
     <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="8.0dip">
         <Button android:id="@id/btn_proc_pc" android:layout_width="0.0dip" android:layout_height="40.0dip" android:text="电脑进程" android:layout_weight="1.0" android:layout_marginEnd="4.0dip" />
         <Button android:id="@id/btn_proc_phone" android:layout_width="0.0dip" android:layout_height="40.0dip" android:text="手机进程" android:layout_weight="1.0" android:layout_marginStart="4.0dip" />
     </LinearLayout>
     <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content">
-        <EditText android:textSize="14.0sp" android:textColor="#ffe2e2e9" android:textColorHint="#ffc4c6cf" android:id="@id/et_search" android:background="@drawable/bg_card" android:padding="10.0dip" android:layout_width="0.0dip" android:layout_height="wrap_content" android:hint="搜索进程名称或PID" android:layout_weight="1.0" />
+        <EditText android:textSize="14.0sp" android:textColor="?attr/colorOnSurface" android:textColorHint="?attr/colorOnSurfaceVariant" android:id="@id/et_search" android:background="@drawable/bg_card" android:padding="10.0dip" android:layout_width="0.0dip" android:layout_height="wrap_content" android:hint="搜索进程名称或PID" android:layout_weight="1.0" />
         <Button android:id="@id/btn_refresh" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="刷新" android:layout_marginStart="8.0dip" />
     </LinearLayout>
-    <TextView android:textColor="#ffc4c6cf" android:id="@id/tv_status" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginTop="8.0dip" android:layout_marginBottom="4.0dip" android:text="点击刷新获取电脑进程列表" />
+    <TextView android:textColor="?attr/colorOnSurfaceVariant" android:id="@id/tv_status" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginTop="8.0dip" android:layout_marginBottom="4.0dip" android:text="点击刷新获取电脑进程列表" />
     <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="4.0dip">
-        <TextView android:textSize="13.0sp" android:textColor="#ffc4c6cf" android:gravity="center_vertical" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="排序:" android:layout_marginEnd="6.0dip" />
-        <Spinner android:id="@id/spinner_sort" android:background="@drawable/bg_card" android:layout_width="0.0dip" android:layout_height="36.0dip" android:popupBackground="#ff2e333b" android:layout_weight="1.0" />
+        <TextView android:textSize="13.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:gravity="center_vertical" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="排序:" android:layout_marginEnd="6.0dip" />
+        <Spinner android:id="@id/spinner_sort" android:backgroundTint="?attr/colorPrimary" android:layout_width="0.0dip" android:layout_height="36.0dip" android:popupBackground="?attr/colorSurface" android:layout_weight="1.0" />
     </LinearLayout>
-    <ListView android:id="@id/lv_processes" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_weight="1.0" />
+    <ListView android:id="@id/lv_processes" android:scrollbars="vertical" android:divider="?attr/colorOutlineVariant" android:dividerHeight="1.0dip" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_weight="1.0" />
 </LinearLayout>

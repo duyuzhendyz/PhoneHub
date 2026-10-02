@@ -360,7 +360,11 @@
     <item type="id" name="parentPanel" />
     <item type="id" name="parent_matrix" />
     <item type="id" name="pauseFileBtn" />
+    <item type="id" name="ph_frost_tag" />
     <item type="id" name="pcCpuText" />
+    <item type="id" name="pcMemText" />
+    <item type="id" name="pcUpText" />
+    <item type="id" name="pcDownText" />
     <item type="id" name="phoneCpuText" />
     <item type="id" name="pooling_container_listener_holder_tag" />
     <item type="id" name="portInput" />

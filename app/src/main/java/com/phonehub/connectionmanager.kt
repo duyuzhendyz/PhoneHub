@@ -188,7 +188,19 @@ object ConnectionManager {
     val currentChannel: StateFlow<ChannelType> = _currentChannel
 
     private val _phoneMemUsage = MutableStateFlow(0f)
+    /** 已废弃：按需求「停止获取手机运行内存」，不再采集/上报/展示。 */
     val phoneMemUsage: StateFlow<Float> = _phoneMemUsage
+
+    /** 电脑端状态（CPU / 内存 / 累计上传 / 累计下载），由电脑端 pc_status 消息驱动。 */
+    data class PcStatus(
+        val cpu: Float = 0f,
+        val mem: Float = 0f,
+        val netSent: Long = 0L,
+        val netRecv: Long = 0L,
+        val at: Long = 0L
+    )
+    private val _pcStatus = MutableStateFlow(PcStatus())
+    val pcStatus: StateFlow<PcStatus> = _pcStatus
 
     private val _connectionMessage = MutableStateFlow("未连接")
     val connectionMessage: StateFlow<String> = _connectionMessage
@@ -1176,6 +1188,16 @@ object ConnectionManager {
         val source = msg["source"]?.jsonPrimitive?.contentOrNull ?: ""
 
         when (action) {
+            "pc_status" -> {
+                // 电脑端状态：CPU / 内存 / 累计上传 / 累计下载。
+                // 手机端主页「电脑状态」四宫格消费 _pcStatus 这个流。
+                val cpu = data["cpu"]?.jsonPrimitive?.floatOrNull ?: 0f
+                val mem = data["memory"]?.jsonPrimitive?.floatOrNull ?: 0f
+                val sent = data["net_sent"]?.jsonPrimitive?.longOrNull ?: 0L
+                val recv = data["net_recv"]?.jsonPrimitive?.longOrNull ?: 0L
+                _pcStatus.value = PcStatus(cpu, mem, sent, recv, System.currentTimeMillis())
+                lastPcCpuAt = System.currentTimeMillis()
+            }
             "clipboard" -> {
                 if (source == "phone") {
                     Log.i(TAG, "忽略本机回环剪贴板")
@@ -2422,9 +2444,8 @@ object ConnectionManager {
             val temp = getBatteryTemperature(ctx)
             val net = getNetworkType(ctx)
             val storage = getStorageInfo()
-            val mem = getMemUsage()
-            _phoneMemUsage.value = mem
-            // 手机 CPU 采集与显示已整体移除（电脑端也不展示，避免无意义开销）
+            // 需求：停止获取手机运行内存 —— 连采集都不做（原来这里还调了一次 getMemUsage()，
+            // 值虽然没上报，但「获取」本身就该停掉）。手机 CPU 采集与显示也已整体移除。
 
             // 确保静音状态是最新的（根据当前音量）
             isMuted = (getCurrentMusicVolume() == 0)
@@ -2438,7 +2459,7 @@ object ConnectionManager {
                     put("network", net)
                     put("storage_total", storage.first)
                     put("storage_free", storage.second)
-                    put("memory_usage", mem)
+                    // 需求：不再上报手机运行内存给电脑端
                     put("device_model", android.os.Build.MODEL)
                     put("android_version", android.os.Build.VERSION.RELEASE)
                     put("volume", getCurrentMusicVolume())
@@ -2494,17 +2515,8 @@ object ConnectionManager {
         } catch (e: Exception) { Pair(0L, 0L) }
     }
 
-    /**
-     * 真正的内存使用率（堆 / max），原 getCpuUsage 实为内存，故改名 getMemUsage。
-     */
-    private fun getMemUsage(): Float {
-        return try {
-            val r = Runtime.getRuntime()
-            val used = (r.totalMemory() - r.freeMemory()).toFloat()
-            val total = r.maxMemory().toFloat()
-            (used / total * 100).coerceIn(0f, 100f)
-        } catch (e: Exception) { 0f }
-    }
+    // 需求：停止获取手机运行内存 —— getMemUsage() 已整体删除（连采集都不做）。
+    // 手机端主页「电脑状态」展示的是电脑端 CPU / 内存 / 上传 / 下载，与手机内存无关。
 
     // ============================== 剪贴板 ==============================
 

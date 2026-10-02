@@ -107,6 +107,7 @@ class ConnectionManager(QObject):
     WATCHDOG_INTERVAL = 5
     MEDIA_MONITOR_INTERVAL = 1
     STATUS_MONITOR_IDLE_THRESHOLD = 15
+    STATUS_PUSH_INTERVAL = 2.0      # 电脑状态推送给手机的间隔（秒）
     CLIPBOARD_MONITOR_INTERVAL = 0.5
     PC_STREAM_FPS_DELAY = 0.016
     VERIFY_SERVER_DELAY = 2
@@ -1633,10 +1634,26 @@ class ConnectionManager(QObject):
             pass
 
     def _status_monitor(self):
+        # 连接看护 + 周期性把电脑状态推给手机。
+        # 关键修复：send_phone_status() 之前全项目没有任何调用点，
+        # 所以手机端「电脑状态」四宫格永远是 "--"。这里挂上 2 秒一次的推送。
+        last_status_push = 0.0
         while self.is_running:
             if self.phone_connected and time.time() - self.last_phone_seen > self.STATUS_MONITOR_IDLE_THRESHOLD:
                 self._reconnect()
-            # 不再获取 CPU 占用（用户要求去掉双端 CPU 显示与采集）
+
+            now = time.time()
+            if self.phone_connected and now - last_status_push >= self.STATUS_PUSH_INTERVAL:
+                try:
+                    try:
+                        self._cached_cpu = psutil.cpu_percent(interval=None)
+                    except Exception:
+                        pass
+                    self.send_phone_status()
+                except Exception as e:
+                    logger.debug("推送电脑状态失败: %s", e)
+                last_status_push = now
+
             time.sleep(1)
 
     # def _report_to_paw(self):  # 【禁止删除】PAW IP 上报

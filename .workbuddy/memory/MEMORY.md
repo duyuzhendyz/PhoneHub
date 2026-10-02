@@ -35,3 +35,16 @@
   - **WebAudio 铁律：永不重建 AudioContext**（`index.html` 的 `ensureCtx` 删掉 rate 变化时 `new AudioContext` 那段）。一旦在「用户手势窗口之外」（定时器/轮询回调）重建，新 context 永久 suspended、`resume()` 唤不醒、`onaudioprocess` 不触发 → **静音且无法自恢复**（2026-09-25 `3647060` 踩坑：5s 防抖引入启动期 48k→24k 切换触发重建→静音）。格式变化只改 `cfg`+`scriptNode`，context 速率不匹配最多音高偏移、不会静音。
 - **Cloudflare 两端禁止自动获取公网地址，只能用户手填**。三份 `map.html` 同步后重编 APK。详细 Android/桌面坑见 daily logs（2026-09-1x.md）。
 - **隧道下每个服务端口都要「两处适配」**，漏一处就是「局域网能用、换 Cloudflare 就废」：①**电脑端 handler 必须兼容 `/<端口>` 前缀**（把 `/5678/api/x` 归一成 `/api/x`），否则代理没剥前缀时全部 404 —— `audio_web_player`（`/4598`）与 `livemap_server._norm_path`（`/5678`）都这么做；②**手机端地址按当前通道推导**（PAW → `<隧道根>/<端口>`，ADB → `127.0.0.1:<端口>`，WiFi → `<电脑IP>:<端口>`），别写死局域网 IP —— 见 `getPcAudioWebUrl` / `getLiveMapBaseUrl`。
+
+## 五、Android 主题/UI 硬规则（2026-10-02 定，反复踩）
+- **AppTheme = `Theme.Material3.Dark.NoActionBar`**，全局按钮规范 = `materialButtonStyle → Widget.PhoneHub.Button`（`backgroundTint=?attr/colorPrimary` + `textColor/iconTint=#FF000000`，浅底黑字）。
+- **M3 下 `<Button>` 会被 inflater 换成 MaterialButton，它用 `backgroundTint` 自绘背景**。所以：
+  - 动态 `Button(this)` 想改底色**必须用 `backgroundTintList`**，`setBackgroundColor()`/`setBackgroundResource()` 会被整片 tint 吃掉 → 表现为「所有按钮同一个浅蓝 + 浅底浅字看不清」。
+  - 已封装 `nativebuttonkt.kt` 的 **`Button.applySolidStyle(bgColor, textColor)`**（选中/未选中两态的小按钮用）；普通按钮用 `applyDarkTheme(primary=)`。
+  - 想在**叠加层**保留自己的半透明底色（如投屏全屏控件），要显式 `android:backgroundTint="@null"`。
+- **开关（Switch）不要写死 `thumbTint`/`trackTint`**：单一颜色会让开/关两态一样。AppTheme 的 `switchStyle` 已是 `Widget.Material3.CompoundButton.Switch`，**删掉覆盖**即可。
+- **弹窗一律 `MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Material3_MaterialAlertDialog)`**，别用 `android.app.AlertDialog.Builder`（走系统对话框主题，不跟 AppTheme）。
+- 下拉框：`android:backgroundTint="?attr/colorPrimary"` + `android:popupBackground="?attr/colorSurface"`；ListView 统一 `android:divider="?attr/colorOutlineVariant"`。
+- 图标统一线性矢量 `res/drawable/ic_ph_*.xml`，按 `tabIndex` 经 `funcIconRes()` 映射；**布局里不要留 emoji / 颜文字**。
+- **路线图 `map.html` 有两份要同步**：`app/src/main/assets/map.html`（App 内 `TrackViewActivity` 走 `file:///android_asset/`）与 `desktop/livemap/map.html`（手机浏览器开 `<电脑IP>:5678` 时走这份）。改完记得 cp 过去。
+- 本机 Bash 小坑：`md5sum` 会 SIGTERM（比对文件用 `stat -c%s` + `diff -q`）；`arp -a`/`ipconfig` 是 GBK，要 `iconv -f GBK -t UTF-8` 再 grep。

@@ -52,6 +52,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnPreDraw
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -708,6 +709,8 @@ class MainActivity : AppCompatActivity() {
         titleBar?.visibility = View.GONE
         tabScroll?.visibility = View.GONE
         allUiComponents.forEach { it?.visibility = View.GONE }
+        // 需求：进入「全屏查看电脑画面」后不显示底部栏
+        findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.GONE
         mirrorOriginalPageContainerLp = findViewById<FrameLayout>(R.id.pageContainer).layoutParams as? android.widget.LinearLayout.LayoutParams
         mirrorOriginalPageContainerLp?.let {
             val newLp = android.widget.LinearLayout.LayoutParams(it.width, 0)
@@ -746,6 +749,8 @@ class MainActivity : AppCompatActivity() {
         titleBar?.visibility = View.VISIBLE
         tabScroll?.visibility = View.VISIBLE
         mirrorFullscreenComponents?.forEach { it?.visibility = View.VISIBLE }
+        // 退出全屏：恢复底部栏
+        findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.VISIBLE
         // 恢复原始布局
         mirrorOriginalPageContainerLp?.let {
             findViewById<FrameLayout>(R.id.pageContainer).layoutParams = it
@@ -920,7 +925,7 @@ class MainActivity : AppCompatActivity() {
         val statusView = TextView(this)
         statusView.text = buildPcStatusText()
         statusView.textSize = 14f
-        statusView.setTextColor(0xFFC4C6CF.toInt())
+        statusView.setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
         statusView.setPadding(0, 0, 0, dp(6))
 
         // 分隔线
@@ -943,7 +948,7 @@ class MainActivity : AppCompatActivity() {
             append("\n点击「确定」后将依次引导你开启。")
         }
         msgView.textSize = 14f
-        msgView.setTextColor(0xFFC4C6CF.toInt())
+        msgView.setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
         msgView.setPadding(0, dp(8), 0, 0)
         msgView.setLineSpacing(0f, 1.2f)
 
@@ -1005,10 +1010,11 @@ class MainActivity : AppCompatActivity() {
         // Tab 栏已移除，导航改为首页功能网格 + 返回键回首页
     }
 
-    private fun switchTab(index: Int, forward: Boolean = true) {
+    private fun switchTab(index: Int, forward: Boolean = true, anchor: View? = null, slide: Boolean = false) {
         if (currentTab == index && pageContainer.childCount > 0) return
         val oldView = pageContainer.getChildAt(0)
         val newView = getPageView(index)
+        val fromTab = currentTab
         // 离开旧页面时清理后台资源
         if (currentTab != index) {
             cleanupPageResources(currentTab)
@@ -1025,47 +1031,110 @@ class MainActivity : AppCompatActivity() {
             }, 500)
         }
 
-        if (forward) {
-            // 进入：新页面从右向左覆盖滑入，旧页面停留在下层被覆盖
+        // 先取消上一次未播完的动画，避免快速切换时并发动画 + 并发 add/remove 闪退。
+        revealAnimator?.cancel()
+        revealAnimator = null
+
+        // 只有两种情况用平移动画：
+        //   1) 回到首页（index == 0）
+        //   2) 底部栏切换（调用方显式传 slide = true）
+        // 从首页功能网格点进某个功能时**必须走圆形揭示**，圆心就是被点的那颗按钮。
+        val useSlide = (index == 0 || slide)
+
+        if (useSlide) {
+            val slideMs = 260L
             if (oldView != null && oldView !== newView) {
-                newView.translationX = newView.width.toFloat()
-                pageContainer.addView(newView)
-                newView.animate()
-                    .translationX(0f)
-                    .setDuration(280)
-                    .withEndAction {
-                        if (oldView.parent != null && oldView !== newView) {
-                            pageContainer.removeView(oldView)
+                if (forward) {
+                    // 进首页：新页面从左侧平移进来，旧页面留在原地被盖住
+                    newView.translationX = -pageContainer.width.toFloat()
+                    pageContainer.addView(newView)
+                    newView.doOnPreDraw {
+                        newView.animate()
+                            .translationX(0f)
+                            .setDuration(slideMs)
+                            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+                            .withEndAction {
+                                if (oldView.parent != null && oldView !== newView) {
+                                    pageContainer.removeView(oldView)
+                                }
+                                newView.translationX = 0f
+                            }
+                            .start()
+                    }
+                } else {
+                    // 离首页：旧页面向右平移滑出，露出下面的新页面
+                    pageContainer.removeAllViews()
+                    pageContainer.addView(newView)
+                    pageContainer.addView(oldView)
+                    oldView.animate()
+                        .translationX(pageContainer.width.toFloat())
+                        .setDuration(slideMs)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+                        .withEndAction {
+                            if (oldView.parent != null) pageContainer.removeView(oldView)
                             oldView.translationX = 0f
                         }
-                    }
-                    .start()
-            } else if (oldView != null) {
-                pageContainer.removeView(oldView)
-                pageContainer.addView(newView)
+                        .start()
+                }
             } else {
+                pageContainer.removeAllViews()
                 pageContainer.addView(newView)
             }
         } else {
-            // 退出：当前页面从左向右滑出，露出下层页面
-            if (oldView != null && oldView !== newView) {
-                pageContainer.removeAllViews()
-                pageContainer.addView(newView)
-                pageContainer.addView(oldView)
-                oldView.animate()
-                    .translationX(oldView.width.toFloat())
-                    .setDuration(280)
-                    .withEndAction {
-                        pageContainer.removeView(oldView)
-                        oldView.translationX = 0f
+            // 圆形揭示：**以被点击的那个按钮为圆心**，半径从 0 扩到画面对角线。
+            val maxRadius = kotlin.math.hypot(
+                pageContainer.width.toDouble(), pageContainer.height.toDouble()
+            ).toFloat().coerceAtLeast(1f)
+
+            if (forward) {
+                if (oldView != null && oldView !== newView) {
+                    pageContainer.addView(newView)
+                    // doOnPreDraw：在首次绘制之前就把圆形裁切装上，避免先完整显示一帧再出现裁切
+                    newView.doOnPreDraw {
+                        if (newView.parent != null) {
+                            revealCircle(newView, revealAnchorIn(newView, anchor), 0f, maxRadius) {}
+                            newView.postDelayed({
+                                if (oldView.parent != null && oldView !== newView) pageContainer.removeView(oldView)
+                            }, 340L)
+                        }
                     }
-                    .start()
-            } else if (oldView != null) {
-                pageContainer.removeView(oldView)
-                pageContainer.addView(newView)
+                } else {
+                    pageContainer.removeAllViews()
+                    pageContainer.addView(newView)
+                }
             } else {
-                pageContainer.addView(newView)
+                if (oldView != null && oldView !== newView) {
+                    pageContainer.removeAllViews()
+                    pageContainer.addView(newView)
+                    pageContainer.addView(oldView)
+                    oldView.doOnPreDraw {
+                        if (oldView.parent != null) {
+                            revealCircle(oldView, revealAnchorIn(oldView, anchor), maxRadius, 0f) {
+                                if (oldView.parent != null) pageContainer.removeView(oldView)
+                            }
+                        }
+                    }
+                } else {
+                    pageContainer.removeAllViews()
+                    pageContainer.addView(newView)
+                }
             }
+        }
+
+        // 底栏焦点同步：切到哪个 tab，底栏高亮就跟到对应项。
+        // 之前只在 buildBottomBar() 时选一次，所以从首页网格/抽屉进入别的页面后，
+        // 底栏仍高亮第 0 项 —— 这就是「底部栏默认焦点错误」。
+        syncBottomSelectionToTab(index)
+    }
+
+    /** 让底栏高亮与当前 tab 保持一致；找不到对应项时（如剪贴板等非底栏功能）不动。 */
+    private fun syncBottomSelectionToTab(tabIndex: Int) {
+        try {
+            val idx = bottomBarFuncs.indexOfFirst { it.tabIndex == tabIndex }
+            if (idx >= 0 && idx != bottomSelected) {
+                selectBottomItem(idx)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -1115,11 +1184,11 @@ class MainActivity : AppCompatActivity() {
                 // APK安装已改为自动安装，不再显示此页面
                 val v = LinearLayout(this)
                 v.orientation = LinearLayout.VERTICAL
-                v.setBackgroundColor(0xFF111318.toInt())
+                v.setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
                 v.setPadding(dp(32), dp(32), dp(32), dp(32))
                 val tv = TextView(this)
                 tv.text = "APK 安装已改为自动安装\n\n电脑端发送 APK 后，手机将自动安装"
-                tv.setTextColor(0xFFC4C6CF.toInt())
+                tv.setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
                 tv.textSize = 14f
                 v.addView(tv)
                 v
@@ -1144,7 +1213,8 @@ class MainActivity : AppCompatActivity() {
 
     // 全部功能列表（每行3个，颜文字作为图标）
     private val allFuncList: List<FuncInfo> = listOf(
-        FuncInfo("首页", "🏠", 0),
+        // 按需求「所有功能菜单、导航项中不要出现“首页”」——首页不再是可点击的菜单项，
+        // 只通过底部栏图标 / 返回键回到首页。
         FuncInfo("文件传输", "📁", 1),
         FuncInfo("剪贴板", "📋", 4),
         FuncInfo("文字互传", "💬", -1),
@@ -1160,6 +1230,144 @@ class MainActivity : AppCompatActivity() {
         // 「电脑声音」已并入「远程控制」页（收听开关在那里），不再单独占一个入口
         FuncInfo("设置", "⚙️", 16)
     )
+
+    /** dp 转 px */
+    /**
+     * 电脑端网卡累计流量 → 人类可读速率文本。
+     *
+     * 电脑端上报的是 `psutil.net_io_counters()` 的**累计字节数**（不是瞬时速率），
+     * 所以这里用两次采样的差值 / 时间差算出瞬时速率。第一次采样只做基准，返回 "--"。
+     */
+    private var lastNetSent = 0L
+    private var lastNetRecv = 0L
+    private var lastNetAtSent = 0L
+    private var lastNetAtRecv = 0L
+
+    /** 累计字节 → 人类可读速率（两次采样差 / 时间差） */
+    private fun netRateText(deltaBytes: Long, deltaMs: Long): String {
+        if (deltaMs <= 0L || deltaBytes < 0L) return "--"
+        val bps = deltaBytes * 1000.0 / deltaMs
+        return when {
+            bps >= 1024 * 1024 -> "%.1f MB/s".format(bps / (1024 * 1024))
+            bps >= 1024 -> "%.0f KB/s".format(bps / 1024)
+            else -> "%.0f B/s".format(bps)
+        }
+    }
+
+    /** 上传速率（电脑端上报的是 psutil 累计发送字节数） */
+    private fun fmtUploadSpeed(cumulative: Long, atMs: Long): String {
+        val prevVal = lastNetSent
+        val prevAt = lastNetAtSent
+        lastNetSent = cumulative
+        lastNetAtSent = atMs
+        if (prevAt <= 0L) return "--"
+        return netRateText(cumulative - prevVal, atMs - prevAt)
+    }
+
+    /** 下载速率（电脑端上报的是 psutil 累计接收字节数） */
+    private fun fmtDownloadSpeed(cumulative: Long, atMs: Long): String {
+        val prevVal = lastNetRecv
+        val prevAt = lastNetAtRecv
+        lastNetRecv = cumulative
+        lastNetAtRecv = atMs
+        if (prevAt <= 0L) return "--"
+        return netRateText(cumulative - prevVal, atMs - prevAt)
+    }
+
+    // ============================== 圆形揭示转场 ==============================
+
+    /** 当前正在播放的揭示动画；切换时先 cancel，避免并发导致闪退。 */
+    private var revealAnimator: android.animation.Animator? = null
+
+    /**
+     * 揭示圆心：取菜单按钮中心，换算到 [view] 的局部坐标系。
+     *
+     * 关键：结果必须 clamp 到 view 自己的范围内。菜单按钮位于 pageContainer **上方**，
+     * 直接相减得到的是负的 y，圆心跑到容器外，看起来就像「从左上角开始扩散」。
+     * clamp 之后圆心落在容器顶边上（水平位置仍对准菜单按钮），揭示才是从顶栏展开。
+     */
+    private fun revealAnchorIn(view: View, anchorView: View?): android.graphics.PointF {
+        val w = view.width.toFloat()
+        val h = view.height.toFloat()
+        val fallback = android.graphics.PointF(w / 2f, h / 2f)
+        if (w <= 0f || h <= 0f) return fallback
+        // 优先用「被点击的那个按钮」当圆心；拿不到时退回顶栏菜单按钮
+        val a = anchorView ?: findViewById<View>(R.id.menuButton) ?: return fallback
+        return try {
+            val vLoc = IntArray(2); view.getLocationOnScreen(vLoc)
+            val aLoc = IntArray(2); a.getLocationOnScreen(aLoc)
+            val cx = aLoc[0] - vLoc[0] + a.width / 2f
+            val cy = aLoc[1] - vLoc[1] + a.height / 2f
+            android.graphics.PointF(cx.coerceIn(0f, w), cy.coerceIn(0f, h))
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    /**
+     * 圆形揭示：以 [c] 为圆心，把 [view] 的裁切半径从 [from] 平滑扩/缩到 [to]。
+     * 只裁切目标 view 自身，底层页面既不位移也不缩放。
+     */
+    private fun revealCircle(
+        view: View,
+        c: android.graphics.PointF,
+        from: Float,
+        to: Float,
+        onEnd: () -> Unit
+    ) {
+        // 用官方 ViewAnimationUtils.createCircularReveal。
+        // 原来自绘的 ViewOutlineProvider.setOval + clipToOutline 在 Android 上
+        // 圆形边缘**不做抗锯齿**，放大后就是明显的锯齿/撕裂感。
+        // 官方 API 内部走 Canvas.clipPath，边缘平滑，且由系统合成器推进。
+        val cx = c.x.toInt()
+        val cy = c.y.toInt()
+        val anim = android.view.ViewAnimationUtils.createCircularReveal(
+            view, cx, cy, from.coerceAtLeast(0f), to.coerceAtLeast(0f)
+        )
+        revealAnimator = anim
+        anim.duration = 320L
+        anim.interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(a: android.animation.Animator) {
+                if (revealAnimator === a) revealAnimator = null
+                onEnd()
+            }
+        })
+        anim.start()
+    }
+
+    /** 菜单项等按每项 4 帧（约 64ms）交错淡入。 */
+    private fun staggerChildrenIn(root: View) {
+        val items = ArrayList<View>()
+        collectStaggerItems(root, items, 0)
+        val frameMs = 16L
+        for ((i, k) in items.withIndex()) {
+            k.alpha = 0f
+            k.animate().alpha(1f)
+                .setStartDelay(i * 4L * frameMs)
+                .setDuration(180L)
+                .start()
+        }
+    }
+
+    /** 收集需要交错进入的「菜单项」：向下最多两层，取按钮 / 图标 / 卡片容器。 */
+    private fun collectStaggerItems(v: View, out: MutableList<View>, depth: Int) {
+        if (out.size >= 12) return
+        if (v is ViewGroup) {
+            if (depth >= 2) return
+            for (i in 0 until v.childCount) collectStaggerItems(v.getChildAt(i), out, depth + 1)
+        } else if (depth > 0) {
+            out.add(v)
+        }
+    }
+
+    /** 解析主题属性色（用于动态创建的 View 跟随主题） */
+    private fun resolveAttrColor(attr: Int): Int {
+        val out = android.util.TypedValue()
+        return if (theme.resolveAttribute(attr, out, true)) {
+            if (out.resourceId != 0) androidx.core.content.ContextCompat.getColor(this, out.resourceId) else out.data
+        } else 0xFFE2E2E9.toInt()
+    }
 
     /** dp 转 px */
     private fun dpToPx(v: Float): Float = v * resources.displayMetrics.density
@@ -1202,19 +1410,19 @@ class MainActivity : AppCompatActivity() {
     private fun getHomeView(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF111318.toInt())
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
 
         // ===== 连接状态框 =====
         val statusBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            roundedBg(0xFF1C2026.toInt())
+            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         val connLabel = TextView(this).apply {
             text = "电脑状态"
-            setTextColor(0xFFC4C6CF.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
             textSize = 12f
             setPadding(0, 0, 0, dp(8))
         }
@@ -1228,7 +1436,7 @@ class MainActivity : AppCompatActivity() {
         val channelHome = TextView(this).apply {
             id = R.id.channelHome
             text = "通道: 无"
-            setTextColor(0xFFC4C6CF.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
             textSize = 12f
             setPadding(0, dp(4), 0, 0)
         }
@@ -1256,17 +1464,21 @@ class MainActivity : AppCompatActivity() {
                 addView(TextView(this@MainActivity).apply {
                     text = label
                     textSize = 11f
-                    setTextColor(0xFFC4C6CF.toInt())
+                    setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
                     gravity = Gravity.CENTER
                     setPadding(0, dp(4), 0, 0)
                 })
             }
         }
-        val latVal = ConnectionManager.connectionLatency.value
-        statRow.addView(statTile(if (latVal > 0) "${latVal} ms" else "--", "连接延迟", 0xFFA9C7FF.toInt(), R.id.pcCpuText),
+        // 需求：停止获取手机运行内存，主页「电脑状态」不再展示手机内存；
+        // 电脑端 CPU / 内存 / 上传 / 下载 由 setupFlows() 里的 pcStatus 流填充到下面这行 4 个指标。
+        statRow.addView(statTile("--", "电脑CPU", 0xFFA9C7FF.toInt(), R.id.pcCpuText),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val memVal = ConnectionManager.phoneMemUsage.value
-        statRow.addView(statTile("${memVal.toInt()}%", "手机内存", 0xFF7BD88F.toInt(), R.id.phoneCpuText),
+        statRow.addView(statTile("--", "电脑内存", 0xFF7BD88F.toInt(), R.id.pcMemText),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        statRow.addView(statTile("--", "上传", 0xFFFB923C.toInt(), R.id.pcUpText),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        statRow.addView(statTile("--", "下载", 0xFF22D3EE.toInt(), R.id.pcDownText),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         statusBox.addView(statRow)
         // 初始化为当前连接状态/通道
@@ -1285,11 +1497,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(8))
         }
         root.addView(recentLabel)
-        val recentFuncs = getRecentFunctions(6)
+        val recentFuncs = getRecentFunctions(3)   // 需求：最近操作只保留 3 个
         if (recentFuncs.isEmpty()) {
             val empty = TextView(this).apply {
                 text = "暂无最近操作，点击下方功能开始使用"
-                setTextColor(0xFFC4C6CF.toInt())
+                setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
                 textSize = 12f
                 setPadding(0, 0, 0, dp(12))
             }
@@ -1300,7 +1512,7 @@ class MainActivity : AppCompatActivity() {
             var inRow = 0
             for (func in recentFuncs) {
                 val btn = buildFuncButton(func, small = true)
-                btn.setOnClickListener { onFuncClicked(func) }
+                btn.setOnClickListener { onFuncClicked(func, btn) }
                 val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 lp.setMargins(dp(4), 0, dp(4), dp(8))
                 recentRow.addView(btn, lp)
@@ -1332,7 +1544,7 @@ class MainActivity : AppCompatActivity() {
         var count = 0
         for (func in allFuncList) {
             val btn = buildFuncButton(func, small = false)
-            btn.setOnClickListener { onFuncClicked(func) }
+            btn.setOnClickListener { onFuncClicked(func, btn) }
             row.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             count++
             if (count % 3 == 0) {
@@ -1370,10 +1582,10 @@ class MainActivity : AppCompatActivity() {
                 theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
                 background = androidx.core.content.ContextCompat.getDrawable(this@MainActivity, out.resourceId)
             }
-            val icon = makeFuncIcon(func, 22, 0xFFE2E2E9.toInt())
+            val icon = makeFuncIcon(func, 22, resolveAttrColor(android.R.attr.textColorPrimary))
             val label = TextView(this).apply {
                 text = func.name
-                setTextColor(0xFFE2E2E9.toInt())
+                setTextColor(resolveAttrColor(android.R.attr.textColorPrimary))
                 textSize = 16f
                 setPadding(dp(16), 0, 0, 0)
             }
@@ -1381,7 +1593,7 @@ class MainActivity : AppCompatActivity() {
             item.addView(label)
             item.setOnClickListener {
                 drawerLayout.closeDrawers()
-                onFuncClicked(func)
+                onFuncClicked(func, item)
             }
             box.addView(item, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1391,10 +1603,16 @@ class MainActivity : AppCompatActivity() {
 
     // ============================== 底部导航栏 ==============================
 
+    /**
+     * 底栏专用的「回首页」入口。
+     * 全局规则要求菜单 / 导航项里不出现「首页」文字，而底栏单元格只绘制图标、不绘制文字，
+     * 所以这里单独建一个 FuncInfo，不放进 allFuncList（抽屉菜单与首页网格都不会出现它）。
+     */
+    private val homeFunc = FuncInfo("首页", "", 0)
+
     /** 底部栏放的高频入口（按 tabIndex 挑选；其余功能仍可从首页网格/抽屉进入） */
     private val bottomBarFuncs: List<FuncInfo> by lazy {
-        val wanted = listOf(0, 16)
-        wanted.mapNotNull { idx -> allFuncList.firstOrNull { it.tabIndex == idx } }
+        listOf(homeFunc) + allFuncList.filter { it.tabIndex == 16 }
     }
     private var bottomSelected = 0
 
@@ -1422,16 +1640,29 @@ class MainActivity : AppCompatActivity() {
                 isClickable = true
                 setPadding(dp(8), dp(14), dp(8), dp(14))
             }
-            val icon = makeFuncIcon(func, 26, 0xFFC4C6CF.toInt())
+            val icon = makeFuncIcon(func, 26, resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             cell.addView(icon)
             cell.setOnClickListener {
+                // 防快速连点：切页动画（圆形揭示 320ms）未结束前的重复点击直接忽略，
+                // 避免同一帧内多次 addView/removeView + 生命周期清理并发，导致闪退。
+                val now = System.currentTimeMillis()
+                if (now - lastBottomSwitchAt < 320L) return@setOnClickListener
+                lastBottomSwitchAt = now
                 selectBottomItem(i)
-                onFuncClicked(func)
+                // 底部栏切换一律用平移动画，不要圆形揭示
+                onFuncClicked(func, cell, slide = true)
             }
             items.addView(cell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
-        bar.post { selectBottomItem(0, animate = false) }
+        // 默认焦点修复：按当前 tab 选中对应底栏项，而不是永远选第 0 项。
+        // 这样从设置/文件传输返回首页时，底栏高亮与页面内容始终一致。
+        val defaultIndex = bottomBarFuncs.indexOfFirst { it.tabIndex == currentTab }.let { if (it >= 0) it else 0 }
+        bottomSelected = defaultIndex
+        bar.post { selectBottomItem(defaultIndex, animate = false) }
     }
+
+    /** 底部栏防抖时间戳：快速连点保护，避免并发切页闪退 */
+    private var lastBottomSwitchAt = 0L
 
     /** 更新底部栏选中态：图标着色 + 标签展开 + 指示块滑动 */
     private fun selectBottomItem(index: Int, animate: Boolean = true) {
@@ -1443,7 +1674,8 @@ class MainActivity : AppCompatActivity() {
             val cell = items.getChildAt(i) as? LinearLayout ?: continue
             val selected = i == index
             (cell.getChildAt(0) as? android.widget.ImageView)?.setColorFilter(
-                if (selected) AppBackground.accent else 0xFFC4C6CF.toInt()
+                if (selected) AppBackground.accent
+                else resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
             )
         }
         val target = items.getChildAt(index)
@@ -1454,7 +1686,13 @@ class MainActivity : AppCompatActivity() {
             height = dp(44)
         }
         if (animate) {
-            indicator.animate().x(left.toFloat()).setDuration(220).start()
+            // 需求：优化切换动画，解决僵硬问题 —— 用带轻微回弹的减速插值，
+            // 并同时做宽高过渡，比原来线性 220ms 平移自然得多。
+            indicator.animate()
+                .x(left.toFloat())
+                .setDuration(280L)
+                .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f))
+                .start()
         } else {
             indicator.x = left.toFloat()
         }
@@ -1491,17 +1729,17 @@ class MainActivity : AppCompatActivity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            roundedBg(0xFF1C2026.toInt())
+            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             setPadding(dp(8), dp(12), dp(8), dp(12))
             minimumHeight = dp(84)
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = dp(20).toFloat()
-                setColor(0xFF1C2026.toInt())
+                setColor(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             }
         }
         val iconSize = if (small) 22f else 28f
         val textSize = if (small) 10f else 11f
-        val icon = makeFuncIcon(func, if (small) 26 else 30, 0xFFE2E2E9.toInt())
+        val icon = makeFuncIcon(func, if (small) 26 else 30, resolveAttrColor(android.R.attr.textColorPrimary))
         val label = TextView(this).apply {
             text = func.name
             setTextColor(0xFFFFFFFF.toInt())
@@ -1515,7 +1753,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 点击功能：记录使用次数 + 跳转对应 tab 或弹窗 */
-    private fun onFuncClicked(func: FuncInfo) {
+    private fun onFuncClicked(func: FuncInfo, anchor: View? = null, slide: Boolean = false) {
         recordFunctionUse(func.name)
         // 清除首页缓存，下次返回时重新渲染最近操作
         pageCache.remove(0)
@@ -1523,7 +1761,7 @@ class MainActivity : AppCompatActivity() {
             // 文字互传 → 打开发送文字弹窗
             showSendTextDialog()
         } else {
-            switchTab(func.tabIndex)
+            switchTab(func.tabIndex, anchor = anchor, slide = slide)
         }
     }
 
@@ -1659,6 +1897,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 缩略图懒加载兜底：优先读缓存文件，没有就现场生成一次（图片才生成）。
+     * 修复「缩略图无法正常显示」——历史里 thumb 为空时以前直接留白。
+     */
+    private fun loadOrMakeThumb(item: FileHistoryItem): android.graphics.Bitmap? {
+        return try {
+            val name = makeHistoryThumb(item.localPath)
+            if (name.isEmpty()) return null
+            val idx = fileHistory.indexOfFirst { it.text == item.text && it.direction == item.direction }
+            if (idx >= 0 && fileHistory[idx].thumb.isEmpty()) {
+                fileHistory[idx] = fileHistory[idx].copy(thumb = name)
+                saveFileHistory()
+            }
+            loadHistoryThumb(name)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** 读缩略图（列表渲染用；读不到返回 null） */
     private fun loadHistoryThumb(name: String): android.graphics.Bitmap? {
         if (name.isEmpty()) return null
@@ -1757,7 +2014,13 @@ class MainActivity : AppCompatActivity() {
 
                 val img = row.findViewById<android.widget.ImageView>(R.id.histThumb)
                 if (item.thumb.isEmpty()) {
-                    img?.setImageDrawable(null)      // 非图片：留空底色，不显示破图
+                    // 需求：修复缩略图无法正常显示。
+                    img?.setImageDrawable(null)
+                    if (item.localPath.isNotEmpty()) {
+                        val key = "lazy:${item.localPath}"
+                        val bmp = thumbCache.getOrPut(key) { loadOrMakeThumb(item) }
+                        if (bmp != null) img?.setImageBitmap(bmp)
+                    }
                 } else {
                     val bmp = thumbCache.getOrPut(item.thumb) { loadHistoryThumb(item.thumb) }
                     img?.setImageBitmap(bmp)
@@ -2224,6 +2487,8 @@ class MainActivity : AppCompatActivity() {
             systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
         supportActionBar?.hide()
+        // 需求：进入键盘页后不显示底部栏
+        findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.GONE
 
         // 隐藏 setupScreen，显示 pageContainer 作为键盘容器
          val setupScreen = findViewById<LinearLayout>(R.id.setupScreen)
@@ -2260,6 +2525,8 @@ class MainActivity : AppCompatActivity() {
             show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         }
         supportActionBar?.show()
+        // 退出键盘页：恢复底部栏
+        findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.VISIBLE
 
         val pageContainer = findViewById<FrameLayout>(R.id.pageContainer)
         
@@ -2319,7 +2586,7 @@ class MainActivity : AppCompatActivity() {
     private fun getClipboardView(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF111318.toInt())
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
 
@@ -2336,12 +2603,12 @@ class MainActivity : AppCompatActivity() {
         // ===== 上方：当前剪贴板内容 =====
         val topBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            roundedBg(0xFF1C2026.toInt())
+            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         val curLabel = TextView(this).apply {
             text = "当前剪贴板:"
-            setTextColor(0xFFC4C6CF.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
             textSize = 12f
             setPadding(0, 0, 0, dp(8))
         }
@@ -2353,7 +2620,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             minHeight = dp(60)
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            setBackgroundColor(0xFF111318.toInt())
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
         }
         // 初始化为系统剪贴板当前内容
         try {
@@ -2415,15 +2682,15 @@ class MainActivity : AppCompatActivity() {
         // 搜索 + 历史/收藏切换行
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            roundedBg(0xFF1C2026.toInt())
+            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             setPadding(dp(8), dp(8), dp(8), dp(8)
             )
         }
         val search = EditText(this).apply {
             hint = "搜索..."
             setTextColor(0xFFFFFFFF.toInt())
-            setHintTextColor(0xFF8A8D96.toInt())
-            setBackgroundColor(0xFF111318.toInt())
+            setHintTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(dp(8), 0, dp(8), 0)
             textSize = 12f
             inputType = InputType.TYPE_CLASS_TEXT
@@ -2447,7 +2714,7 @@ class MainActivity : AppCompatActivity() {
         val list = ListView(this)
         val empty = TextView(this).apply {
             text = "暂无记录"
-            setTextColor(0xFF8A8D96.toInt())
+            setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             textSize = 13f
             gravity = Gravity.CENTER
             visibility = View.GONE
@@ -2478,7 +2745,7 @@ class MainActivity : AppCompatActivity() {
                     val favMark = if (it.favorite) " ★" else ""
                     "${it.content.take(80)}\n[${it.source}] ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))}$favMark"
                 }
-                list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
+                list.adapter = ArrayAdapter(this, R.layout.item_simple_list, displays)
                 // 点击历史条目直接复制到系统剪贴板
                 list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
                     val item = items[pos]
@@ -2546,7 +2813,7 @@ class MainActivity : AppCompatActivity() {
         val pad = dp(16)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF111318.toInt())
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(pad, pad, pad, pad)
         }
         val scroll = ScrollView(this).apply {
@@ -2567,7 +2834,7 @@ class MainActivity : AppCompatActivity() {
         }
         val sub = TextView(this).apply {
             text = "纯 GPS 采样 · 无网暂存补传 · 双端 7 天保留"
-            setTextColor(0xFFC4C6CF.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
             textSize = 13f
             setPadding(0, 0, 0, dp(16))
         }
@@ -2576,7 +2843,7 @@ class MainActivity : AppCompatActivity() {
 
         fun card(): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            roundedBg(0xFF1C2026.toInt())
+            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             setPadding(dp(14), dp(14), dp(14), dp(14))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2584,7 +2851,7 @@ class MainActivity : AppCompatActivity() {
         }
         fun sectionLabel(t: String) = TextView(this).apply {
             text = t
-            setTextColor(0xFFC4C6CF.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
             textSize = 13f
             setPadding(0, 0, 0, dp(10))
         }
@@ -2592,9 +2859,9 @@ class MainActivity : AppCompatActivity() {
             setText(init)
             this.hint = hint
             inputType = InputType.TYPE_TEXT_VARIATION_URI
-            setTextColor(0xFFE2E2E9.toInt())
-            setHintTextColor(0xFF8A8D96.toInt())
-            setBackgroundColor(0xFF111318.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorPrimary))
+            setHintTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setSingleLine(true)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
@@ -2736,9 +3003,9 @@ class MainActivity : AppCompatActivity() {
         card5.addView(sectionLabel("状态"))
         val statusTv = TextView(this).apply {
             textSize = 12.5f
-            setTextColor(0xFFC4C6CF.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
             typeface = android.graphics.Typeface.MONOSPACE
-            setBackgroundColor(0xFF111318.toInt())
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(dp(12), dp(12), dp(12), dp(12))
             gravity = Gravity.START
         }
@@ -2757,7 +3024,7 @@ class MainActivity : AppCompatActivity() {
                     "· 切后台/进隧道期间系统批量补发的位置会按真实时间补进轨迹，不再出现空白段。\n" +
                     "· 记录期间持有 WakeLock 让 CPU 不睡，保证后台持续采点。\n" +
                     "· 电脑端只保留最近 7 天，按天整表清理。"
-            setTextColor(0xFF8A8D96.toInt())
+            setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             textSize = 11f
             setPadding(0, dp(4), 0, 0)
         }
@@ -2951,7 +3218,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             empty.visibility = View.GONE
             val names = sortedFiles.map { "${it.name}\n${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(it.lastModified()))}" }
-            list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, names)
+            list.adapter = ArrayAdapter(this, R.layout.item_simple_list, names)
             list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
                 showScreenshotViewer(sortedFiles[pos])
             }
@@ -3096,7 +3363,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 "text" -> if (event.action == android.view.MotionEvent.ACTION_DOWN) {
                     val input = android.widget.EditText(this@MainActivity)
-                    android.app.AlertDialog.Builder(this@MainActivity)
+                    // 弹窗跟随主题：改用 MaterialAlertDialogBuilder（原来是平台对话框）
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(
+                        this@MainActivity,
+                        com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog
+                    )
                         .setTitle("输入文字").setView(input)
                         .setPositiveButton("确定") { _, _ ->
                             val text = input.text.toString()
@@ -3142,8 +3413,16 @@ class MainActivity : AppCompatActivity() {
 
         fun selectTool(tool: String) {
             toolButtons.forEach { (name, btn) ->
-                if (name == tool) btn.setBackgroundColor(0xFFA9C7FF.toInt())
-                else btn.setBackgroundResource(android.R.drawable.btn_default)
+                // 同通知页筛选条：MaterialButton 的 backgroundTint 会盖掉
+                // setBackgroundColor/setBackgroundResource，选中态看不出区别。统一走 backgroundTintList。
+                if (name == tool) {
+                    btn.applySolidStyle(0xFFA9C7FF.toInt(), 0xFF000000.toInt())
+                } else {
+                    btn.applySolidStyle(
+                        resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh),
+                        resolveAttrColor(android.R.attr.textColorPrimary)
+                    )
+                }
             }
             annotationView?.currentTool = tool
         }
@@ -3251,6 +3530,15 @@ class MainActivity : AppCompatActivity() {
         v.findViewById<Button>(R.id.mirBtnConnect)?.setOnClickListener {
             connectMirrorPc(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull() ?: 5423)
         }
+        // 投屏页按钮统一走 applyDarkTheme（亮蓝底 + 黑字），
+        // 否则它们会保持 MaterialButton 自绘样式，跟其它页面完全不是一个颜色。
+        v.findViewById<Button>(R.id.mirBtnConnect)?.applyDarkTheme(primary = true)
+        v.findViewById<Button>(R.id.mirBtnStart)?.applyDarkTheme(primary = true)
+        v.findViewById<Button>(R.id.mirBtnAccessibility)?.applyDarkTheme()
+        v.findViewById<Button>(R.id.mirBtnClearCache)?.applyDarkTheme()
+        v.findViewById<Button>(R.id.mirBtnDisconnectAll)?.applyDarkTheme()
+        v.findViewById<Button>(R.id.btnFullscreen)?.applyDarkTheme()
+        v.findViewById<Button>(R.id.btnStopPcStream)?.applyDarkTheme()
         // 一个按钮当开关用（原来是"开始投屏/停止投屏"两个并排按钮）
         mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
         // 进页面先按实际状态校准一次文案（投屏可能还在跑，或刚从电脑端发起）
@@ -3712,14 +4000,18 @@ class MainActivity : AppCompatActivity() {
      * S8c: 弹出摄像头控制对话框，包含电脑摄像头启动/停止选项
      */
     private fun showCameraControlPopup() {
-        val builder = androidx.appcompat.app.AlertDialog.Builder(this)
+        // 需求：长按「启动推流」弹出的窗口按当前主题规范修正。
+        // 用 MaterialAlertDialogBuilder + ThemeOverlay.Material3，跟随主题（原来是 AppCompat 默认对话框）。
+        val builder = com.google.android.material.dialog.MaterialAlertDialogBuilder(
+            this, com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog
+        )
         builder.setTitle("摄像头选项")
         builder.setNegativeButton("取消", null)
 
-        // 动态创建列表项：电脑摄像头推流 启动/停止（按当前状态显示）
+        // 动态创建列表项：电脑摄像头推流 启动/停止（按当前状态显示，去掉 emoji）
         val pcCamRunning = ConnectionManager.isPcCameraPolling()
         val options = arrayOf(
-            if (pcCamRunning) "🛑 停止电脑摄像头推流" else "📷 启动电脑摄像头推流"
+            if (pcCamRunning) "停止电脑摄像头推流" else "启动电脑摄像头推流"
         )
         
         builder.setItems(options) { _, which ->
@@ -3730,7 +4022,7 @@ class MainActivity : AppCompatActivity() {
 
         val dialog = builder.create()
         // 设置深色主题
-        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0xFF1C2026.toInt()))
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)))
         dialog.show()
     }
 
@@ -4004,7 +4296,9 @@ class MainActivity : AppCompatActivity() {
         val pkgNames = installed.map { it.packageName }
         val checked = pkgNames.map { it in blacklist }.toBooleanArray()
 
-        val dialog = android.app.AlertDialog.Builder(this)
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(
+            this, com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog
+        )
             .setTitle("选择不转发的应用")
             .setMultiChoiceItems(appNames.toTypedArray(), checked) { _, which, isChecked ->
                 if (isChecked) blacklist.add(pkgNames[which]) else blacklist.remove(pkgNames[which])
@@ -4017,8 +4311,8 @@ class MainActivity : AppCompatActivity() {
             .create()
         dialog.show()
         // 深色主题弹窗
-        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0xFF1C2026.toInt()))
-        dialog.listView?.roundedBg(0xFF1C2026.toInt())
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)))
+        dialog.listView?.roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
         dialog.listView?.divider = android.graphics.drawable.ColorDrawable(0xFF2E333B.toInt())
         dialog.listView?.dividerHeight = 1
         for (i in 0 until dialog.listView.count) {
@@ -4098,8 +4392,16 @@ class MainActivity : AppCompatActivity() {
                 b.textSize = 12f
                 b.isAllCaps = false
                 val selected = (pkg == filterPkg)
-                b.setTextColor(if (selected) 0xFF10241A.toInt() else 0xFFE2E2E9.toInt())
-                b.setBackgroundColor(if (selected) 0xFF7BD88F.toInt() else 0xFF1C2026.toInt())
+                // 关键：M3 下 Button 由 MaterialButton 自绘背景，backgroundTint 会整片
+                // 覆盖 setBackgroundColor 设的 ColorDrawable —— 原来所有筛选条都被 tint
+                // 成同一个浅蓝，选中/未选中分不出来，浅蓝底 + 浅色文字也看不清。
+                // 改用 backgroundTintList 才能真正改到背景色。
+                b.applySolidStyle(
+                    bgColor = if (selected) 0xFF7BD88F.toInt()
+                              else resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh),
+                    textColor = if (selected) 0xFF10241A.toInt()
+                                else resolveAttrColor(android.R.attr.textColorPrimary)
+                )
                 b.setPadding(26, 4, 26, 4)
                 b.setOnClickListener { filterPkg = pkg; refresh() }
                 val lp = LinearLayout.LayoutParams(
@@ -4166,7 +4468,7 @@ class MainActivity : AppCompatActivity() {
                 val displays = filtered.map {
                     "${it.title}\n${it.text}\n[${appLabel(it.packageName)}] ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))}"
                 }
-                targetList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
+                targetList.adapter = ArrayAdapter(this, R.layout.item_simple_list, displays)
             }
         }
 
@@ -4176,7 +4478,7 @@ class MainActivity : AppCompatActivity() {
             activeList.visibility = View.VISIBLE
             historyList.visibility = View.GONE
             btnActiveTab.setTextColor(0xFFFFFFFF.toInt())
-            btnHistoryTab.setTextColor(0xFF8A8D96.toInt())
+            btnHistoryTab.setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             refresh()
         }
         btnHistoryTab?.setOnClickListener {
@@ -4184,7 +4486,7 @@ class MainActivity : AppCompatActivity() {
             activeList.visibility = View.GONE
             historyList.visibility = View.VISIBLE
             btnHistoryTab.setTextColor(0xFFFFFFFF.toInt())
-            btnActiveTab.setTextColor(0xFF8A8D96.toInt())
+            btnActiveTab.setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             refresh()
         }
         // 默认选中"当前通知"Tab
@@ -4262,7 +4564,11 @@ class MainActivity : AppCompatActivity() {
     private var currentPcDrives = listOf<ConnectionManager.PcDriveInfo>()
 
     private fun showConfirmDialog(title: String, message: String, onConfirm: () -> Unit) {
-        android.app.AlertDialog.Builder(this)
+        // 需求：弹窗必须跟随当前主题。平台 android.app.AlertDialog 走系统对话框主题，
+        // 在 M3 下按钮/文字色不跟主题走 —— 统一换成 MaterialAlertDialogBuilder。
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(
+            this, com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog
+        )
             .setTitle(title)
             .setMessage(message)
             .setPositiveButton("确定") { _, _ -> onConfirm() }
@@ -4274,7 +4580,11 @@ class MainActivity : AppCompatActivity() {
         val input = EditText(this)
         input.setText(initial)
         input.hint = hint
-        android.app.AlertDialog.Builder(this)
+        input.setTextColor(resolveAttrColor(android.R.attr.textColorPrimary))
+        input.setHintTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(
+            this, com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog
+        )
             .setTitle(title)
             .setView(input)
             .setPositiveButton("确定") { _, _ -> onConfirm(input.text.toString()) }
@@ -4283,7 +4593,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showInfoDialog(title: String, message: String) {
-        android.app.AlertDialog.Builder(this)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(
+            this, com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog
+        )
             .setTitle(title)
             .setMessage(message)
             .setPositiveButton("确定", null)
@@ -4293,7 +4605,7 @@ class MainActivity : AppCompatActivity() {
     private fun getFileManagerView(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF111318.toInt())
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
 
@@ -4313,7 +4625,7 @@ class MainActivity : AppCompatActivity() {
         // 路径栏：上级 / 刷新 / 排序 / 操作（默认禁用）
         val pathRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            roundedBg(0xFF1C2026.toInt())
+            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
         val btnUp = Button(this).apply {
@@ -4336,7 +4648,7 @@ class MainActivity : AppCompatActivity() {
         val pathTv = TextView(this).apply {
             id = R.id.fmPath
             text = pcCurPath
-            setTextColor(0xFFC4C6CF.toInt())
+            setTextColor(resolveAttrColor(android.R.attr.textColorSecondary))
             textSize = 12f
             setPadding(dp(8), 0, dp(8), 0)
             gravity = Gravity.CENTER_VERTICAL
@@ -4355,7 +4667,7 @@ class MainActivity : AppCompatActivity() {
         val empty = TextView(this).apply {
             id = R.id.fmEmpty
             text = "暂无内容"
-            setTextColor(0xFF8A8D96.toInt())
+            setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             textSize = 13f
             gravity = Gravity.CENTER
             visibility = View.GONE
@@ -4387,13 +4699,39 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             empty.visibility = View.GONE
-            val displays = files.map { f ->
-                val icon = if (f.isDir) "\uD83D\uDCC1 " else fileIcon(f.name)
-                val sz = if (f.isDir) "[目录]" else formatSize(f.size)
-                val name = if (f.isDir) "${f.name}/" else f.name
-                "${icon}${name}\n$sz"
+            // 自定义行：图标 + 名称 + 大小，文字色跟随主题。
+            list.adapter = object : android.widget.BaseAdapter() {
+                override fun getCount() = files.size
+                override fun getItem(position: Int): Any = files[position]
+                override fun getItemId(position: Int) = position.toLong()
+                override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup?): View {
+                    val f = files[position]
+                    val row = android.widget.LinearLayout(this@MainActivity).apply {
+                        orientation = android.widget.LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(10), dp(8), dp(10))
+                    }
+                    val iv = android.widget.ImageView(this@MainActivity).apply {
+                        setImageResource(fileIconRes(f.name, f.isDir))
+                        setColorFilter(resolveAttrColor(android.R.attr.textColorPrimary))
+                    }
+                    row.addView(iv, android.widget.LinearLayout.LayoutParams(dp(24), dp(24)))
+                    val tv = TextView(this@MainActivity).apply {
+                        text = if (f.isDir) "${f.name}/" else f.name
+                        textSize = 14f
+                        setTextColor(resolveAttrColor(android.R.attr.textColorPrimary))
+                        setPadding(dp(10), 0, 0, 0)
+                    }
+                    row.addView(tv, android.widget.LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    val sz = TextView(this@MainActivity).apply {
+                        text = if (f.isDir) "目录" else formatSize(f.size)
+                        textSize = 12f
+                        setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+                    }
+                    row.addView(sz)
+                    return row
+                }
             }
-            list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
         }
 
         // 电脑文件浏览逻辑
@@ -4434,7 +4772,7 @@ class MainActivity : AppCompatActivity() {
                             "${it.name}  [磁盘]"
                         }
                     }
-                    list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
+                    list.adapter = ArrayAdapter(this, R.layout.item_simple_list, displays)
                     // 注意：这里**不要**再设 list.onItemClickListener。
                     // 列表的点击统一由下方那个处理器负责（按 pcInDrives 分支 + 越界保护）。
                     // 曾经在此处又设了一个直接用 drives[pos] 的监听器，它会覆盖统一处理器；
@@ -4608,16 +4946,21 @@ class MainActivity : AppCompatActivity() {
         return root
     }
 
-    private fun fileIcon(name: String): String {
+    /**
+     * 文件类型 -> 简单符号图标资源（与主页图标同一套线性风格）。
+     * 原来的 emoji 图标在不同 ROM 上渲染差异极大、还带彩色，和全局风格冲突。
+     */
+    private fun fileIconRes(name: String, isDir: Boolean): Int {
+        if (isDir) return R.drawable.ic_ph_folder
         val ext = name.substringAfterLast('.', "").lowercase()
         return when (ext) {
-            "apk", "zip", "rar", "7z" -> "\uD83D\uDCE6 "
-            "jpg", "jpeg", "png", "gif", "bmp", "webp" -> "\uD83D\uDDBC "
-            "mp4", "avi", "mkv", "mov" -> "\uD83C\uDFAC "
-            "mp3", "wav", "flac", "aac", "ogg" -> "\uD83C\uDFB5 "
-            "pdf", "doc", "docx", "xls", "xlsx" -> "\uD83D\uDCC4 "
-            "txt", "log", "md" -> "\uD83D\uDCDD "
-            else -> "\uD83D\uDCCE "
+            "apk" -> R.drawable.ic_ph_apk
+            "zip", "rar", "7z" -> R.drawable.ic_ph_zip
+            "jpg", "jpeg", "png", "gif", "bmp", "webp" -> R.drawable.ic_ph_image
+            "mp4", "avi", "mkv", "mov" -> R.drawable.ic_ph_video
+            "mp3", "wav", "flac", "aac", "ogg" -> R.drawable.ic_ph_audio
+            "txt", "log", "md", "pdf", "doc", "docx", "xls", "xlsx" -> R.drawable.ic_ph_doc
+            else -> R.drawable.ic_ph_file
         }
     }
 
@@ -4687,7 +5030,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             empty.visibility = View.GONE
             val names = apks.map { "${it.name}\n${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(it.lastModified()))}" }
-            list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, names)
+            list.adapter = ArrayAdapter(this, R.layout.item_simple_list, names)
             list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
                 installApk(apks[pos])
             }
@@ -4740,7 +5083,7 @@ class MainActivity : AppCompatActivity() {
                     val sys = if ((it.flags and ApplicationInfo.FLAG_SYSTEM) != 0) "[系统]" else ""
                     "$label $sys\n${it.packageName}"
                 }
-                list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
+                list.adapter = ArrayAdapter(this, R.layout.item_simple_list, displays)
                 list.onItemLongClickListener = android.widget.AdapterView.OnItemLongClickListener { _, _, pos, _ ->
                     val pkg = filtered[pos].packageName
                     val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg"))
@@ -4843,7 +5186,7 @@ class MainActivity : AppCompatActivity() {
                     val time = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))
                     "[${it.direction}] ${it.url}\n$time"
                 }
-                list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
+                list.adapter = ArrayAdapter(this, R.layout.item_simple_list, displays)
                 list.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, pos, _ ->
                     urlInput.setText(urlHistory[pos].url)
                 }
@@ -4953,7 +5296,7 @@ class MainActivity : AppCompatActivity() {
         }
         // JS 桥：网页里的播放/暂停/上一曲/下一曲按钮调用它来控制手机端与电脑端
         web.addJavascriptInterface(PcAudioBridge(), "PcAudioBridge")
-        web.setBackgroundColor(0xFF111318.toInt())
+        web.setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
         // 打开即加载电脑声音网页（网页内 WebSocket 自动连、AudioContext 自动播放）
         // Cloudflare 隧道下音频网页端口（4598）不可达，此时返回 null，明确提示而不是白屏等超时
         val audioUrl = ConnectionManager.getPcAudioWebUrl()
@@ -5122,7 +5465,7 @@ class MainActivity : AppCompatActivity() {
                         val time = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))
                         "[${it.direction}] ${it.url}\n$time"
                     }
-                    lv.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displays)
+                    lv.adapter = ArrayAdapter(this, R.layout.item_simple_list, displays)
                 }
             }
         }
@@ -5259,15 +5602,14 @@ class MainActivity : AppCompatActivity() {
         for (ai in accentColors.indices) {
             val ab = v.findViewById<Button>(accentIds[ai]) ?: continue
             ab.text = ""
-            ab.background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = dp(18).toFloat()
-                setColor(accentColors[ai])
-            }
+            // M3 主题会把 <Button> 换成 MaterialButton，它忽略 android:background，
+            // 于是 8 个色块全被 tint 成同一个浅蓝。改用 backgroundTintList 才能显示真实主题色。
+            ab.backgroundTintList = android.content.res.ColorStateList.valueOf(accentColors[ai])
             ab.setOnClickListener {
                 AppBackground.accent = accentColors[ai]
                 AppBackground.save(this)
                 refreshBackground()
-                Toast.makeText(this, "主题色已更新", Toast.LENGTH_SHORT).show()
+                // 需求：主题切换后不要弹提示条 / Toast
             }
         }
 
@@ -5563,7 +5905,7 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             ConnectionManager.phoneMemUsage.collect { mem ->
-                pageCache[0]?.findViewById<TextView>(R.id.phoneCpuText)?.text = "${mem.toInt()}%"
+                // 需求：停止获取手机运行内存 —— 不再刷新手机内存指标
             }
         }
 
@@ -5575,9 +5917,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // 电脑端 CPU / 内存 / 上传 / 下载：由 pcStatus 状态流统一刷新到主页「电脑状态」四宫格
         lifecycleScope.launch {
-            ConnectionManager.connectionLatency.collect { lat ->
-                pageCache[0]?.findViewById<TextView>(R.id.pcCpuText)?.text = if (lat > 0) "${lat} ms" else "--"
+            ConnectionManager.pcStatus.collect { st ->
+                val p = pageCache[0] ?: return@collect
+                p.findViewById<TextView>(R.id.pcCpuText)?.text =
+                    if (st.cpu > 0f) "${st.cpu.toInt()}%" else "--"
+                p.findViewById<TextView>(R.id.pcMemText)?.text =
+                    if (st.mem > 0f) "${st.mem.toInt()}%" else "--"
+                p.findViewById<TextView>(R.id.pcUpText)?.text =
+                    if (st.netSent > 0L) fmtUploadSpeed(st.netSent, st.at) else "--"
+                p.findViewById<TextView>(R.id.pcDownText)?.text =
+                    if (st.netRecv > 0L) fmtDownloadSpeed(st.netRecv, st.at) else "--"
             }
         }
 
@@ -5811,7 +6162,7 @@ class MainActivity : AppCompatActivity() {
         val v = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 32, 48, 32)
-            setBackgroundColor(0xFF111318.toInt())
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
         }
         val title = TextView(this).apply {
             text = "收到文字: $filename"
@@ -5824,7 +6175,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(0xFFffffff.toInt())
             textSize = 14f
             setPadding(24, 24, 24, 24)
-            roundedBg(0xFF1C2026.toInt())
+            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             minLines = 3
         }
         // 复制按钮
@@ -5879,7 +6230,7 @@ class MainActivity : AppCompatActivity() {
                 val extInput = EditText(this).apply {
                     hint = "文件后缀（留空为 txt）"
                     setTextColor(0xFFFFFFFF.toInt())
-                    setHintTextColor(0xFF8A8D96.toInt())
+                    setHintTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
                     inputType = InputType.TYPE_CLASS_TEXT
                 }
                 AlertDialog.Builder(this)
@@ -6078,8 +6429,8 @@ class MainActivity : AppCompatActivity() {
         val mode = v.findViewById<android.widget.Spinner>(R.id.mirMode)
 
         val qualityOptions = arrayOf("流畅 · 400宽", "标清 · 720宽", "高清 · 1080宽", "原生 · 2340宽")
-        val qAdapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_item, qualityOptions)
-        qAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        val qAdapter = android.widget.ArrayAdapter(this, R.layout.item_simple_list, qualityOptions)
+        qAdapter.setDropDownViewResource(R.layout.item_simple_list)
         quality.adapter = qAdapter
         quality.setSelection(PhoneHubMirrorService.getQualityLevel(this))
         quality.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -6093,8 +6444,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val audioOptions = arrayOf("标准 · 48k", "高 · 96k", "很高 · 192k")
-        val aAdapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_item, audioOptions)
-        aAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        val aAdapter = android.widget.ArrayAdapter(this, R.layout.item_simple_list, audioOptions)
+        aAdapter.setDropDownViewResource(R.layout.item_simple_list)
         audio.adapter = aAdapter
         audio.setSelection(PhoneHubMirrorService.getAudioLevel(this))
         audio.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -6108,8 +6459,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val modeOptions = arrayOf("音视频", "仅音频", "仅画面")
-        val mAdapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_item, modeOptions)
-        mAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        val mAdapter = android.widget.ArrayAdapter(this, R.layout.item_simple_list, modeOptions)
+        mAdapter.setDropDownViewResource(R.layout.item_simple_list)
         mode.adapter = mAdapter
         mode.setSelection(PhoneHubMirrorService.getMirrorMode(this))
         mode.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {

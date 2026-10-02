@@ -12,7 +12,7 @@
         android:id="@+id/histThumb"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:background="#2a2a2a"
+        android:background="?attr/colorSurfaceVariant"
         android:scaleType="centerCrop"
         android:contentDescription="缩略图" />
 
@@ -29,7 +29,7 @@
             android:layout_height="wrap_content"
             android:ellipsize="middle"
             android:maxLines="1"
-            android:textColor="#e6e6e6"
+            android:textColor="?attr/colorOnSurface"
             android:textSize="14sp" />
 
         <TextView
@@ -39,7 +39,7 @@
             android:layout_marginTop="2dp"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textColor="#8a8a8a"
+            android:textColor="?attr/colorOnSurfaceVariant"
             android:textSize="12sp" />
     </LinearLayout>
 

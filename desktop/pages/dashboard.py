@@ -155,7 +155,8 @@ class DashboardPage(QWidget):
         sg.setSpacing(4); sg.setContentsMargins(8, 8, 8, 8)
         sg.setColumnStretch(0, 1); sg.setColumnStretch(1, 1)
         self.pc_mem_stat = StatProgressBar("电脑内存"); sg.addWidget(self.pc_mem_stat, 0, 0)
-        self.phone_mem_stat = StatProgressBar("手机内存"); sg.addWidget(self.phone_mem_stat, 0, 1)
+        # 需求：停止获取手机运行内存，电脑端不再展示「手机内存」
+        self.pc_net_stat = StatProgressBar("电脑网络"); sg.addWidget(self.pc_net_stat, 0, 1)
         self.pc_disk_stat = StatProgressBar("电脑磁盘"); sg.addWidget(self.pc_disk_stat, 1, 0)
         self.phone_disk_stat = StatProgressBar("手机磁盘"); sg.addWidget(self.phone_disk_stat, 1, 1)
         self.phone_battery_stat = StatProgressBar("手机电量"); sg.addWidget(self.phone_battery_stat, 2, 0)
@@ -203,7 +204,7 @@ class DashboardPage(QWidget):
             self.channel_label.setText("无")
             # 仅在状态变化时重置手机数据，避免闪烁
             if self._last_connected:
-                for w in (self.phone_mem_stat, self.phone_disk_stat, self.phone_battery_stat):
+                for w in (self.phone_disk_stat, self.phone_battery_stat):
                     w.setValue(0)
                 self.phone_temp_stat.value_label.setText("--")
                 self.phone_temp_stat.progress.setValue(0)

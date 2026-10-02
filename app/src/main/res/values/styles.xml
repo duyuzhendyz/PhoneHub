@@ -27,6 +27,9 @@
         <item name="android:windowExitAnimation">@anim/mtrl_bottom_sheet_slide_out</item>
     </style>
     <style name="AppTheme" parent="@style/Theme.Material3.Dark.NoActionBar">
+        <!-- 全局按钮规范：浅色底 + 黑色文字。
+             这样任何没显式设 style 的 <Button> 都不会再出现「浅底浅字看不清」。 -->
+        <item name="materialButtonStyle">@style/Widget.PhoneHub.Button</item>
         <item name="android:colorBackground">#ff111318</item>
         <item name="android:textColorPrimary">#ffe2e2e9</item>
         <item name="android:textColorSecondary">#ffc4c6cf</item>

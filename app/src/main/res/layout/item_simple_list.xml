@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PhoneHub 通用列表行：文字色跟随主题，替代 android.R.layout.simple_list_item_1
+     （系统布局的文字色不随主题走，深/浅切换后会变成浅底浅字看不清） -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:minHeight="48dp"
+    android:gravity="center_vertical"
+    android:paddingHorizontal="14dp"
+    android:paddingVertical="10dp"
+    android:textColor="?attr/colorOnSurface"
+    android:textSize="14sp" />
