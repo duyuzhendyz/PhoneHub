@@ -16,9 +16,9 @@
             android:layout_height="wrap_content"
             android:text="媒体控制"
             android:textColor="?attr/colorOnSurface"
-            android:textSize="16sp"
+            android:textSize="20sp"
             android:textStyle="bold"
-            android:layout_marginBottom="4dp" />
+            android:layout_marginBottom="8dp" />
 
         <!-- 当前播放信息（封面大图在上，信息在下） -->
         <LinearLayout

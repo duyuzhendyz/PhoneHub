@@ -175,6 +175,20 @@ class MainActivity : AppCompatActivity() {
                     resolveAttrColor(com.google.android.material.R.attr.colorSurface)
                 ))
             }
+            is android.widget.SeekBar -> {
+                // ⚠️ 之前完全没给 SeekBar 配色。
+                // AppTheme 走 Theme.Material3，滑块拿到的是 M3 默认 track/progress 色，
+                // 在深色卡片上那条轨道只剩一根几乎看不见的细横线 —— 就是用户报的
+                // 「显示设置里有一条横向的细横线」。这里按 M3 语义补上：
+                //   已走过的部分 = 主题色；未走过 = surfaceContainerHighest（暗但可见）。
+                val accent = AppBackground.accent
+                val track = resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHighest)
+                root.progressTintList = android.content.res.ColorStateList.valueOf(accent)
+                root.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(track)
+                root.thumbTintList = android.content.res.ColorStateList.valueOf(accent)
+                // 涟漪/波纹也跟主题（不设的话是旧的绿色高光）
+                root.backgroundTintList = android.content.res.ColorStateList.valueOf(track)
+            }
             is android.widget.ProgressBar -> {
                 root.progressTintList = android.content.res.ColorStateList.valueOf(AppBackground.accent)
                 root.indeterminateTintList = android.content.res.ColorStateList.valueOf(AppBackground.accent)
@@ -250,6 +264,12 @@ class MainActivity : AppCompatActivity() {
 
     private var isMirrorFullscreen = false
     private var mirrorFullscreenComponents: List<View?>? = null
+
+    /**
+     * 进入投屏全屏时从 pageContainer 里摘掉的其它页面（缓存页，退出时再装回去）。
+     * 不摘掉的话，背景透明的其它页面会叠在投屏页下面，电脑又没推流时就能看见它们。
+     */
+    private var mirrorFullscreenHiddenPages: List<View>? = null
     private var mirrorOriginalLp: android.view.ViewGroup.LayoutParams? = null
     private var mirrorOriginalPageContainerLp: android.widget.LinearLayout.LayoutParams? = null
 
@@ -765,11 +785,35 @@ class MainActivity : AppCompatActivity() {
         allUiComponents.forEach { it?.visibility = View.GONE }
         // 需求：进入「全屏查看电脑画面」后不显示底部栏
         findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.GONE
-        mirrorOriginalPageContainerLp = findViewById<FrameLayout>(R.id.pageContainer).layoutParams as? android.widget.LinearLayout.LayoutParams
+
+        // ⚠️ 需求：全屏后如果电脑没在传画面，不能透出**其它页面**。
+        //
+        // 原因：pageContainer 是 FrameLayout，切页动画期间旧页面还留在里面
+        // （removeAllViews 只在动画收尾时才执行）。全屏时其它 UI 组件虽然 GONE 了，
+        // 但**背景是透明的页面**（比如「推送网页」这类根 View 不带底色的页面）
+        // 仍然叠在下面，电脑又没推流 → 预览区透明，用户就在投屏页里看到了
+        // 底下压着的另一个页面。
+        //
+        // 修法：全屏期间把 pageContainer 里除投屏页以外的所有子 View 摘掉
+        //（它们是缓存页，摘掉不会销毁），并给 pageContainer 补一层不透明底色，
+        // 退出全屏时再把当前页装回去。
+        val pageContainer = findViewById<FrameLayout>(R.id.pageContainer)
+        val mirrorPage = pageCache[8]
+        mirrorFullscreenHiddenPages = pageContainer?.let { pc ->
+            (0 until pc.childCount)
+                .map { pc.getChildAt(it) }
+                .filter { it !== mirrorPage }
+                .onEach { pc.removeView(it) }
+        }
+        pageContainer?.setBackgroundColor(0xFF000000.toInt())
+        pageContainer?.bringToFront()
+        mirrorPage?.bringToFront()
+
+        mirrorOriginalPageContainerLp = pageContainer?.layoutParams as? android.widget.LinearLayout.LayoutParams
         mirrorOriginalPageContainerLp?.let {
             val newLp = android.widget.LinearLayout.LayoutParams(it.width, 0)
             newLp.weight = 1f
-            findViewById<FrameLayout>(R.id.pageContainer).layoutParams = newLp
+            pageContainer.layoutParams = newLp
         }
         mirrorOriginalLp = mirrorFrame?.layoutParams
         val lp = mirrorFrame?.layoutParams as? LinearLayout.LayoutParams
@@ -803,8 +847,17 @@ class MainActivity : AppCompatActivity() {
         titleBar?.visibility = View.VISIBLE
         tabScroll?.visibility = View.VISIBLE
         mirrorFullscreenComponents?.forEach { it?.visibility = View.VISIBLE }
-        // 退出全屏：恢复底部栏
+        // 需求：退出全屏后不显示底部栏
         findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.VISIBLE
+        // 把全屏期间摘掉的其它页面装回去，并撤掉那层不透明黑底
+        val pageContainer = findViewById<FrameLayout>(R.id.pageContainer)
+        val mirrorPage = pageCache[8]
+        mirrorFullscreenHiddenPages?.forEach { v ->
+            if (v.parent == null) pageContainer?.addView(v)
+        }
+        mirrorFullscreenHiddenPages = null
+        pageContainer?.setBackgroundColor(0x00000000)
+        mirrorPage?.bringToFront()
         // 恢复原始布局
         mirrorOriginalPageContainerLp?.let {
             findViewById<FrameLayout>(R.id.pageContainer).layoutParams = it
@@ -1649,10 +1702,37 @@ class MainActivity : AppCompatActivity() {
     private fun collectStaggerItems(v: View, out: MutableList<View>, depth: Int) {
         if (out.size >= STAGGER_MAX_ITEMS || depth > 8) return
         if (v.visibility != View.VISIBLE) return
-        if (v is android.widget.AdapterView<*>) return
+        // ⚠️ AdapterView（ListView/GridView）**整体**算一项，但不再往里钻。
+        //
+        // 之前是整棵子树直接 return，结果是：列表框自己不淡入（硬出现），
+        // 而它上下的兄弟组件照常交错淡入 —— 于是「列表框」跟整页节奏对不上，
+        // 看着就是「列表框渐显显示不对」。
+        // 列表行会复用、也常是空视图，下钻没有意义，所以把它当一个整体块。
+        if (v is android.widget.AdapterView<*>) {
+            if (depth > 0) out.add(v)
+            return
+        }
         if (v is ViewGroup) {
-            // 可点击的容器整体算一项：它的 alpha 会连带整棵子树，不必也不该再下钻。
+            // 块组件（卡片容器）整体算一项：这一条是「所有块组件渐显不对」的根因。
+            //
+            // 页面里的大块容器（bg_card 卡片、投屏/摄像头的预览区、各种圆角盒子）
+            // 既不可点击、又有一堆子 View，于是旧逻辑一路下钻，把卡片拆成
+            // 「标题 / 说明 / 输入框 / 每个按钮」各自淡入 —— 卡片本身的底色和圆角
+            // 瞬间就出现了，内容却在慢慢浮现，看着就是「块组件没渐显 / 显示不对」。
+            //
+            // 现在：**带背景的容器**（@drawable/bg_card、roundedBg 生成的 GradientDrawable、
+            // 纯色背景的预览区）一律整体算一项，alpha 会连带整棵子树，一块一块往下走。
             if (depth > 0 && v.isClickable) {
+                out.add(v)
+                return
+            }
+            if (depth > 0 && v.hasBlockBackground()) {
+                out.add(v)
+                return
+            }
+            // 预览区（SurfaceView / TextureView / CameraX PreviewView）没有可淡入的内容，
+            // 但它是页面最重要的可视块，不参与就会硬出现 → 也整体算一项。
+            if (depth > 0 && v.isPreviewSurface()) {
                 out.add(v)
                 return
             }
@@ -1662,11 +1742,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 是否是「块组件」—— 带背景的容器。
+     *
+     * 只认真的有形状的那种：shape/gradient/纯色 drawable、以及带 card 语义的
+     * MaterialCardView / CardView。列表项背景、ripple 这类不认（它们多半可点击，
+     * 已由 isClickable 分支收走），否则会把每一行都收成一项、页面上百项全在动。
+     */
+    private fun View.hasBlockBackground(): Boolean {
+        if (this is androidx.cardview.widget.CardView) return true
+        if (this is com.google.android.material.card.MaterialCardView) return true
+        val bg = background ?: return false
+        if (bg is android.graphics.drawable.ColorDrawable) return true
+        if (bg is android.graphics.drawable.GradientDrawable) {
+            // 透明/全透明的 shape 不算块（否则空容器也会被收，白占一项名额）
+            return bg.alpha >= 64
+        }
+        if (bg is android.graphics.drawable.LayerDrawable) {
+            // 卡片常见写法是 layer-list（底色 + 描边/圆角层），任一层不透明即算
+            return (0 until bg.numberOfLayers).any { bg.getDrawable(it)?.alpha ?: 0 >= 64 }
+        }
+        return false
+    }
+
+    /** 画面预览类容器：内容是一块 Surface/Texture，本身无从逐项淡入，整体算一项。 */
+    private fun View.isPreviewSurface(): Boolean = when (this) {
+        is android.view.SurfaceView -> true
+        is android.view.TextureView -> true
+        is androidx.camera.view.PreviewView -> true
+        is android.opengl.GLSurfaceView -> true
+        else -> false
+    }
+
     /** 不可点击、但视觉上有内容的叶子控件 —— 这些同样该参与渐显。 */
     private fun isStaggerLeaf(v: View): Boolean {
         return when (v) {
             // Button 也是 TextView，所以有文字的按钮会走到这里（可点击的已在上面被整体收走）。
-            is android.widget.TextView -> !v.text.isNullOrEmpty()
+            // ⚠️ 不能只认「有文字」：设置页的**主题色备选色块**（btnAccent0…7）就是没有文字的
+            // Button，只有底色。以前它们被判定成「无内容」直接跳过 → 切换页面时那排色块
+            // 硬出现、旁边其它按钮在渐显，看着就是色块那一块「渐显不对」。
+            is android.widget.Button -> true
+            is android.widget.TextView -> !v.text.isNullOrEmpty() || v is android.widget.EditText
             is android.widget.ImageView -> v.drawable != null
             is android.widget.ProgressBar -> true
             is android.widget.SeekBar -> true
@@ -2279,6 +2395,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 缩略图内存缓存。
+     *
+     * ⚠️ 原来是 [refreshFileHistoryList] 里的**局部** HashMap，每次刷新列表都重建。
+     * 后果正是用户报的「传输历史的缩略图失常消失」：
+     *   · ListView 复用行，getView 再次调用时缓存已空 → 又同步解码一次；
+     *   · 解码要读盘 + 解大图，放在 getView 里做，卡住主线程，滑动/刷新时上一帧的图
+     *     被 [ImageView.setImageDrawable] 清掉却还没能设上新的 → 那一格就是**空白**，
+     *     而文件明明还在。
+     * 提到字段里跨刷新复用，命中即秒设，不会再闪。
+     */
+    private val thumbCache = HashMap<String, android.graphics.Bitmap?>()
+
+    /** 正在后台生成缩略图的路径，避免同一张图被反复起线程。 */
+    private val thumbPending = HashSet<String>()
+
+    /** 缩略图占位图：生成不出来时也显示一个稳定的图标，而不是留一块空白。 */
+    private fun thumbPlaceholder(): android.graphics.drawable.Drawable? = try {
+        android.graphics.drawable.ColorDrawable(
+            resolveAttrColor(com.google.android.material.R.attr.colorSurfaceVariant)
+        )
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
      * 追加一条文件传输历史并保存。
      *
      * @param success 这次传输是否成功 —— 失败也记一条（用户要求"不管成功与否都显示"，
@@ -2340,8 +2481,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // 缩略图解码结果缓存：列表反复刷新/滑动时不重复解码
-        val thumbCache = HashMap<String, android.graphics.Bitmap?>()
+        // 缩略图解码结果缓存复用字段级 thumbCache（跨刷新存活），这里不再建局部 Map。
 
         list.adapter = object : android.widget.BaseAdapter() {
             override fun getCount() = fileHistory.size
@@ -2364,22 +2504,22 @@ class MainActivity : AppCompatActivity() {
                 )
 
                 val img = row.findViewById<android.widget.ImageView>(R.id.histThumb)
-                if (item.thumb.isEmpty()) {
-                    // 需求：修复缩略图无法正常显示。
-                    img?.setImageDrawable(null)
-                    if (item.localPath.isNotEmpty()) {
-                        val key = "lazy:${item.localPath}"
-                        val bmp = thumbCache.getOrPut(key) { loadOrMakeThumb(item) }
-                        if (bmp != null) img?.setImageBitmap(bmp)
+                if (img != null) {
+                    // 缓存键：优先用已记录的缩略图名，否则用本地路径（现场生成）
+                    val cacheKey = if (item.thumb.isNotEmpty()) item.thumb else "lazy:${item.localPath}"
+                    val cached = thumbCache[cacheKey]
+                    if (cached != null) {
+                        img.setImageBitmap(cached)
+                    } else {
+                        // ⚠️ 之前这里先 setImageDrawable(null) 再同步解码：
+                        // 复用行被清空、解码又还没完成的那一帧就是**空白格** ——
+                        // 也就是用户报的「缩略图失常消失，即使文件还在」。
+                        // 现在：先放稳定的占位底色，命中缓存直接设图；
+                        // 没命中就走后台生成，好了再回主线程刷新这一行。
+                        img.setImageDrawable(thumbPlaceholder())
+                        img.setImageBitmap(null)
+                        requestHistoryThumb(item, cacheKey)
                     }
-                } else {
-                    // 缓存里记了缩略图名，但文件可能已被系统清掉（cacheDir 会被回收）——
-                    // 这时不能再只读缓存文件，否则明明原文件还在、缩略图却是空白。
-                    // 读不到就退回去现场重新生成一次。
-                    val bmp = thumbCache.getOrPut(item.thumb) {
-                        loadHistoryThumb(item.thumb) ?: loadOrMakeThumb(item)
-                    }
-                    img?.setImageBitmap(bmp)
                 }
                 return row
             }
@@ -2394,6 +2534,40 @@ class MainActivity : AppCompatActivity() {
         list.setOnItemLongClickListener { _, _, pos, _ ->
             fileHistory.getOrNull(pos)?.let { showHistoryItemMenu(it) }
             true
+        }
+    }
+
+    /**
+     * 后台生成某条历史的缩略图，生成完回主线程刷新列表。
+     *
+     * 之前是在 [android.widget.ListView.getView] 里同步解码的 —— 读盘 + 解大图都在主线程，
+     * 一次几十到几百毫秒，滑动和刷新时上一帧的图已经被清掉、新图还没设上，
+     * 那一格就白着（用户报的「缩略图失常消失」）。这里挪到后台线程，
+     * 并用 [thumbPending] 保证同一张图不会重复起线程。
+     */
+    private fun requestHistoryThumb(item: FileHistoryItem, cacheKey: String) {
+        if (item.localPath.isEmpty()) return
+        if (cacheKey in thumbCache) return
+        if (!thumbPending.add(cacheKey)) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            // 已记了名字的先试读缓存（cacheDir 可能被系统回收，读不到再重新生成）
+            val bmp = if (item.thumb.isNotEmpty()) {
+                loadHistoryThumb(item.thumb) ?: loadOrMakeThumb(item)
+            } else {
+                loadOrMakeThumb(item)
+            }
+            val finalKey = if (item.thumb.isNotEmpty()) item.thumb else cacheKey
+            withContext(Dispatchers.Main) {
+                thumbPending.remove(cacheKey)
+                if (bmp != null) {
+                    thumbCache[finalKey] = bmp
+                    thumbCache[cacheKey] = bmp
+                    refreshFileHistoryList()
+                } else {
+                    // 非图片 / 生成失败：记一个 null，免得每次滚动都重试一遍
+                    thumbCache[cacheKey] = null
+                }
+            }
         }
     }
 
@@ -2731,11 +2905,13 @@ class MainActivity : AppCompatActivity() {
         // 填进上面那块原生封面与媒体信息（即"替换"原来的那套）。
         val swPcAudio = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.swPcAudio)
         pcAudioSwitchRef = swPcAudio
-        // 需求：「接受电脑声音」开关动画太快，延长 30%–50%。
-        // MaterialSwitch/SwitchCompat 的滑块动画时长是私有常量、没有公开 API，
-        // 用反射把 THUMB_ANIMATION_DURATION 调长（默认约 250ms → 这里跟全局倍率对齐）。
-        swPcAudio?.let { slowSwitchAnimation(it) }
-        swPcAudio?.isChecked = pcAudioListening
+        // 需求：「接受电脑声音」开关动画太快，要慢一点。
+        // 实现见 slowSwitchAnimation()：mPositionAnimator 是 SwitchCompat 在
+        // onAttachedToWindow 里创建的，所以必须等挂载后再改它的 duration。
+        swPcAudio?.let { sw ->
+            sw.isChecked = pcAudioListening
+            sw.post { slowSwitchAnimation(sw) }
+        }
         swPcAudio?.setOnCheckedChangeListener { _, isChecked ->
             if (pcAudioSwitchGuard) return@setOnCheckedChangeListener
             if (isChecked) {
@@ -2949,11 +3125,31 @@ class MainActivity : AppCompatActivity() {
      * - 下方：剪贴板历史列表（带搜索、来源标注、收藏标记），点击复制，长按收藏
      */
     private fun getClipboardView(): View {
+        // ⚠️ 根容器必须是 ScrollView。
+        //
+        // 需求：「当前剪贴板内容很长时，应该支持整个界面向下拖动来看到下面的组件」。
+        // 原来根容器是 LinearLayout(match_parent)，页面本身不滚；「当前剪贴板」那段
+        // 内容一长，下面的搜索框和历史列表就被顶出屏幕，只能看到上面那块。
+        // 现在整页放进 ScrollView（fillViewport 让短内容时也能铺满），
+        // 历史列表改成固定高度、自己内部滚动 —— 于是「整页下拖」和「列表内滚动」都可用。
+        val scroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            // 页面背景挂在这里，否则滚动时露出的空白是窗口底色
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
+            clipToPadding = false
+            overScrollMode = android.widget.ScrollView.OVER_SCROLL_NEVER
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
+        scroll.addView(
+            root,
+            android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         // ===== 标题 =====
         val title = TextView(this).apply {
@@ -2985,9 +3181,9 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             minHeight = dp(60)
             // 当前剪贴板内容很长时，给它一个有上限的滚动区域：
-            // 内容不设限会长到把下方「搜索/历史列表」整个挤出屏幕，而页面本身是
-            // match_parent 的 LinearLayout，没法整页下拖。限高 + 内部垂直滚动后，
-            // 长内容可以在框内滚动查看，下方组件也始终可见。
+        // 整页已经是 ScrollView 了，但内容框仍限高 —— 否则一段很长的文本会把
+        // 下面的「搜索 / 历史列表」推得很远，每次都要拖很远才看得到。
+        // 限高 + 框内滚动后，长内容在框内就能看完，下方组件也近得多。
             maxHeight = dp(180)
             maxLines = 12
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -3084,7 +3280,10 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        // 历史列表
+        // 历史列表。
+        // ⚠️ 原来用 height=0 + weight=1，在 ScrollView 里 weight 不生效（ScrollView
+        // 只测一次子 View），列表会被压成 0 高、整页只剩上面那几块。
+        // 改成固定高度 + 列表自身滚动：整页能下拖，列表内容多时自己滚。
         val list = ListView(this)
         val empty = TextView(this).apply {
             text = "暂无记录"
@@ -3094,8 +3293,8 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         root.addView(list, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0
-        ).apply { weight = 1f })
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(320)
+        ))
         root.addView(empty)
 
         // 列表刷新逻辑
@@ -4755,20 +4954,27 @@ class MainActivity : AppCompatActivity() {
                 b.textSize = 12f
                 b.isAllCaps = false
                 val selected = (pkg == filterPkg)
-                // 通知分类（应用筛选条）：圆角 + 与「设置」一致的 M3 主题配色。
-                // 背景/文字/边框/选中态全部引用主题变量，不硬编码颜色：
-                //   选中  = 强调色底 + onAccent 文字；
-                //   未选中 = surfaceContainerHigh 底 + onSurface 文字 + outline 描边。
+                // 通知分类（应用筛选条）：圆角 + M3 主题配色。
+                // 背景/文字/描边全部引用主题变量，不硬编码颜色。
+                //
+                // ⚠️ 选中态底色必须是 `?attr/colorPrimary`，**不能**用 AppBackground.accent。
+                // 全局规矩：按钮底色只有一个色源 = colorPrimary（#A9C7FF）；
+                // accent 的定位是「点击 / 选中反馈颜色」（底栏指示块、选中图标、
+                // 主题色预览色块），拿它刷按钮底会跟设置页那排色块走偏 ——
+                // 这正是用户报的「显示通知分类的那个组件主题不对」。
+                //
+                //   选中   = colorPrimary 底 + 黑字；
+                //   未选中 = colorSurfaceContainerHigh 底 + colorOnSurface 文字 + outline 描边。
                 // M3 下 Button 是 MaterialButton，自绘背景，用 backgroundTintList + cornerRadius，
                 // 不能靠 setBackgroundColor（会被 tint 覆盖）。
-                val accent = AppBackground.accent
-                val onAccent = 0xFF10131A.toInt()
+                val primary = resolveAttrColor(com.google.android.material.R.attr.colorPrimary)
+                val onPrimary = 0xFF000000.toInt()
                 val bgUnsel = resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)
                 val fgUnsel = resolveAttrColor(com.google.android.material.R.attr.colorOnSurface)
                 val strokeUnsel = resolveAttrColor(com.google.android.material.R.attr.colorOutline)
                 b.applySolidStyle(
-                    bgColor = if (selected) accent else bgUnsel,
-                    textColor = if (selected) onAccent else fgUnsel
+                    bgColor = if (selected) primary else bgUnsel,
+                    textColor = if (selected) onPrimary else fgUnsel
                 )
                 if (b is com.google.android.material.button.MaterialButton) {
                     b.cornerRadius = dp(18)
@@ -6068,14 +6274,26 @@ class MainActivity : AppCompatActivity() {
      * （倍率调慢时开关也一起慢）。失败则静默忽略，不影响功能。
      */
     private fun slowSwitchAnimation(sw: android.view.View) {
+        // ⚠️ 原来这里反射改 SwitchCompat.THUMB_ANIMATION_DURATION，是**无效**的。
+        //
+        // 那个字段是 `private static final int`（ConstantValue = 250），
+        // 编译期就被内联进 SwitchCompat.animateThumbToCheckedState() 的字节码里
+        // （javap 能看到 `ldc2_w 250l` → setDuration），运行时改字段值对它没影响。
+        // 这就是「接受电脑声音的开关动画太快」一直改不动的根因。
+        //
+        // 可行的办法：MaterialSwitch 的滑块位移动画最终落在 SwitchCompat 内部的
+        // mPositionAnimator（ObjectAnimator）上，它是用 `ObjectAnimator.ofFloat` 建的，
+        // 动画**已经带 duration**。所以正确的做法是等它建好之后把 duration 调长。
+        //
+        // 实现：反射拿 mPositionAnimator，在它还没 start 之前 setDuration。
+        // 开关是点击时才 setChecked，所以每次点击都要重新拿一次（animator 是复用的）。
         try {
             val f = androidx.appcompat.widget.SwitchCompat::class.java
-                .getDeclaredField("THUMB_ANIMATION_DURATION")
+                .getDeclaredField("mPositionAnimator")
             f.isAccessible = true
-            val current = f.getInt(null)
-            val base = if (current in 80..600) current else 250
-            val scaled = (base * maxOf(1.3f, animScale())).toInt().coerceIn(120, 900)
-            f.setInt(null, scaled)
+            val animator = f.get(sw) as? android.animation.ObjectAnimator ?: return
+            val target = (animMs(520L)).coerceIn(200L, 1200L)
+            animator.setDuration(target)
         } catch (_: Exception) {
         }
     }

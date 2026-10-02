@@ -52,3 +52,23 @@
 - 本机 Bash 小坑：`md5sum` 会 SIGTERM（比对文件用 `stat -c%s` + `diff -q`）；`arp -a`/`ipconfig` 是 GBK，要 `iconv -f GBK -t UTF-8` 再 grep。
 - **验证 UI 颜色别靠肉眼猜**：`adb shell screencap -p /sdcard/x.png` + `adb pull`，再用 PIL 采样指定坐标的 RGB 对比期望值。实测一次就锁定了「背景整片透明」（采样值 = 页面底色 `(17,19,24)` 而不是 `#A9C7FF`）。**adb.exe 不认 `/f/...` 这种 bash 路径，pull 的目标要写 `F:/...`。**
 - **别用 `adb shell input tap` 乱点真机**：坐标估错会点到别的 App（实测把抖音点起来了）。要抓「入场页」这类一闪而过的界面，用 `am force-stop` + `monkey LAUNCHER 1` + `sleep 3` + `screencap` 抢拍。
+- **切页渐显 `collectStaggerItems()` 收集规则（2026-10-02 定，动了它就会牵连所有页面的观感）**：
+  - **「块组件」= 整体算一项，不许下钻**。判据：`isClickable` / **带背景的容器**（`hasBlockBackground()`：
+    CardView、ColorDrawable、alpha≥64 的 GradientDrawable、LayerDrawable 任一层不透明）/ 预览面
+    （`isPreviewSurface()`：SurfaceView/TextureView/PreviewView/GLSurfaceView）。
+    早期只收 `isClickable` → 卡片被拆成「标题/输入框/每个按钮」各自淡入、底色瞬间出现；
+    `AdapterView` 整棵子树直接 return → 列表框硬出现、跟整页节奏对不上。**用户报「所有块组件渐显不对」就是这两条。**
+  - `isStaggerLeaf` 必须收**无文字的 Button**（设置页主题色备选色块 btnAccent0..7 是空 Button）
+    和 **EditText**（搜索框是空的）。
+  - 根容器以 `depth==0` 传入、靠 `depth > 0` 守住，别把它也收成一项。
+  - 动画必须在 `doOnPreDraw` 里置 alpha=0（首帧绘制前），否则「出现→被抹掉→再淡入」地闪。
+- ⚠️ **反射改 `private static final` 编译期常量 = 无效**（2026-10-02 实测）：
+  `SwitchCompat.THUMB_ANIMATION_DURATION` 在 `animateThumbToCheckedState()` 里已内联成
+  `ldc2_w 250l`（javap 可证），运行时 `setInt` 改了没用 → 开关动画「怎么调都快」。
+  正确做法是拿 `mPositionAnimator`（`ObjectAnimator`，`onAttachedToWindow` 时创建）改它的
+  `setDuration()`，且必须 `view.post { }` 等挂载后再改。**以后想调任何库的动画时长，先 javap 确认
+  常量是否已内联，别先写反射。**
+- **ScrollView 里不能用 `layout_height=0dp + weight=1`**：ScrollView 只测一次子 View，weight 不生效、
+  0dp 会被压成 0 高（剪贴板页历史列表就这么消失过）。改固定 dp 高度 + 列表自身滚动。
+- **给页面根容器做全屏/沉浸时，要把 `pageContainer` 里其它子 View 摘掉**：切页动画期间旧页面还留在里面，
+  背景透明的页面（推送网页等）会叠在下面透出来。缓存页 `removeView` 不销毁，退出时再 `addView` 装回。

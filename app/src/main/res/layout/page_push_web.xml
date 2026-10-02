@@ -15,16 +15,18 @@
         android:textStyle="bold"
         android:layout_marginBottom="8dp" />
 
-    <!-- 提示文字：用「正文/提示文本」样式，不用卡片/容器背景。
-         原来套了 @drawable/bg_card，看起来像一张卡片而不是说明文字。 -->
+    <!-- 提示文字：用「正文色 + 稍小字号」，不用 colorOnSurfaceVariant，也不再套卡片底。
+         之前是 colorOnSurfaceVariant(偏灰) 压在页面底色上，读起来像一块脏斑 ——
+         用户报的「上方的提示文字主题不应该是那样显示」。 -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:paddingHorizontal="2dp"
         android:paddingVertical="2dp"
         android:text="输入 URL 推送到电脑打开。历史记录标注传输方向。"
-        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textColor="?attr/colorOnSurface"
         android:textSize="12sp"
+        android:alpha="0.72"
         android:layout_marginBottom="12dp" />
 
     <TextView
