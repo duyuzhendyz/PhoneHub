@@ -1478,48 +1478,52 @@ class MainActivity : AppCompatActivity() {
      */
     private fun addRevealScrim(page: View): View? {
         try {
-            val parent = page as? android.view.ViewGroup ?: return null
-            // 防御：万一上一轮的 scrim 还挂着（动画被打断等），先清掉，
-            // 避免多层叠加把整页压黑。
-            for (i in parent.childCount - 1 downTo 0) {
-                val c = parent.getChildAt(i)
-                if (c.getTag(R.id.ph_reveal_scrim) == true) parent.removeViewAt(i)
-            }
-            val scrim = View(this).apply {
-                setTag(R.id.ph_reveal_scrim, true)
-                setBackgroundColor(
-                    (resolveAttrColor(android.R.attr.colorBackground) and 0x00FFFFFF) or (0xC0 shl 24)
-                )
-                isClickable = false
-                alpha = 1f
-            }
-            // 加在**最底层**（index 0），不要 bringToFront：
-            // 深色底只该压在页面背景上，不能盖住组件 —— 盖上去的话，组件淡入前它们
-            // 的位置显示的是被深色底染过的颜色、淡入后又被压暗，直到 scrim 淡出才恢复
-            // （就是「组件渐显之前的颜色不对」）。
-            parent.addView(scrim, 0, android.view.ViewGroup.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT
-            ))
-            return scrim
+            // ⚠️ 绝不往页面里 addView。
+            //
+            // 页面根视图有两种：LayoutInflater 出来的 FrameLayout / ScrollView（远程控制、设置、
+            // 电源管理等），以及 Kotlin 动态建的**垂直 LinearLayout**（剪贴板、首页、文件传输等）。
+            // 往垂直 LinearLayout 的 index 0 插一个 MATCH_PARENT 子 View，会把原有内容整个
+            // 往下挤走并触发重新布局，正在跑的 circularReveal 被打断 —— 表现就是
+            // 「除了那几个 FrameLayout 根的页面，其它界面进入的动画都没了」。
+            //
+            // 正确做法：临时把**页面自己的背景**换成更深的一层。圆形揭示裁的就是整个页面
+            // （含背景），所以圈内先显示深色底，组件再逐项淡入，动画完成后淡回原背景。
+            val original = page.background
+            page.setTag(R.id.ph_reveal_scrim, original)
+            page.background = android.graphics.drawable.ColorDrawable(revealScrimColor())
+            return page
         } catch (_: Exception) {
             return null
         }
     }
 
-    /** 揭示完成后把深色底淡出，露出正常的主题背景。 */
+    /** 揭示深色底的颜色：与页面背景同色相，但更深、带一点透明度。 */
+    private fun revealScrimColor(): Int =
+        (resolveAttrColor(android.R.attr.colorBackground) and 0x00FFFFFF) or (0xC0 shl 24)
+
+    /** 揭示完成后把深色底淡回原背景。 */
     private fun fadeOutRevealScrim(scrim: View?) {
-        scrim ?: return
+        val page = scrim ?: return
         try {
-            scrim.animate()
-                .alpha(0f)
-                .setDuration(220L)
-                .withEndAction {
-                    try { (scrim.parent as? android.view.ViewGroup)?.removeView(scrim) } catch (_: Exception) {}
-                }
-                .start()
+            val original = page.getTag(R.id.ph_reveal_scrim) as? android.graphics.drawable.Drawable
+            page.setTag(R.id.ph_reveal_scrim, null)
+            if (original == null) return
+            val dark = android.graphics.drawable.ColorDrawable(revealScrimColor())
+            val td = android.graphics.drawable.TransitionDrawable(arrayOf(dark, original))
+            td.isCrossFadeEnabled = true
+            page.background = td
+            td.startTransition(220)
+            // TransitionDrawable 播完后把背景还原成原始 drawable，
+            // 否则后续主题/背景刷新会以为页面背景还是这个过渡层。
+            page.postDelayed({
+                try { if (page.background === td) page.background = original } catch (_: Exception) {}
+            }, 260L)
         } catch (_: Exception) {
-            try { (scrim.parent as? android.view.ViewGroup)?.removeView(scrim) } catch (_: Exception) {}
+            try {
+                val original = page.getTag(R.id.ph_reveal_scrim) as? android.graphics.drawable.Drawable
+                page.setTag(R.id.ph_reveal_scrim, null)
+                page.background = original
+            } catch (_: Exception) {}
         }
     }
 
