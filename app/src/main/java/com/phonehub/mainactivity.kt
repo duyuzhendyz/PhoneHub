@@ -2376,7 +2376,12 @@ class MainActivity : AppCompatActivity() {
                         if (bmp != null) img?.setImageBitmap(bmp)
                     }
                 } else {
-                    val bmp = thumbCache.getOrPut(item.thumb) { loadHistoryThumb(item.thumb) }
+                    // 缓存里记了缩略图名，但文件可能已被系统清掉（cacheDir 会被回收）——
+                    // 这时不能再只读缓存文件，否则明明原文件还在、缩略图却是空白。
+                    // 读不到就退回去现场重新生成一次。
+                    val bmp = thumbCache.getOrPut(item.thumb) {
+                        loadHistoryThumb(item.thumb) ?: loadOrMakeThumb(item)
+                    }
                     img?.setImageBitmap(bmp)
                 }
                 return row
@@ -2729,6 +2734,10 @@ class MainActivity : AppCompatActivity() {
         // 填进上面那块原生封面与媒体信息（即"替换"原来的那套）。
         val swPcAudio = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.swPcAudio)
         pcAudioSwitchRef = swPcAudio
+        // 需求：「接受电脑声音」开关动画太快，延长 30%–50%。
+        // MaterialSwitch/SwitchCompat 的滑块动画时长是私有常量、没有公开 API，
+        // 用反射把 THUMB_ANIMATION_DURATION 调长（默认约 250ms → 这里跟全局倍率对齐）。
+        swPcAudio?.let { slowSwitchAnimation(it) }
         swPcAudio?.isChecked = pcAudioListening
         swPcAudio?.setOnCheckedChangeListener { _, isChecked ->
             if (pcAudioSwitchGuard) return@setOnCheckedChangeListener
@@ -6051,6 +6060,27 @@ class MainActivity : AppCompatActivity() {
     private fun animScaleLabel(scale: Float): String {
         val s = String.format(java.util.Locale.US, "%.1f×", scale)
         return if (kotlin.math.abs(scale - 1.0f) < 0.001f) "$s（默认）" else s
+    }
+
+    /**
+     * 把 SwitchCompat/MaterialSwitch 的滑块动画时长调慢。
+     *
+     * 该时长是 SwitchCompat 的 private static final 字段，没有公开 setter，只能反射改；
+     * 改的是**类静态字段**，所以对页面上所有开关都生效。
+     * 目标 = 默认值 × max(1.3, 全局动画倍率)，即至少延长 30%，并与设置里的统一倍率一致
+     * （倍率调慢时开关也一起慢）。失败则静默忽略，不影响功能。
+     */
+    private fun slowSwitchAnimation(sw: android.view.View) {
+        try {
+            val f = androidx.appcompat.widget.SwitchCompat::class.java
+                .getDeclaredField("THUMB_ANIMATION_DURATION")
+            f.isAccessible = true
+            val current = f.getInt(null)
+            val base = if (current in 80..600) current else 250
+            val scaled = (base * maxOf(1.3f, animScale())).toInt().coerceIn(120, 900)
+            f.setInt(null, scaled)
+        } catch (_: Exception) {
+        }
     }
 
     /**
