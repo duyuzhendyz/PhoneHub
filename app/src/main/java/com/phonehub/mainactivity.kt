@@ -1433,6 +1433,9 @@ class MainActivity : AppCompatActivity() {
     /** 交错进入的总时长上限：项数多时压缩每项间隔，避免整页要等一秒多才出现。 */
     private val STAGGER_BUDGET_MS get() = animMs(1000L)
 
+    /** 单页参与交错渐显的最大项数。放宽收集范围后，16 项容易在长页面上被截断。 */
+    private val STAGGER_MAX_ITEMS = 28
+
     /** 底栏连点防抖窗口（要略大于转场时长，避免动画没播完就被下一次切换打断）。 */
     private val BOTTOM_DEBOUNCE_MS get() = animMs(460L)
 
@@ -1617,24 +1620,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 收集需要交错进入的「菜单项」。
+     * 收集需要交错进入的组件。
      *
-     * 只收 **isClickable** 的东西 —— 那才是"菜单项"（功能格子 / 按钮 / 可点卡片）。
-     * 收纯文字标签的话，首页光状态卡片里的文字就能占满名额，功能网格反而排不上。
-     * 可点击的容器整体算一项（View 的 alpha 会连带整棵子树，图标+文字一起淡入），
-     * 不再往里钻。列表（AdapterView）的行会被复用，整个跳过。
+     * 之前只收 **isClickable** 的东西，结果页面里大量纯展示组件（标题、说明文字、
+     * 图标、卡片里的数值、开关、进度条）根本不参与渐显 —— 只有按钮在动，其它直接出现。
+     * 现在放宽成三类都收：
+     *   1. 可点击的容器 / 控件 —— 整体算一项，不再往里钻（图标+文字一起淡入，不重复）；
+     *   2. 有内容的可视叶子 —— 非空 TextView、ImageView、ProgressBar、SeekBar 等；
+     *   3. 其余容器继续下钻，直到找出上面的两类。
+     *
+     * 列表（AdapterView）的行会被复用，整个跳过；不可见的直接跳过。
+     * 上限 [STAGGER_MAX_ITEMS] 项，超出部分（按屏幕 y 排序取前 N）不参与，避免整页拖太久。
      */
     private fun collectStaggerItems(v: View, out: MutableList<View>, depth: Int) {
-        if (out.size >= 16 || depth > 6) return
+        if (out.size >= STAGGER_MAX_ITEMS || depth > 8) return
+        if (v.visibility != View.VISIBLE) return
         if (v is android.widget.AdapterView<*>) return
         if (v is ViewGroup) {
+            // 可点击的容器整体算一项：它的 alpha 会连带整棵子树，不必也不该再下钻。
             if (depth > 0 && v.isClickable) {
                 out.add(v)
                 return
             }
             for (i in 0 until v.childCount) collectStaggerItems(v.getChildAt(i), out, depth + 1)
-        } else if (depth > 0 && v.isClickable) {
+        } else if (depth > 0 && isStaggerLeaf(v)) {
             out.add(v)
+        }
+    }
+
+    /** 不可点击、但视觉上有内容的叶子控件 —— 这些同样该参与渐显。 */
+    private fun isStaggerLeaf(v: View): Boolean {
+        return when (v) {
+            // Button 也是 TextView，所以有文字的按钮会走到这里（可点击的已在上面被整体收走）。
+            is android.widget.TextView -> !v.text.isNullOrEmpty()
+            is android.widget.ImageView -> v.drawable != null
+            is android.widget.ProgressBar -> true
+            is android.widget.SeekBar -> true
+            is android.widget.Switch -> true
+            else -> false
         }
     }
 
