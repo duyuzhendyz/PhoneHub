@@ -1169,21 +1169,29 @@ class MainActivity : AppCompatActivity() {
                     // 先记下本次开启的圆心（屏幕坐标），关闭时要沿原路收回它
                     lastRevealCenter = screenCenterOf(newView, anchor)
                     pageContainer.addView(newView)
+                    // doOnPreDraw 可能被触发**多次**：下面 addRevealScrim() 会往 newView 里 addView，
+                    // 又一次 requestLayout，这个 lambda 就再跑一遍 —— 整套入场序列被重复启动：
+                    //   · 多个 scrim 叠加，颜色越来越深
+                    //   · staggerChildrenIn 把已淡入一半的项重新置 0
+                    //   · 两次 circularReveal 互相 cancel
+                    // 表现就是「有概率渐显直接消失、卡一会再突然出现」。
+                    // 用一次性标志保证整套序列只跑一次。
+                    val revealStarted = booleanArrayOf(false)
                     // doOnPreDraw：在首次绘制之前就把圆形裁切装上，避免先完整显示一帧再出现裁切
                     newView.doOnPreDraw {
-                        if (newView.parent != null) {
-                            // 顺序很重要：先在首帧前把「菜单项」置零，再开揭示。
-                            // 揭示的覆盖率过 85% 后，这些项按每项 4 帧交错淡入。
-                            val staggerTotal = staggerChildrenIn(newView, STAGGER_START_MS)
-                            // 层次感：先在**背景层**铺一层比当前背景更深的底色，
-                            // 等整页组件渐显完成后才淡出，回到当前主题背景色。
-                            val scrim = addRevealScrim(newView)
-                            revealCircle(newView, localCenterOf(newView, lastRevealCenter), 0f, maxRadius) {}
-                            newView.postDelayed({ fadeOutRevealScrim(scrim) }, staggerTotal.coerceAtLeast(REVEAL_MS))
-                            newView.postDelayed({
-                                if (oldView.parent != null && oldView !== newView) pageContainer.removeView(oldView)
-                            }, REVEAL_MS + 40L)
-                        }
+                        if (newView.parent == null || revealStarted[0]) return@doOnPreDraw
+                        revealStarted[0] = true
+                        // 顺序很重要：先在首帧前把「菜单项」置零，再开揭示。
+                        // 揭示的覆盖率过 85% 后，这些项按每项 4 帧交错淡入。
+                        val staggerTotal = staggerChildrenIn(newView, STAGGER_START_MS)
+                        // 层次感：先在**背景层**铺一层比当前背景更深的底色，
+                        // 等整页组件渐显完成后才淡出，回到当前主题背景色。
+                        val scrim = addRevealScrim(newView)
+                        revealCircle(newView, localCenterOf(newView, lastRevealCenter), 0f, maxRadius) {}
+                        newView.postDelayed({ fadeOutRevealScrim(scrim) }, staggerTotal.coerceAtLeast(REVEAL_MS))
+                        newView.postDelayed({
+                            if (oldView.parent != null && oldView !== newView) pageContainer.removeView(oldView)
+                        }, REVEAL_MS + 40L)
                     }
                 } else {
                     pageContainer.removeAllViews()
@@ -1471,7 +1479,14 @@ class MainActivity : AppCompatActivity() {
     private fun addRevealScrim(page: View): View? {
         try {
             val parent = page as? android.view.ViewGroup ?: return null
+            // 防御：万一上一轮的 scrim 还挂着（动画被打断等），先清掉，
+            // 避免多层叠加把整页压黑。
+            for (i in parent.childCount - 1 downTo 0) {
+                val c = parent.getChildAt(i)
+                if (c.getTag(R.id.ph_reveal_scrim) == true) parent.removeViewAt(i)
+            }
             val scrim = View(this).apply {
+                setTag(R.id.ph_reveal_scrim, true)
                 setBackgroundColor(
                     (resolveAttrColor(android.R.attr.colorBackground) and 0x00FFFFFF) or (0xC0 shl 24)
                 )
@@ -1566,10 +1581,18 @@ class MainActivity : AppCompatActivity() {
         val perItemMs = minOf(4L * 16L, STAGGER_BUDGET_MS / items.size)
         val fadeMs = 220L
         for ((i, k) in items.withIndex()) {
+            // 先 cancel 掉可能残留的旧动画：页面是缓存的（pageCache），上次离开时若动画没播完，
+            // 这里直接 start 会和旧动画打架，alpha 停在中间值上。
+            k.animate().cancel()
             k.alpha = 0f
             k.animate().alpha(1f)
                 .setStartDelay(startDelayMs + i * perItemMs)
                 .setDuration(fadeMs)
+                .withEndAction {
+                    // 兜底：无论正常结束还是被 cancel，都保证这一项最终可见，
+                    // 不会因为中途被打断而永久停在 alpha=0（那就是「组件直接不见了」）。
+                    k.alpha = 1f
+                }
                 .start()
         }
         // 返回整页渐显的结束时刻：深色底要等到这时才开始淡出，
