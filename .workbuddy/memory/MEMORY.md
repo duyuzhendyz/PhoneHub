@@ -38,9 +38,11 @@
 
 ## 五、Android 主题/UI 硬规则（2026-10-02 定，反复踩）
 - **AppTheme = `Theme.Material3.Dark.NoActionBar`**，全局按钮规范 = `materialButtonStyle → Widget.PhoneHub.Button`（`backgroundTint=?attr/colorPrimary` + `textColor/iconTint=#FF000000`，浅底黑字）。
+- **按钮底色只有一个色源 = `?attr/colorPrimary`（#A9C7FF）**。`applyDarkTheme()` 也必须用它（`themeColor(context, colorPrimary, …)`），**不要用 `AppBackground.accent`** —— accent 的定位是「点击/选中反馈颜色」（底栏指示块、选中图标、主题色预览色块），不刷按钮底。混用会出现「同屏两种底色」。
 - **M3 下 `<Button>` 会被 inflater 换成 MaterialButton，它用 `backgroundTint` 自绘背景**。所以：
   - 动态 `Button(this)` 想改底色**必须用 `backgroundTintList`**，`setBackgroundColor()`/`setBackgroundResource()` 会被整片 tint 吃掉 → 表现为「所有按钮同一个浅蓝 + 浅底浅字看不清」。
-  - 已封装 `nativebuttonkt.kt` 的 **`Button.applySolidStyle(bgColor, textColor)`**（选中/未选中两态的小按钮用）；普通按钮用 `applyDarkTheme(primary=)`。
+  - ⚠️ **千万不要「先 `backgroundTintList=TRANSPARENT` 再 `background=xxx`」**：设 background 时系统会把当前 tint 重新涂到新 drawable 上（SRC_IN），背景整片消失、只剩一行字（2026-10-02 用户报「一进入的那个连接按钮炸了」就是这个）。顺序反过来也救不回（tint 一旦落在 drawable 上，再把 View 的 tint 设 null 并不会清掉）。**正确做法：不设 background，只设 tint。**
+  - 已封装：普通按钮 `Button.applyDarkTheme(primary=)`；**选中/未选中两态的小按钮**（通知页应用筛选条、截图批注工具条）用 `Button.applySolidStyle(bgColor, textColor)`。
   - 想在**叠加层**保留自己的半透明底色（如投屏全屏控件），要显式 `android:backgroundTint="@null"`。
 - **开关（Switch）不要写死 `thumbTint`/`trackTint`**：单一颜色会让开/关两态一样。AppTheme 的 `switchStyle` 已是 `Widget.Material3.CompoundButton.Switch`，**删掉覆盖**即可。
 - **弹窗一律 `MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Material3_MaterialAlertDialog)`**，别用 `android.app.AlertDialog.Builder`（走系统对话框主题，不跟 AppTheme）。
@@ -48,3 +50,5 @@
 - 图标统一线性矢量 `res/drawable/ic_ph_*.xml`，按 `tabIndex` 经 `funcIconRes()` 映射；**布局里不要留 emoji / 颜文字**。
 - **路线图 `map.html` 有两份要同步**：`app/src/main/assets/map.html`（App 内 `TrackViewActivity` 走 `file:///android_asset/`）与 `desktop/livemap/map.html`（手机浏览器开 `<电脑IP>:5678` 时走这份）。改完记得 cp 过去。
 - 本机 Bash 小坑：`md5sum` 会 SIGTERM（比对文件用 `stat -c%s` + `diff -q`）；`arp -a`/`ipconfig` 是 GBK，要 `iconv -f GBK -t UTF-8` 再 grep。
+- **验证 UI 颜色别靠肉眼猜**：`adb shell screencap -p /sdcard/x.png` + `adb pull`，再用 PIL 采样指定坐标的 RGB 对比期望值。实测一次就锁定了「背景整片透明」（采样值 = 页面底色 `(17,19,24)` 而不是 `#A9C7FF`）。**adb.exe 不认 `/f/...` 这种 bash 路径，pull 的目标要写 `F:/...`。**
+- **别用 `adb shell input tap` 乱点真机**：坐标估错会点到别的 App（实测把抖音点起来了）。要抓「入场页」这类一闪而过的界面，用 `am force-stop` + `monkey LAUNCHER 1` + `sleep 3` + `screencap` 抢拍。
