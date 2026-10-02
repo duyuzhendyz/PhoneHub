@@ -1406,23 +1406,35 @@ class MainActivity : AppCompatActivity() {
      * 转场时长。需求：主页进任意页面的圆形揭示要明显放慢（原来 480ms 一闪就完），
      * 关闭（反向揭示）同样放慢，让进出节奏对称、看得清层次。
      */
-    private val REVEAL_MS = 780L
-    private val SLIDE_MS = 400L
+    /**
+     * 动画速度倍率（设置页滑动条可调，存 SharedPreferences）。
+     * 0.5x ~ 2.0x，1.0x 为默认；越小越快。所有转场/渐显/滑动时长都乘这个系数，
+     * 所以改完**立即生效**，无需重启，也不需要重新进页面。
+     */
+    private fun animScale(): Float = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
+        .getFloat(KEY_ANIM_SCALE, 1.0f)
+        .coerceIn(MIN_ANIM_SCALE, MAX_ANIM_SCALE)
+
+    /** 把基准时长按当前倍率换算成实际时长；留 60ms 下限，避免倍率拉到最低时动画糊成一帧。 */
+    private fun animMs(base: Long): Long = (base * animScale()).toLong().coerceAtLeast(60L)
+
+    private val REVEAL_MS get() = animMs(780L)
+    private val SLIDE_MS get() = animMs(400L)
 
     /**
      * 交错进入的起始时刻：揭示动画的**覆盖率过 85%** 之后才开始逐项淡入。
      *
      * 揭示用的是 DecelerateInterpolator(1.6)，半径占比 f(t) = 1-(1-t)^3.2；
      * 圆面积覆盖率 ≈ (r/R)²，要求 ≥0.85 → r/R ≥ 0.922 → 解出 t ≈ 0.549，
-     * 取 55% 的时长（480ms × 0.55 ≈ 264ms）。
+     * 取 55% 的时长。
      */
-    private val STAGGER_START_MS = REVEAL_MS * 55 / 100
+    private val STAGGER_START_MS get() = REVEAL_MS * 55 / 100
 
     /** 交错进入的总时长上限：项数多时压缩每项间隔，避免整页要等一秒多才出现。 */
-    private val STAGGER_BUDGET_MS = 1000L
+    private val STAGGER_BUDGET_MS get() = animMs(1000L)
 
     /** 底栏连点防抖窗口（要略大于转场时长，避免动画没播完就被下一次切换打断）。 */
-    private val BOTTOM_DEBOUNCE_MS = 460L
+    private val BOTTOM_DEBOUNCE_MS get() = animMs(460L)
 
     /** 当前正在播放的揭示动画；切换时先 cancel，避免并发导致闪退。 */
     private var revealAnimator: android.animation.Animator? = null
@@ -1512,12 +1524,12 @@ class MainActivity : AppCompatActivity() {
             val td = android.graphics.drawable.TransitionDrawable(arrayOf(dark, original))
             td.isCrossFadeEnabled = true
             page.background = td
-            td.startTransition(220)
+            td.startTransition(animMs(220L).toInt())
             // TransitionDrawable 播完后把背景还原成原始 drawable，
             // 否则后续主题/背景刷新会以为页面背景还是这个过渡层。
             page.postDelayed({
                 try { if (page.background === td) page.background = original } catch (_: Exception) {}
-            }, 260L)
+            }, animMs(260L))
         } catch (_: Exception) {
             try {
                 val original = page.getTag(R.id.ph_reveal_scrim) as? android.graphics.drawable.Drawable
@@ -1582,8 +1594,8 @@ class MainActivity : AppCompatActivity() {
         }
         // 每项 4 帧（64ms）；但整页项数多时按比例压缩，保证交错总时长不超过
         // STAGGER_BUDGET_MS —— 否则 16 项就是 1 秒多，整页要等很久才出现。
-        val perItemMs = minOf(4L * 16L, STAGGER_BUDGET_MS / items.size)
-        val fadeMs = 220L
+        val perItemMs = minOf(animMs(4L * 16L), (STAGGER_BUDGET_MS / items.size).coerceAtLeast(1L))
+        val fadeMs = animMs(220L)
         for ((i, k) in items.withIndex()) {
             // 先 cancel 掉可能残留的旧动画：页面是缓存的（pageCache），上次离开时若动画没播完，
             // 这里直接 start 会和旧动画打架，alpha 停在中间值上。
@@ -5922,6 +5934,30 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // ===== 动画速度 =====
+        // 拖动时实时预览文案；抬手才落盘。落盘后立即生效 ——
+        // animScale() 每次取时长都现读 SharedPreferences，正在缓存的页面下次进场就用新值。
+        val seekAnim = v.findViewById<android.widget.SeekBar>(R.id.seekAnimSpeed)
+        val tvAnimSpeed = v.findViewById<TextView>(R.id.tvAnimSpeed)
+        val prefsAnim = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
+        val savedScale = prefsAnim.getFloat(KEY_ANIM_SCALE, 1.0f).coerceIn(MIN_ANIM_SCALE, MAX_ANIM_SCALE)
+        seekAnim?.progress = progressOfAnimScale(savedScale)
+        tvAnimSpeed?.text = animScaleLabel(savedScale)
+        seekAnim?.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                tvAnimSpeed?.text = animScaleLabel(animScaleOfProgress(progress))
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                val scale = animScaleOfProgress(sb?.progress ?: progressOfAnimScale(savedScale))
+                prefsAnim.edit().putFloat(KEY_ANIM_SCALE, scale).apply()
+                Toast.makeText(
+                    this@MainActivity,
+                    "动画速度已设为 ${animScaleLabel(scale)}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        })
 
         return v
     }
@@ -5930,6 +5966,27 @@ class MainActivity : AppCompatActivity() {
 
     /** 「在后台任务中显示本应用」的设置键。默认 false —— 与原来 excludeFromRecents 的行为一致。 */
     private val KEY_SHOW_IN_RECENTS = "show_in_recents"
+
+    // ============================== 动画速度 ==============================
+
+    /** 动画速度倍率（存 SharedPreferences，float）。默认 1.0×。 */
+    private val KEY_ANIM_SCALE = "anim_scale"
+    private val MIN_ANIM_SCALE = 0.5f
+    private val MAX_ANIM_SCALE = 2.0f
+
+    /** 滑动条进度 → 倍率。进度 0..15 映射到 0.5×..2.0×，步进 0.1×。 */
+    private fun animScaleOfProgress(progress: Int): Float =
+        (MIN_ANIM_SCALE + progress * 0.1f).coerceIn(MIN_ANIM_SCALE, MAX_ANIM_SCALE)
+
+    /** 倍率 → 滑动条进度。 */
+    private fun progressOfAnimScale(scale: Float): Int =
+        ((scale - MIN_ANIM_SCALE) / 0.1f).toInt().coerceIn(0, 15)
+
+    /** 倍率的展示文案。1.0× 额外标注「默认」。 */
+    private fun animScaleLabel(scale: Float): String {
+        val s = String.format(java.util.Locale.US, "%.1f×", scale)
+        return if (kotlin.math.abs(scale - 1.0f) < 0.001f) "$s（默认）" else s
+    }
 
     /**
      * 按设置决定本应用是否出现在「最近任务」卡片堆叠里。
