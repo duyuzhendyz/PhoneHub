@@ -149,9 +149,11 @@
                 android:textStyle="bold"
                 android:layout_marginBottom="12dp" />
 
-            <!-- 主题开关：同远程控制页 —— 不写死 thumbTint/trackTint，
-                 交给 AppTheme 的 switchStyle（Widget.Material3.CompoundButton.Switch）。 -->
-            <Switch
+            <!-- 主题开关：用 MaterialSwitch（Material You / M3）。
+                 原来写 <Switch> 会被 inflate 成 android.widget.Switch，读的是老式 switchStyle，
+                 拿不到 M3 的轨道描边 + 滑块缩放造型；MaterialSwitch 才走 materialSwitchStyle。
+                 颜色由 refreshAccentWidgets() 按 M3 语义设，不在 XML 写死。 -->
+            <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/swShowInRecents"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

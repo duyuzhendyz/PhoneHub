@@ -214,7 +214,8 @@ class SettingsPage(QWidget):
             "由你自己填写电脑当前的公网地址（例如 https://xxx.trycloudflare.com），填好点下方\n"
             "「保存连接设置」保存。本程序不会去任何地方自动获取地址。\n"
             "访问规则：<公网地址>/<端口>/  →  本机该端口，所以手机端填「公网地址」即可，端口由 App 拼接。\n"
-            "主服务（58627）与电脑声音（4598 + 音频 4599）都能走隧道；投屏（5423）仍限局域网。"
+            "主服务（58627）、电脑声音（4598 + 音频 4599）与投屏（5423）都能走隧道；\n"
+            "投屏需要在 cloudflared 的 ingress 里同样加一条 <公网地址>/5423 → 本机 5423 的转发规则。"
         )
         tunnel_desc.setWordWrap(True)
         tl.addWidget(tunnel_desc)
@@ -340,6 +341,45 @@ class SettingsPage(QWidget):
     
     # ============================== 界面背景 ==============================
 
+    def _repolish_all(self):
+        """主题切换后让所有已建好的页面重新套用样式。
+
+        各页面的内联样式（QGroupBox / QTabWidget / 卡片 / 列表项…）都是构造时
+        用当时的 _c() 拼死的；切主题只是换了 qfluentwidgets 的全局主题，
+        已经建好的控件不会自己重算 —— 这就是「切了主题，前一个主题的部分组件没变」。
+        unpolish/polish 强制 Qt 重新解析样式表，页面不用重建。
+        """
+        try:
+            win = self.window()
+            if win is None:
+                return
+            for w in win.findChildren(QWidget):
+                try:
+                    w.style().unpolish(w)
+                    w.style().polish(w)
+                    w.update()
+                except Exception:
+                    pass
+            # 内联样式表是按旧配色**拼成字符串**设置的，unpolish/polish 换不掉字符串本身；
+            # 有 refresh_theme() 的页面自己重拼一遍（各页面按需实现，没有就跳过）。
+            try:
+                stacked = getattr(win, "stackedWidget", None)
+                pages = []
+                if stacked is not None:
+                    for i in range(stacked.count()):
+                        pages.append(stacked.widget(i))
+                for p in pages:
+                    fn = getattr(p, "refresh_theme", None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _apply_bg(self, **kw):
         """保存背景配置并立即应用到主窗口。"""
         try:
@@ -409,16 +449,23 @@ class SettingsPage(QWidget):
         self.settings_data["theme"] = theme
         self._save_settings()
 
-        # 重新应用全局样式
+        # 重新应用全局样式 + 自定义背景/主题色
         window = self.window()
         if window:
             apply_dark_title_bar(window)
+            try:
+                bg_manager.apply_background(window, self._bg_cfg)
+                bg_manager.apply_accent(self._bg_cfg)
+            except Exception:
+                pass
+
+        # 关键：让已建好的页面按新主题重算样式，否则旧主题的内联配色会留在界面上
+        self._repolish_all()
 
         # 显示提示
         theme_name = "深色" if theme == "dark" else "浅色"
-        dark_msg_box(self, QMessageBox.Information, "主题已切换",
-                      f"已切换到{theme_name} Fluent Design 主题。\n"
-                      f"部分页面可能需要重新打开才能完全应用。")
+        InfoBar.success("主题已切换", f"已切换到{theme_name}主题",
+                        parent=self, duration=2000, position=InfoBarPosition.TOP)
 
     # ==================== 公网地址（Cloudflare 隧道）====================
 

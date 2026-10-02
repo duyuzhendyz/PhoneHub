@@ -43,6 +43,10 @@
         <item name="colorControlNormal">#ff404040</item>
         <item name="colorPrimary">#ffa9c7ff</item>
         <item name="colorPrimaryDark">#ff00497d</item>
+        <!-- 按钮 tonal 容器色：深蓝灰底 + 亮蓝前景，跟 AppBackground 的深色背景同色阶 -->
+        <item name="colorPrimaryContainer">#ff2b3a55</item>
+        <item name="colorOnPrimaryContainer">#ffa9c7ff</item>
+        <item name="colorOutlineVariant">#ff3a4a66</item>
     </style>
     <style name="Base.AlertDialog.AppCompat" parent="@android:style/Widget">
         <item name="android:layout">@layout/abc_alert_dialog_material</item>

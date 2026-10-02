@@ -58,7 +58,9 @@
                     android:textSize="13sp" />
             </LinearLayout>
 
-            <FrameLayout
+            <!-- SwipeFrameLayout：在首页/设置之间支持左右滑动切换（见 SwipeFrameLayout.kt）。
+                 其余情况 swipeEnabled = false，行为与普通 FrameLayout 完全一致。 -->
+            <com.phonehub.SwipeFrameLayout
                 android:id="@+id/pageContainer"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
@@ -72,12 +74,16 @@
                 android:background="?attr/colorSurface"
                 android:visibility="gone">
 
+                <!-- M3 的 active indicator：横向胶囊，居中于图标行。
+                     位置由 selectBottomItem() 的 x/y 决定；gravity 用 center_vertical，
+                     避免像原来那样贴死在栏底。
+                     千万不要 elevation：FrameLayout 里带 elevation 的子 View 会被抬到
+                     同层没有 elevation 的兄弟之上，于是胶囊盖住图标 —— 就是「焦点盖住图标」。 -->
                 <View
                     android:id="@+id/bottomIndicator"
                     android:layout_width="64dp"
-                    android:layout_height="44dp"
-                    android:layout_gravity="bottom|start"
-                    android:layout_marginBottom="6dp" />
+                    android:layout_height="32dp"
+                    android:layout_gravity="start|center_vertical" />
 
                 <LinearLayout
                     android:id="@+id/bottomItems"

@@ -36,6 +36,7 @@ class RemoteControlPage(QWidget):
 
         # ===== 截图 =====
         func_group = QGroupBox("截图")
+        self.func_group = func_group
         func_group.setStyleSheet(self._group_style())
         ss_layout = QHBoxLayout(func_group)
 
@@ -45,7 +46,16 @@ class RemoteControlPage(QWidget):
         ss_layout.addStretch()
         layout.addWidget(func_group)
 
+    def refresh_theme(self):
+        """主题切换后重拼内联样式。"""
+        try:
+            self.func_group.setStyleSheet(self._group_style())
+        except Exception:
+            pass
+
     def _group_style(self):
+        # 每次调用都重取 _c()：主题切换后页面不会重建，缓存下来的样式会一直用旧配色
+        # （这正是「切换主题后前一个主题的部分组件没变」的来源）。
         c = _c()
         return f"""
             QGroupBox {{

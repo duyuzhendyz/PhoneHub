@@ -137,6 +137,8 @@ class DashboardPage(QWidget):
         ]:
             row = QHBoxLayout()
             k = BodyLabel(key); setFont(k, 11)
+            self._key_labels = getattr(self, "_key_labels", [])
+            self._key_labels.append(k)
             k.setStyleSheet("color:rgba(255,255,255,0.45);")
             k.setFixedWidth(72)
             row.addWidget(k)
@@ -181,6 +183,15 @@ class DashboardPage(QWidget):
         al.addWidget(self.phone_net_label)
         layout.addWidget(actions_card)
         layout.addStretch()
+
+    def refresh_theme(self):
+        """主题切换后重设卡片键名标签的灰度（浅色主题下白色 45% 会看不见）。"""
+        try:
+            c = _c()
+            for k in getattr(self, "_key_labels", []):
+                k.setStyleSheet(f"color:{c['text_secondary']};")
+        except Exception:
+            pass
 
     def _connect_signals(self):
         self.manager.connection_status_changed.connect(self._on_connection_changed)

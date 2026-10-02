@@ -71,6 +71,7 @@ class LocationMapPage(QWidget):
 
         # 顶部信息条
         top = QFrame()
+        self._top = top
         top.setFixedHeight(46)
         top.setStyleSheet("background-color: #2d2d2d; border: none;")
         tl = QHBoxLayout(top)
@@ -100,6 +101,16 @@ class LocationMapPage(QWidget):
 
         # 注意：这里**不创建**内嵌浏览器，改成进页面时才建（见 _ensure_web），
         # 免得 QtWebEngine 的初始化拖慢程序启动。
+
+    def refresh_theme(self):
+        """主题切换后重设顶部条底色（原先是写死的深灰）。"""
+        try:
+            light = "light" in str(get_theme()).lower()
+            self._top.setStyleSheet(
+                "background-color: %s; border: none;" % ("#f3f3f3" if light else "#2d2d2d"))
+            self._web.page().setBackgroundColor(QColor(_page_bg()))
+        except Exception:
+            pass
 
     def _log(self, msg):
         try:

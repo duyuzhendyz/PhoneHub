@@ -64,8 +64,7 @@ class PushWebPage(QWidget):
         self.recv_text = TextEdit()
         self.recv_text.setReadOnly(True)
         self.recv_text.setMaximumHeight(100)
-        c = _c()
-        self.recv_text.setStyleSheet(f"background-color: {c['bg']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 4px;")
+        self.refresh_theme()
         recv_layout.addWidget(self.recv_text)
         btn_row = QHBoxLayout()
         self.handle_btn = PrimaryPushButton("处理 (URL→Edge打开 / 文字→搜索)")
@@ -110,6 +109,16 @@ class PushWebPage(QWidget):
         self.history_list.setContextMenuPolicy(Qt.CustomContextMenu)
         history_layout.addWidget(self.history_list)
         layout.addWidget(history_frame, 1)
+
+    def refresh_theme(self):
+        """主题切换后重拼接收框样式。"""
+        try:
+            c = _c()
+            self.recv_text.setStyleSheet(
+                f"background-color: {c['bg']}; color: {c['text']}; "
+                f"border: 1px solid {c['border']}; border-radius: 4px;")
+        except Exception:
+            pass
 
     def _connect_signals(self):
         self.handle_btn.clicked.connect(self._handle_received)

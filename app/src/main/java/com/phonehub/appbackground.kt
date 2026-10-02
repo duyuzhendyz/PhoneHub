@@ -207,16 +207,23 @@ object AppBackground {
         return bmp
     }
 
-    /** 递归把页面硬编码的纯色底透明化，让自定义背景透出来 */
-    private fun softenChildren(v: View, isRoot: Boolean) {
-        if (!isRoot) {
+    /**
+     * 把页面**外层**硬编码的纯色底透明化，让自定义背景透出来。
+     *
+     * 只在 depth ≤ 1 处理：再往里就是卡片内部的控件了。像剪贴板页的输入框/
+     * 内容框是 `setBackgroundColor(colorBackground)`（值恰好等于 PAGE_BG），
+     * 无差别递归会把它们也清成透明 —— 表现就是「很多组件都不显示了」。
+     */
+    private fun softenChildren(v: View, depth: Int) {
+        if (depth > 1) return
+        if (depth > 0) {
             val bg = v.background
             if (bg is ColorDrawable && bg.color == PAGE_BG) {
                 v.background = null
             }
         }
         if (v is ViewGroup) {
-            for (i in 0 until v.childCount) softenChildren(v.getChildAt(i), false)
+            for (i in 0 until v.childCount) softenChildren(v.getChildAt(i), depth + 1)
         }
     }
 
@@ -227,6 +234,19 @@ object AppBackground {
      * 完全没被处理，于是有的卡片是毛玻璃、有的还是纯色，深浅不一。
      * 现在对**所有**符合条件的同级卡片都处理，且继续向下遍历。
      */
+    /** 恢复上轮毛玻璃替换前的背景，防止缓存的旧截图背景跨主题残留。 */
+    private fun restoreFrostedBackgrounds(v: View) {
+        val original = v.getTag(R.id.ph_frost_original_bg) as? Drawable
+        if (original != null) {
+            v.background = original
+            v.setTag(R.id.ph_frost_original_bg, null)
+            v.setTag(R.id.ph_frost_tag, null)
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) restoreFrostedBackgrounds(v.getChildAt(i))
+        }
+    }
+
     private fun frostCards(bmp: Bitmap, v: View, rootLoc: IntArray, w: Int, h: Int, depth: Int) {
         if (depth > 4) return
         if (v !is ViewGroup) return
@@ -245,6 +265,12 @@ object AppBackground {
                     val radius = if (bg is GradientDrawable) bg.cornerRadius else 0f
                     val d = RoundedBitmapDrawableFactory.create(v.resources, crop)
                     d.cornerRadius = radius
+                    // Keep the real card background so a later theme/background switch can restore it
+                    // before taking a fresh blur. Without this, RoundedBitmapDrawable is mistaken for
+                    // the source surface and the previous theme's pixels stay cached forever.
+                    if (v.getTag(R.id.ph_frost_original_bg) == null) {
+                        v.setTag(R.id.ph_frost_original_bg, bg)
+                    }
                     v.background = d
                     v.setTag(R.id.ph_frost_tag, "$session")
                 } catch (_: Exception) {
@@ -274,6 +300,9 @@ object AppBackground {
     fun applyTo(root: View?) {
         root ?: return
         try {
+            // Restore cards before replacing the page backdrop. Otherwise frostCards sees an old
+            // RoundedBitmapDrawable, not the original card surface, and cannot rebuild the blur.
+            restoreFrostedBackgrounds(root)
             val d = buildDrawable(root.context)
             if (d != null) {
                 root.background = d
@@ -282,7 +311,7 @@ object AppBackground {
                 root.context.theme.resolveAttribute(android.R.attr.colorBackground, out, true)
                 root.setBackgroundColor(out.data)
             }
-            softenChildren(root, true)
+            softenChildren(root, 0)
             // 每次应用开一个新会话，标记可被重新写入
             session++
             root.post { applyFrosted(root) }

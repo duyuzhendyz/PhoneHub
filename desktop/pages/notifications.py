@@ -394,6 +394,13 @@ class NotificationsPage(QWidget):
 
         layout.addWidget(self.tab_widget, 1)
 
+    def refresh_theme(self):
+        """主题切换后重拼内联样式（QSS 字符串是按配色拼死的，不重设不会变）。"""
+        try:
+            self.tab_widget.setStyleSheet(TAB_STYLE())
+        except Exception:
+            pass
+
     def _connect_signals(self):
         self.refresh_btn.clicked.connect(self._request_active_notifications)
         self.blacklist_btn.clicked.connect(self._open_blacklist)

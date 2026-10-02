@@ -5560,7 +5560,11 @@ object ConnectionManager {
      */
     fun getPcHostForMirror(): String? {
         return when (_currentChannel.value) {
-            ChannelType.ADB, ChannelType.PAW -> null
+            // ADB 的 127.0.0.1 只是 adb forward 出来的本机 HTTP 通道，投屏的 /upload 走不通
+            ChannelType.ADB -> null
+            // Cloudflare 隧道：返回隧道根，投屏服务会拼成 <隧道根>/<端口> 上传
+            // （电脑那侧是本地端口代理，需要 cloudflared 里加一条 <隧道根>/5423 → 本机 5423）
+            ChannelType.PAW -> pawRoot().takeIf { it.isNotBlank() }
             else -> pcIp?.takeIf { it.isNotBlank() }
         }
     }

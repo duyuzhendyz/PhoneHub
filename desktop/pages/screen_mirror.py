@@ -588,20 +588,32 @@ class ScreenMirrorPage(QWidget):
 
             extra = {"mirror_port": self._port}
             ip = None
+            # Cloudflare 隧道下局域网 IP 到不了手机，必须把隧道地址下发；
+            # 手机端会拼成 <隧道根>/<端口> 上传（电脑那侧是本地端口代理）。
             try:
-                self.manager._get_local_ip()
-                ip = getattr(self.manager, "local_ip", None)
+                if getattr(self.manager, "current_channel", "") == "cloudflare":
+                    ip = (self.manager.get_tunnel_url() or "").strip() or None
             except Exception:
                 ip = None
-            if ip and ip != "127.0.0.1":
+            if not ip:
+                try:
+                    self.manager._get_local_ip()
+                    ip = getattr(self.manager, "local_ip", None)
+                except Exception:
+                    ip = None
+                if ip == "127.0.0.1":
+                    ip = None
+            if ip:
                 extra["mirror_ip"] = ip
 
             self.manager.send_action("mirror_start", extra)
             self._mirror_on = True
             self._live_suppressed = False      # 新发起的投屏：允许自动弹窗
             self.phone_to_pc_btn.setText("停止手机投屏")
+            _tgt = extra.get('mirror_ip', '（手机端已配置的地址）')
+            _tgt_disp = _tgt if str(_tgt).startswith(('http://', 'https://')) else f"{_tgt}:{self._port}"
             InfoBar.info("已通知手机开始投屏",
-                         f"目标 {extra.get('mirror_ip', '（手机端已配置的地址）')}:{self._port}"
+                         f"目标 {_tgt_disp}"
                          "；首次会弹一次屏幕录制授权。",
                          parent=self, duration=4000, position=InfoBarPosition.TOP)
         except Exception as e:

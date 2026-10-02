@@ -314,6 +314,18 @@ class PhoneHubMirrorService : Service() {
 
     // ── 发送侧：支持同时向多台 PC 推流（采集一份，每台 PC 独立队列/独立线程）──
     private class PcSender(val ip: String, val port: Int) {
+        /**
+         * 上传/控制请求的基地址。
+         *
+         * ip 既可能是局域网地址（"192.168.3.9"），也可能是 Cloudflare 隧道根
+         * （"https://xxx.trycloudflare.com"）。后者必须拼成 `<隧道根>/<端口>` ——
+         * 电脑那侧是「本地端口代理」，路径里的端口决定转发到本机哪个端口。
+         */
+        val base: String
+            get() = if (ip.startsWith("http://") || ip.startsWith("https://"))
+                "${ip.trimEnd('/')}/$port"
+            else
+                "http://$ip:$port"
         val frameQ = LinkedBlockingDeque<FramePacket>(SEND_QUEUE_CAP * 2)
         val audioQ = LinkedBlockingDeque<AudioChunk>(AUDIO_QUEUE_CAP)
         @Volatile var alive = true
@@ -469,7 +481,11 @@ class PhoneHubMirrorService : Service() {
         // 目标 PC 列表：连接过的所有电脑（多台同时推流）；为空则回退 intent 单地址
         senders.clear()
         val eps = PhoneHubMirrorService.getSavedPcEndpoints(this)
-        if (eps.isNotEmpty()) {
+        if (pcIp.startsWith("http://") || pcIp.startsWith("https://")) {
+            // Cloudflare 隧道：地址带协议和路径，塞不进 "ip:port" 集合，直接作为单目标
+            //（PcSender.base 会拼成 <隧道根>/<端口>）
+            senders.add(PcSender(pcIp, pcPort))
+        } else if (eps.isNotEmpty()) {
             for ((ip, port) in eps) senders.add(PcSender(ip, port))
         } else {
             senders.add(PcSender(pcIp, pcPort))
@@ -774,7 +790,7 @@ class PhoneHubMirrorService : Service() {
      */
     private fun uploadFrame(s: PcSender, data: ByteArray, tsMs: Long, seq: Long): String? {
         return try {
-            val conn = URL("http://${s.ip}:${s.port}/upload").openConnection() as HttpURLConnection
+            val conn = URL("${s.base}/upload").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.connectTimeout = 3000
@@ -969,7 +985,7 @@ class PhoneHubMirrorService : Service() {
         Thread {
             for (s in senders) {
                 try {
-                    val conn = URL("http://${s.ip}:${s.port}/mode?mode=$mode")
+                    val conn = URL("${s.base}/mode?mode=$mode")
                         .openConnection() as HttpURLConnection
                     conn.requestMethod = "POST"
                     conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
@@ -1399,7 +1415,7 @@ class PhoneHubMirrorService : Service() {
         var anyOk = false
         for (s in senders) {
             val ok = try {
-                val conn = URL("http://${s.ip}:${s.port}/audio_start?rate=$currentAudioSampleRate&ch=2&bits=16&mode=$mirrorMode")
+                val conn = URL("${s.base}/audio_start?rate=$currentAudioSampleRate&ch=2&bits=16&mode=$mirrorMode")
                     .openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
@@ -1421,7 +1437,7 @@ class PhoneHubMirrorService : Service() {
 
     private fun postAudioChunk(s: PcSender, data: ByteArray, len: Int, seq: Long): Boolean {
         return try {
-            val conn = URL("http://${s.ip}:${s.port}/audio").openConnection() as HttpURLConnection
+            val conn = URL("${s.base}/audio").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.connectTimeout = 3000
@@ -1483,7 +1499,7 @@ class PhoneHubMirrorService : Service() {
         Thread {
             for (s in senders) {
                 try {
-                    val conn = URL("http://${s.ip}:${s.port}/stop").openConnection() as HttpURLConnection
+                    val conn = URL("${s.base}/stop").openConnection() as HttpURLConnection
                     conn.requestMethod = "POST"
                     conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
                     conn.connectTimeout = 2000

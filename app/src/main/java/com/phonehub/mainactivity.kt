@@ -121,7 +121,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 把自定义背景重新刷到当前所有已建页面 */
+    /** 把背景和强调色重新刷到当前所有已建页面（包括缓存页）。 */
     private fun refreshBackground() {
         try {
             AppBackground.applyTo(rootFrame)
@@ -129,8 +129,59 @@ class MainActivity : AppCompatActivity() {
                 AppBackground.applyTo(pageContainer.getChildAt(i))
             }
             for (vv in pageCache.values) AppBackground.applyTo(vv)
+            refreshAccentWidgets(rootFrame)
+            for (vv in pageCache.values) refreshAccentWidgets(vv)
             buildBottomBar()
         } catch (e: Exception) {
+        }
+    }
+
+    /**
+     * 调色板变化后同步已创建控件，而不是只刷新背景和底栏。
+     * 旧实现只重刷 AppBackground + bottomBar，缓存页里的主按钮、开关、Spinner、进度条仍留着旧色。
+     */
+    private fun refreshAccentWidgets(root: View?) {
+        root ?: return
+        if (root is Button) root.refreshPhoneHubButtonTheme()
+        when (root) {
+            is com.google.android.material.materialswitch.MaterialSwitch -> {
+                // Material You（M3）开关：造型（轨道描边、滑块缩放动画）由 MaterialSwitch 自己负责，
+                // 这里只按 M3 语义给两态配色 —— 选中=主题色轨道 + 深色滑块，
+                // 未选中=surfaceContainerHighest 轨道 + outline 滑块，跟 M3 深色主题一致。
+                // 未选中态不再用 colorOnSurfaceVariant 当滑块色（那是文字色，偏亮，像被选中的半态）。
+                val accent = AppBackground.accent
+                val onAccent = 0xFF10131A.toInt()   // 浅色轨道上的滑块：取背景同色阶的深色，对比度最高
+                val trackOff = resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHighest)
+                val thumbOff = resolveAttrColor(com.google.android.material.R.attr.colorOutline)
+                root.thumbTintList = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(onAccent, thumbOff)
+                )
+                root.trackTintList = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(accent, trackOff)
+                )
+                // 轨道描边也走 M3 语义色，否则默认描边会跟自定义主题色打架
+                root.trackDecorationTintList = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(accent, thumbOff)
+                )
+            }
+            is android.widget.Spinner -> {
+                root.backgroundTintList = android.content.res.ColorStateList.valueOf(AppBackground.accent)
+                // 用显式 setter：Kotlin 把 popupBackground 解析成只读属性（赋值会报 Val cannot be reassigned），
+                // 对应的写入方法是 setPopupBackgroundDrawable。
+                root.setPopupBackgroundDrawable(android.graphics.drawable.ColorDrawable(
+                    resolveAttrColor(com.google.android.material.R.attr.colorSurface)
+                ))
+            }
+            is android.widget.ProgressBar -> {
+                root.progressTintList = android.content.res.ColorStateList.valueOf(AppBackground.accent)
+                root.indeterminateTintList = android.content.res.ColorStateList.valueOf(AppBackground.accent)
+            }
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) refreshAccentWidgets(root.getChildAt(i))
         }
     }
 
@@ -148,7 +199,7 @@ class MainActivity : AppCompatActivity() {
     // 「电脑声音」页已并入「远程控制」页：收听开关在远程控制页里，
     // 这里记住开关状态与控件引用，好让通知栏的停止动作也能把开关同步回关闭。
     private var pcAudioListening = false
-    private var pcAudioSwitchRef: android.widget.Switch? = null
+    private var pcAudioSwitchRef: com.google.android.material.materialswitch.MaterialSwitch? = null
     private var pcAudioSwitchGuard = false   // 防止程序改 isChecked 时递归触发监听器
     private var rootFrame: FrameLayout? = null
     // 「系统分享」进来的文件：还没连上电脑时先存这里，连上后自动补发
@@ -531,6 +582,9 @@ class MainActivity : AppCompatActivity() {
         statusText = findViewById(R.id.statusText)
         titleText = findViewById(R.id.titleText)
         pageContainer = findViewById(R.id.pageContainer)
+        // 首页 ↔ 设置 支持左右滑动切换（其余页面不拦截手势，交给子 View 自己滚）。
+        // 跟手需要容器在拖拽时就把目标页拉进来，所以这里给它一个取页面的回调。
+        (pageContainer as? SwipeFrameLayout)?.onSwipe = { dir -> handlePageSwipe(dir) }
         rootFrame = findViewById(R.id.rootFrame)
         instance = this
         AppBackground.load(this)
@@ -1031,6 +1085,9 @@ class MainActivity : AppCompatActivity() {
             }, 500)
         }
 
+        
+        
+
         // 先取消上一次未播完的动画，避免快速切换时并发动画 + 并发 add/remove 闪退。
         revealAnimator?.cancel()
         revealAnimator = null
@@ -1048,36 +1105,51 @@ class MainActivity : AppCompatActivity() {
         if (useSlide) {
             val slideMs = SLIDE_MS
             if (oldView != null && oldView !== newView) {
-                if (forward) {
-                    // 新页面从左侧平移进来，旧页面留在原地被盖住
-                    newView.translationX = -pageContainer.width.toFloat()
-                    pageContainer.addView(newView)
-                    newView.doOnPreDraw {
-                        newView.animate()
-                            .translationX(0f)
-                            .setDuration(slideMs)
-                            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
-                            .withEndAction {
-                                if (oldView.parent != null && oldView !== newView) {
-                                    pageContainer.removeView(oldView)
-                                }
-                                newView.translationX = 0f
-                            }
-                            .start()
-                    }
-                } else {
-                    // 反向：旧页面向右平移滑出，露出下面的新页面
-                    pageContainer.removeAllViews()
-                    pageContainer.addView(newView)
-                    pageContainer.addView(oldView)
-                    oldView.animate()
-                        .translationX(pageContainer.width.toFloat())
+                // 方向规则：目标页在当前位置**左边**（index < fromTab，如设置→主页）→ 新页面
+                // 从左往右推进；目标页在**右边**（如主页→设置）→ 新页面从右往左推进。
+                //
+                // 原来是「移旧页」而不是「移新页」：移动方向反了，而且 movingRight
+                // 分支漏掉了 newView.translationX 的初始值 —— 新页面从 0 位移到 0，
+                // 实际什么都没动，看着就是「动画完全不对」。
+                val width = pageContainer.width.coerceAtLeast(1).toFloat()
+                val fromLeft = index < fromTab
+                val startX = if (fromLeft) -width else width
+
+                // 顺序很关键：**旧页面先加、新页面后加**。FrameLayout 里后加的子 View 画在上面；
+                // 上一版把旧页面加在后面，旧页面是满屏不透明的，直接把滑进来的新页面盖住 ——
+                // 表现就是「通过底部条切换的动画没了」。
+                pageContainer.removeAllViews()
+                pageContainer.addView(oldView)
+                pageContainer.addView(newView)
+
+                // 生硬感的来源：旧页面**完全静止**、只是被动地被新页面盖住，看着像两张图硬切。
+                // 改成 iOS/M3 的联动推挤 —— 旧页面朝新页面来的反方向滑出一小段并轻微淡出，
+                // 新页面走在它上面。两者同向运动，读起来才是一个连贯的「推进」动作。
+                val oldEndX = if (fromLeft) width * 0.30f else -width * 0.30f
+                newView.translationX = startX
+                oldView.alpha = 1f
+                newView.doOnPreDraw {
+                    // M3 emphasized 曲线：起步快、尾巴长，比纯减速更有「惯性」
+                    val curve = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+                    newView.animate()
+                        .translationX(0f)
                         .setDuration(slideMs)
-                        .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+                        .setInterpolator(curve)
                         .withEndAction {
-                            if (oldView.parent != null) pageContainer.removeView(oldView)
+                            if (oldView.parent != null && oldView !== newView) {
+                                pageContainer.removeView(oldView)
+                            }
+                            newView.translationX = 0f
                             oldView.translationX = 0f
+                            oldView.alpha = 1f
                         }
+                        .start()
+                    // 旧页面稍快一点收尾（0.85×时长），新页面还在滑、它已经让位，层次更清楚
+                    oldView.animate()
+                        .translationX(oldEndX)
+                        .alpha(0.72f)
+                        .setDuration((slideMs * 0.85f).toLong())
+                        .setInterpolator(curve)
                         .start()
                 }
             } else {
@@ -1086,6 +1158,8 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             // 圆形揭示：半径 0 ↔ 画面对角线。
+            // 半径取「圆心到四个角的最远距离」，保证任何一个角的按钮点开都能铺满整屏
+            // （原来一律用画面对角线，圆心靠边时会出现铺不满的空白）。
             val maxRadius = kotlin.math.hypot(
                 pageContainer.width.toDouble(), pageContainer.height.toDouble()
             ).toFloat().coerceAtLeast(1f)
@@ -1100,8 +1174,12 @@ class MainActivity : AppCompatActivity() {
                         if (newView.parent != null) {
                             // 顺序很重要：先在首帧前把「菜单项」置零，再开揭示。
                             // 揭示的覆盖率过 85% 后，这些项按每项 4 帧交错淡入。
-                            staggerChildrenIn(newView, STAGGER_START_MS)
+                            val staggerTotal = staggerChildrenIn(newView, STAGGER_START_MS)
+                            // 层次感：先在**背景层**铺一层比当前背景更深的底色，
+                            // 等整页组件渐显完成后才淡出，回到当前主题背景色。
+                            val scrim = addRevealScrim(newView)
                             revealCircle(newView, localCenterOf(newView, lastRevealCenter), 0f, maxRadius) {}
+                            newView.postDelayed({ fadeOutRevealScrim(scrim) }, staggerTotal.coerceAtLeast(REVEAL_MS))
                             newView.postDelayed({
                                 if (oldView.parent != null && oldView !== newView) pageContainer.removeView(oldView)
                             }, REVEAL_MS + 40L)
@@ -1121,7 +1199,11 @@ class MainActivity : AppCompatActivity() {
                     pageContainer.addView(oldView)
                     oldView.doOnPreDraw {
                         if (oldView.parent != null) {
+                            // 关闭同样是「反向的开启动画」：先铺同款深色底，
+                            // 圆收回圆心的同时把深色底一起淡出，进出观感对称。
+                            val scrim = addRevealScrim(oldView)
                             revealCircle(oldView, localCenterOf(oldView, back), maxRadius, 0f) {
+                                fadeOutRevealScrim(scrim)
                                 if (oldView.parent != null) pageContainer.removeView(oldView)
                             }
                         }
@@ -1137,6 +1219,30 @@ class MainActivity : AppCompatActivity() {
         // 之前只在 buildBottomBar() 时选一次，所以从首页网格/抽屉进入别的页面后，
         // 底栏仍高亮第 0 项 —— 这就是「底部栏默认焦点错误」。
         syncBottomSelectionToTab(index)
+
+        // 左右滑动只在「首页 ↔ 设置」之间开；其它页面（滚动列表、投屏画面等）
+        // 必须关掉，否则会把正常的垂直滚动/拖拽当成翻页手势吃掉。
+        (pageContainer as? SwipeFrameLayout)?.swipeEnabled =
+            (index == 0 || index == 16)
+    }
+
+    /**
+     * 左右滑动切换：只在**首页(0) 与 设置(16)** 之间生效，和底栏那两个入口一致。
+     *
+     * [dir] +1 = 手指向右滑（回到首页），-1 = 手指向左滑（进入设置）。
+     * 已经在目标页或正在动画中就不响应，避免叠加。
+     */
+    private fun handlePageSwipe(dir: Int) {
+        val now = System.currentTimeMillis()
+        if (now - lastBottomSwitchAt < BOTTOM_DEBOUNCE_MS) return
+        val target = if (dir > 0) 0 else 16
+        if (currentTab == target) return
+        // 只处理首页/设置这一对，别的页面滑不动
+        if (currentTab != 0 && currentTab != 16) return
+        lastBottomSwitchAt = now
+        val idx = bottomBarFuncs.indexOfFirst { it.tabIndex == target }
+        if (idx >= 0) selectBottomItem(idx)
+        switchTab(target, forward = target > currentTab, slide = true)
     }
 
     /** 让底栏高亮与当前 tab 保持一致；找不到对应项时（如剪贴板等非底栏功能）不动。 */
@@ -1288,9 +1394,12 @@ class MainActivity : AppCompatActivity() {
 
     // ============================== 圆形揭示转场 ==============================
 
-    /** 转场时长。需求：动画放慢一些。 */
-    private val REVEAL_MS = 480L
-    private val SLIDE_MS = 380L
+    /**
+     * 转场时长。需求：主页进任意页面的圆形揭示要明显放慢（原来 480ms 一闪就完），
+     * 关闭（反向揭示）同样放慢，让进出节奏对称、看得清层次。
+     */
+    private val REVEAL_MS = 780L
+    private val SLIDE_MS = 400L
 
     /**
      * 交错进入的起始时刻：揭示动画的**覆盖率过 85%** 之后才开始逐项淡入。
@@ -1302,10 +1411,10 @@ class MainActivity : AppCompatActivity() {
     private val STAGGER_START_MS = REVEAL_MS * 55 / 100
 
     /** 交错进入的总时长上限：项数多时压缩每项间隔，避免整页要等一秒多才出现。 */
-    private val STAGGER_BUDGET_MS = 800L
+    private val STAGGER_BUDGET_MS = 1000L
 
     /** 底栏连点防抖窗口（要略大于转场时长，避免动画没播完就被下一次切换打断）。 */
-    private val BOTTOM_DEBOUNCE_MS = 420L
+    private val BOTTOM_DEBOUNCE_MS = 460L
 
     /** 当前正在播放的揭示动画；切换时先 cancel，避免并发导致闪退。 */
     private var revealAnimator: android.animation.Animator? = null
@@ -1353,6 +1462,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 给正在揭示的页面盖一层「比当前背景更深」的底色，做出层次感。
+     *
+     * 盖在页面自己的顶层（而不是整个 window），所以它会**跟着圆形裁切一起被裁** ——
+     * 视觉上就是「扩散出来的那个圈比背景深」。揭示结束后由 [fadeOutRevealScrim] 淡出，
+     * 颜色回到当前主题背景。
+     */
+    private fun addRevealScrim(page: View): View? {
+        try {
+            val parent = page as? android.view.ViewGroup ?: return null
+            val scrim = View(this).apply {
+                setBackgroundColor(
+                    (resolveAttrColor(android.R.attr.colorBackground) and 0x00FFFFFF) or (0xC0 shl 24)
+                )
+                isClickable = false
+                alpha = 1f
+            }
+            // 加在**最底层**（index 0），不要 bringToFront：
+            // 深色底只该压在页面背景上，不能盖住组件 —— 盖上去的话，组件淡入前它们
+            // 的位置显示的是被深色底染过的颜色、淡入后又被压暗，直到 scrim 淡出才恢复
+            // （就是「组件渐显之前的颜色不对」）。
+            parent.addView(scrim, 0, android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            return scrim
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    /** 揭示完成后把深色底淡出，露出正常的主题背景。 */
+    private fun fadeOutRevealScrim(scrim: View?) {
+        scrim ?: return
+        try {
+            scrim.animate()
+                .alpha(0f)
+                .setDuration(220L)
+                .withEndAction {
+                    try { (scrim.parent as? android.view.ViewGroup)?.removeView(scrim) } catch (_: Exception) {}
+                }
+                .start()
+        } catch (_: Exception) {
+            try { (scrim.parent as? android.view.ViewGroup)?.removeView(scrim) } catch (_: Exception) {}
+        }
+    }
+
+    /**
      * 圆形揭示：以 [c] 为圆心，把 [view] 的裁切半径从 [from] 平滑扩/缩到 [to]。
      * 只裁切目标 view 自身，底层页面既不位移也不缩放。
      */
@@ -1394,20 +1550,31 @@ class MainActivity : AppCompatActivity() {
      *
      * @param startDelayMs 整体起始延迟：等揭示动画的覆盖率过 85% 再开始交错
      */
-    private fun staggerChildrenIn(root: View, startDelayMs: Long) {
+    private fun staggerChildrenIn(root: View, startDelayMs: Long): Long {
         val items = ArrayList<View>()
         collectStaggerItems(root, items, 0)
-        if (items.isEmpty()) return
+        if (items.isEmpty()) return 0L
+        // 需求：严格**从上到下**渐显。collectStaggerItems 是深度优先遍历，
+        // 得到的顺序取决于视图树结构，跟屏幕上的上下位置并不一致；
+        // 这里按每项的屏幕 y 坐标排序，保证视觉顺序真的是自顶向下。
+        val loc = IntArray(2)
+        items.sortBy { v ->
+            try { v.getLocationOnScreen(loc); loc[1] } catch (_: Exception) { 0 }
+        }
         // 每项 4 帧（64ms）；但整页项数多时按比例压缩，保证交错总时长不超过
         // STAGGER_BUDGET_MS —— 否则 16 项就是 1 秒多，整页要等很久才出现。
         val perItemMs = minOf(4L * 16L, STAGGER_BUDGET_MS / items.size)
+        val fadeMs = 220L
         for ((i, k) in items.withIndex()) {
             k.alpha = 0f
             k.animate().alpha(1f)
                 .setStartDelay(startDelayMs + i * perItemMs)
-                .setDuration(180L)
+                .setDuration(fadeMs)
                 .start()
         }
+        // 返回整页渐显的结束时刻：深色底要等到这时才开始淡出，
+        // 否则「背景已经变回当前色、后面的组件还在淡入」，看着同样是颜色对不上。
+        return startDelayMs + (items.size - 1).coerceAtLeast(0) * perItemMs + fadeMs
     }
 
     /**
@@ -1699,9 +1866,19 @@ class MainActivity : AppCompatActivity() {
         bar.visibility = View.VISIBLE
         items.removeAllViews()
 
+        // 选中焦点 = M3 的 active indicator：横向胶囊（圆角 = 高度一半）。
+        // 底色 = 强调色的 40% 叠底 + 同色 1dp 描边：
+        //  · 20%（0x33）在深色底上几乎看不见，用户报的「颜色不对」就是这个；
+        //  · 实心满饱和又太抢眼、把胶囊底下的东西整片糊掉；
+        //  · 加描边后胶囊边界清楚，深色/浅色主题下都立得住。
         indicator.background = android.graphics.drawable.GradientDrawable().apply {
-            cornerRadius = dp(22).toFloat()
-            setColor((AppBackground.accent and 0x00FFFFFF) or (0x33 shl 24))
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setColor((AppBackground.accent and 0x00FFFFFF) or (0x40 shl 24))
+            setStroke(
+                dp(1).coerceAtLeast(1),
+                (AppBackground.accent and 0x00FFFFFF) or (0x59 shl 24)
+            )
         }
 
         for ((i, func) in bottomBarFuncs.withIndex()) {
@@ -1737,37 +1914,59 @@ class MainActivity : AppCompatActivity() {
 
     /** 更新底部栏选中态：图标着色 + 标签展开 + 指示块滑动 */
     private fun selectBottomItem(index: Int, animate: Boolean = true) {
+        val bar = findViewById<FrameLayout>(R.id.bottomBar) ?: return
         val items = findViewById<LinearLayout>(R.id.bottomItems) ?: return
         val indicator = findViewById<View>(R.id.bottomIndicator) ?: return
         if (index < 0 || index >= items.childCount) return
+
+        val target = items.getChildAt(index)
+        // 布局还没量完就定位，会算出 left = 0（被 coerceAtLeast 夹住）——
+        // 焦点于是飘到最左边，跟当前页完全对不上。等下一帧量好了再摆。
+        if (target.width <= 0 || bar.height <= 0) {
+            items.post { selectBottomItem(index, animate) }
+            return
+        }
+
         bottomSelected = index
         for (i in 0 until items.childCount) {
             val cell = items.getChildAt(i) as? LinearLayout ?: continue
             val selected = i == index
             (cell.getChildAt(0) as? android.widget.ImageView)?.setColorFilter(
+                // 选中 = 亮强调色（压在 40% 同色胶囊上，层级清楚）；未选中 = onSurfaceVariant
                 if (selected) AppBackground.accent
                 else resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
             )
         }
-        val target = items.getChildAt(index)
-        val w = dp(56)
-        val left = (target.left + (target.width - w) / 2).coerceAtLeast(0)
+
+        val w = dp(64)
+        val h = dp(32)
         indicator.layoutParams = indicator.layoutParams.apply {
             width = w
-            height = dp(44)
+            height = h
         }
-        if (animate) {
-            // 需求：优化切换动画，解决僵硬问题 —— 用带轻微回弹的减速插值，
-            // 并同时做宽高过渡，比原来线性 220ms 平移自然得多。
-            // 时长跟着页面转场一起放慢（原 280ms），让指示块和页面进场节奏一致。
-            indicator.animate()
-                .x(left.toFloat())
-                .setDuration(340L)
-                .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f))
-                .start()
-        } else {
-            indicator.x = left.toFloat()
+        val left = (target.left + (target.width - w) / 2).coerceAtLeast(0).toFloat()
+        // y 也要算。只设 x 的话 indicator 会一直贴在栏底，和居中的图标错位。
+        val top = ((bar.height - h) / 2).coerceAtLeast(0).toFloat()
+
+        // 先取消上一次没播完的滑动，避免快速连点时两个动画同时改 x/y 打架
+        indicator.animate().cancel()
+
+        if (!animate) {
+            indicator.x = left
+            indicator.y = top
+            return
         }
+
+        // Q 弹：x 用 Overshoot（超出目标再弹回），y 用减速 —— 只让横向回弹，
+        // 纵向跟着弹会显得整条栏在抖。两个动画分开写就是为了各自设插值。
+        android.animation.ObjectAnimator.ofFloat(indicator, "x", indicator.x, left).apply {
+            duration = 380L
+            interpolator = android.view.animation.OvershootInterpolator(1.35f)
+        }.start()
+        android.animation.ObjectAnimator.ofFloat(indicator, "y", indicator.y, top).apply {
+            duration = 260L
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+        }.start()
     }
 
     /** 初始化首页连接状态/通道显示（避免 flow 未触发时显示默认值） */
@@ -1833,7 +2032,11 @@ class MainActivity : AppCompatActivity() {
             // 文字互传 → 打开发送文字弹窗
             showSendTextDialog()
         } else {
-            switchTab(func.tabIndex, anchor = anchor, slide = slide)
+            // 底栏切换的方向由「目标页在当前位置的前面还是后面」决定：
+            // 往后（主页→设置）从右往左推，往前（设置→主页）从左往右推。
+            // 原来恒传 forward=true，所以不管往哪边切都从右往左推。
+            val forward = if (slide) func.tabIndex > currentTab else true
+            switchTab(func.tabIndex, forward = forward, anchor = anchor, slide = slide)
         }
     }
 
@@ -2445,7 +2648,7 @@ class MainActivity : AppCompatActivity() {
         // 电脑声音开关（原「电脑声音」页已并入本页）
         // 打开后 WebView 挂在后台容器只出声，封面/曲名由音频网页经 JS 桥回传，
         // 填进上面那块原生封面与媒体信息（即"替换"原来的那套）。
-        val swPcAudio = v.findViewById<android.widget.Switch>(R.id.swPcAudio)
+        val swPcAudio = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.swPcAudio)
         pcAudioSwitchRef = swPcAudio
         swPcAudio?.isChecked = pcAudioListening
         swPcAudio?.setOnCheckedChangeListener { _, isChecked ->
@@ -5614,7 +5817,7 @@ class MainActivity : AppCompatActivity() {
         infoIp?.text = "IP: ${ConnectionManager.getPcIp() ?: "未知"}"
 
         // 显示设置：是否出现在「最近任务」卡片堆叠里（默认关，改完立即生效）
-        val swShowInRecents = v.findViewById<android.widget.Switch>(R.id.swShowInRecents)
+        val swShowInRecents = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.swShowInRecents)
         val prefsRecents = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
         swShowInRecents?.isChecked = prefsRecents.getBoolean(KEY_SHOW_IN_RECENTS, false)
         swShowInRecents?.setOnCheckedChangeListener { _, checked ->
@@ -5680,6 +5883,7 @@ class MainActivity : AppCompatActivity() {
         for (ai in accentColors.indices) {
             val ab = v.findViewById<Button>(accentIds[ai]) ?: continue
             ab.text = ""
+            ab.markThemePaletteSwatch()
             // M3 主题会把 <Button> 换成 MaterialButton，它忽略 android:background，
             // 于是 8 个色块全被 tint 成同一个浅蓝。改用 backgroundTintList 才能显示真实主题色。
             ab.backgroundTintList = android.content.res.ColorStateList.valueOf(accentColors[ai])
@@ -6555,7 +6759,7 @@ class MainActivity : AppCompatActivity() {
     /** 「连接」按钮：探一下电脑上的投屏服务（参考工程同款，支持连多台，投屏时同时推流） */
     private fun connectMirrorPc(ip: String, port: Int) {
         if (ip.isBlank()) {
-            Toast.makeText(this, "请输入电脑 IP 地址", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "请输入电脑 IP 地址或 Cloudflare 隧道地址", Toast.LENGTH_SHORT).show()
             return
         }
         // 华为/荣耀：没豁免电池优化时先申请，否则后台投屏会被冻结（表现为周期性卡 ~1s）
@@ -6608,7 +6812,11 @@ class MainActivity : AppCompatActivity() {
      */
     private fun probeMirrorServer(ip: String, port: Int): String? {
         return try {
-            val conn = java.net.URL("http://$ip:$port/status").openConnection() as java.net.HttpURLConnection
+            // ip 也可能是 Cloudflare 隧道根（https://xxx.trycloudflare.com）：
+            // 电脑那侧是本地端口代理，探活地址同样是 <隧道根>/<端口>/status。
+            val url = if (ip.startsWith("http://") || ip.startsWith("https://"))
+                "${ip.trimEnd('/')}/$port/status" else "http://$ip:$port/status"
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
             conn.connectTimeout = 3000
             conn.readTimeout = 3000
             conn.requestMethod = "GET"

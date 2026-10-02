@@ -1,34 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!--
-      PhoneHub 统一按钮样式。
-      底色统一用主题亮色（colorPrimary），文字纯黑 —— 任何主题下都是亮色按钮、
-      对比度充足，不会出现「脏蓝」或「浅底浅字」。
+      中性 tonal 按钮：SurfaceContainerHigh + OnSurface，不再让每个操作按钮都顶着一块亮蓝。
+      只有显式 primary=true 的关键操作使用当前主题强调色；圆角收敛到 14dp，降低胶囊感。
     -->
     <style name="Widget.PhoneHub.Button" parent="@style/Widget.Material3.Button">
-        <item name="android:minHeight">52dp</item>
-        <item name="cornerRadius">26dp</item>
-        <item name="android:letterSpacing">0.02</item>
-        <item name="backgroundTint">?attr/colorPrimary</item>
-        <item name="android:textColor">#FF000000</item>
-        <item name="iconTint">#FF000000</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="android:letterSpacing">0.01</item>
+        <item name="backgroundTint">?attr/colorSurfaceContainerHigh</item>
+        <item name="android:textColor">?attr/colorOnSurface</item>
+        <item name="iconTint">?attr/colorOnSurfaceVariant</item>
+        <item name="strokeColor">?attr/colorOutlineVariant</item>
     </style>
 
     <style name="Widget.PhoneHub.Button.Tonal" parent="@style/Widget.Material3.Button.TonalButton">
-        <item name="android:minHeight">52dp</item>
-        <item name="cornerRadius">26dp</item>
-        <item name="backgroundTint">?attr/colorPrimary</item>
-        <item name="android:textColor">#FF000000</item>
-        <item name="iconTint">#FF000000</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="backgroundTint">?attr/colorSurfaceContainerHigh</item>
+        <item name="android:textColor">?attr/colorOnSurface</item>
+        <item name="iconTint">?attr/colorOnSurfaceVariant</item>
     </style>
 
     <style name="Widget.PhoneHub.Button.Outlined" parent="@style/Widget.Material3.Button.OutlinedButton">
-        <item name="android:minHeight">52dp</item>
-        <item name="cornerRadius">26dp</item>
-        <item name="backgroundTint">?attr/colorPrimary</item>
-        <item name="android:textColor">#FF000000</item>
-        <item name="iconTint">#FF000000</item>
-        <item name="strokeColor">#40000000</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="backgroundTint">@android:color/transparent</item>
+        <item name="android:textColor">?attr/colorOnSurface</item>
+        <item name="iconTint">?attr/colorOnSurfaceVariant</item>
+        <item name="strokeColor">?attr/colorOutlineVariant</item>
     </style>
 
     <style name="Widget.PhoneHub.Card" parent="@style/Widget.Material3.CardView.Filled">

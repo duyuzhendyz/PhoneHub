@@ -80,11 +80,10 @@
                 android:textColor="?attr/colorOnSurface"
                 android:textSize="14sp" />
 
-            <!-- 主题开关：不要自己写 thumbTint / trackTint。
-                 写死单一颜色会让开/关两态颜色一样、看不出状态（就是「开关样式不对」）。
-                 AppTheme 的 switchStyle 已是 Widget.Material3.CompoundButton.Switch，
-                 开=主题色、关=表面变体色，交给主题处理才是正确做法。 -->
-            <Switch
+            <!-- 主题开关：MaterialSwitch（Material You / M3）。
+                 用老式 <Switch> 只会得到 android.widget.Switch，M3 的轨道/滑块造型用不上；
+                 开/关两态的配色由 refreshAccentWidgets() 按 M3 语义色设置。 -->
+            <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/swPcAudio"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

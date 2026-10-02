@@ -361,6 +361,8 @@
     <item type="id" name="parent_matrix" />
     <item type="id" name="pauseFileBtn" />
     <item type="id" name="ph_frost_tag" />
+    <item type="id" name="ph_frost_original_bg" />
+    <item type="id" name="ph_button_theme_role" />
     <item type="id" name="pcCpuText" />
     <item type="id" name="pcMemText" />
     <item type="id" name="pcUpText" />
