@@ -1035,17 +1035,21 @@ class MainActivity : AppCompatActivity() {
         revealAnimator?.cancel()
         revealAnimator = null
 
-        // 只有两种情况用平移动画：
-        //   1) 回到首页（index == 0）
-        //   2) 底部栏切换（调用方显式传 slide = true）
-        // 从首页功能网格点进某个功能时**必须走圆形揭示**，圆心就是被点的那颗按钮。
-        val useSlide = (index == 0 || slide)
+        // 需求：「关闭动画是反向的开启动画」。
+        //
+        // 所以这里不再按「目标页是不是首页」来分流（原来 useSlide = index == 0 || slide，
+        // 结果是「从首页点进功能 = 圆形揭示，从功能返回首页 = 平移」—— 一开一关两种动画，
+        // 关起来跟开起来对不上）。
+        // 现在只有**底部栏切换**用平移（调用方显式传 slide = true，这也是之前明确要求的）；
+        // 其余一律圆形揭示：开启时半径 0 → 对角线（圆心 = 被点的那颗按钮），
+        // 关闭时半径对角线 → 0、收回**同一个圆心**，即开启动画的倒放。
+        val useSlide = slide
 
         if (useSlide) {
-            val slideMs = 260L
+            val slideMs = SLIDE_MS
             if (oldView != null && oldView !== newView) {
                 if (forward) {
-                    // 进首页：新页面从左侧平移进来，旧页面留在原地被盖住
+                    // 新页面从左侧平移进来，旧页面留在原地被盖住
                     newView.translationX = -pageContainer.width.toFloat()
                     pageContainer.addView(newView)
                     newView.doOnPreDraw {
@@ -1062,7 +1066,7 @@ class MainActivity : AppCompatActivity() {
                             .start()
                     }
                 } else {
-                    // 离首页：旧页面向右平移滑出，露出下面的新页面
+                    // 反向：旧页面向右平移滑出，露出下面的新页面
                     pageContainer.removeAllViews()
                     pageContainer.addView(newView)
                     pageContainer.addView(oldView)
@@ -1081,21 +1085,23 @@ class MainActivity : AppCompatActivity() {
                 pageContainer.addView(newView)
             }
         } else {
-            // 圆形揭示：**以被点击的那个按钮为圆心**，半径从 0 扩到画面对角线。
+            // 圆形揭示：半径 0 ↔ 画面对角线。
             val maxRadius = kotlin.math.hypot(
                 pageContainer.width.toDouble(), pageContainer.height.toDouble()
             ).toFloat().coerceAtLeast(1f)
 
             if (forward) {
                 if (oldView != null && oldView !== newView) {
+                    // 先记下本次开启的圆心（屏幕坐标），关闭时要沿原路收回它
+                    lastRevealCenter = screenCenterOf(newView, anchor)
                     pageContainer.addView(newView)
                     // doOnPreDraw：在首次绘制之前就把圆形裁切装上，避免先完整显示一帧再出现裁切
                     newView.doOnPreDraw {
                         if (newView.parent != null) {
-                            revealCircle(newView, revealAnchorIn(newView, anchor), 0f, maxRadius) {}
+                            revealCircle(newView, localCenterOf(newView, lastRevealCenter), 0f, maxRadius) {}
                             newView.postDelayed({
                                 if (oldView.parent != null && oldView !== newView) pageContainer.removeView(oldView)
-                            }, 340L)
+                            }, REVEAL_MS + 40L)
                         }
                     }
                 } else {
@@ -1104,12 +1110,15 @@ class MainActivity : AppCompatActivity() {
                 }
             } else {
                 if (oldView != null && oldView !== newView) {
+                    // 反向揭示：新页面先垫在下面，旧页面的圆从对角线收回圆心 → 露出新页面。
+                    // 圆心优先用上次开启时记下的那个（= 原路），拿不到才退回菜单按钮。
+                    val back = lastRevealCenter ?: screenCenterOf(oldView, anchor)
                     pageContainer.removeAllViews()
                     pageContainer.addView(newView)
                     pageContainer.addView(oldView)
                     oldView.doOnPreDraw {
                         if (oldView.parent != null) {
-                            revealCircle(oldView, revealAnchorIn(oldView, anchor), maxRadius, 0f) {
+                            revealCircle(oldView, localCenterOf(oldView, back), maxRadius, 0f) {
                                 if (oldView.parent != null) pageContainer.removeView(oldView)
                             }
                         }
@@ -1276,29 +1285,53 @@ class MainActivity : AppCompatActivity() {
 
     // ============================== 圆形揭示转场 ==============================
 
+    /** 转场时长。需求：动画放慢一些。 */
+    private val REVEAL_MS = 480L
+    private val SLIDE_MS = 380L
+
+    /** 底栏连点防抖窗口（要略大于转场时长，避免动画没播完就被下一次切换打断）。 */
+    private val BOTTOM_DEBOUNCE_MS = 420L
+
     /** 当前正在播放的揭示动画；切换时先 cancel，避免并发导致闪退。 */
     private var revealAnimator: android.animation.Animator? = null
 
     /**
-     * 揭示圆心：取菜单按钮中心，换算到 [view] 的局部坐标系。
+     * 上一次「开启页面」时用的揭示圆心（**屏幕坐标**）。
      *
-     * 关键：结果必须 clamp 到 view 自己的范围内。菜单按钮位于 pageContainer **上方**，
-     * 直接相减得到的是负的 y，圆心跑到容器外，看起来就像「从左上角开始扩散」。
-     * clamp 之后圆心落在容器顶边上（水平位置仍对准菜单按钮），揭示才是从顶栏展开。
+     * 需求「关闭动画是反向的开启动画」：关闭时必须沿原路收回**同一个**圆心，
+     * 所以开启时把圆心记下来，关闭时复用。存屏幕坐标而不是 View 引用 ——
+     * 开启时的那个按钮（首页网格/抽屉里的）在关闭时可能已经不可见或位置变了。
      */
-    private fun revealAnchorIn(view: View, anchorView: View?): android.graphics.PointF {
+    private var lastRevealCenter: android.graphics.PointF? = null
+
+    /** 取 [anchor] 中心点的屏幕坐标；拿不到时退回 [view] 自身中心。 */
+    private fun screenCenterOf(view: View, anchor: View?): android.graphics.PointF {
+        return try {
+            val a = anchor ?: findViewById<View>(R.id.menuButton)
+            if (a != null) {
+                val loc = IntArray(2); a.getLocationOnScreen(loc)
+                android.graphics.PointF(loc[0] + a.width / 2f, loc[1] + a.height / 2f)
+            } else {
+                val vLoc = IntArray(2); view.getLocationOnScreen(vLoc)
+                android.graphics.PointF(vLoc[0] + view.width / 2f, vLoc[1] + view.height / 2f)
+            }
+        } catch (_: Exception) {
+            android.graphics.PointF(view.width / 2f, view.height / 2f)
+        }
+    }
+
+    /** 屏幕坐标圆心 → [view] 局部坐标，并 clamp 进 view 范围内。 */
+    private fun localCenterOf(view: View, screen: android.graphics.PointF?): android.graphics.PointF {
         val w = view.width.toFloat()
         val h = view.height.toFloat()
         val fallback = android.graphics.PointF(w / 2f, h / 2f)
-        if (w <= 0f || h <= 0f) return fallback
-        // 优先用「被点击的那个按钮」当圆心；拿不到时退回顶栏菜单按钮
-        val a = anchorView ?: findViewById<View>(R.id.menuButton) ?: return fallback
+        if (w <= 0f || h <= 0f || screen == null) return fallback
         return try {
             val vLoc = IntArray(2); view.getLocationOnScreen(vLoc)
-            val aLoc = IntArray(2); a.getLocationOnScreen(aLoc)
-            val cx = aLoc[0] - vLoc[0] + a.width / 2f
-            val cy = aLoc[1] - vLoc[1] + a.height / 2f
-            android.graphics.PointF(cx.coerceIn(0f, w), cy.coerceIn(0f, h))
+            android.graphics.PointF(
+                (screen.x - vLoc[0]).coerceIn(0f, w),
+                (screen.y - vLoc[1]).coerceIn(0f, h)
+            )
         } catch (_: Exception) {
             fallback
         }
@@ -1325,7 +1358,7 @@ class MainActivity : AppCompatActivity() {
             view, cx, cy, from.coerceAtLeast(0f), to.coerceAtLeast(0f)
         )
         revealAnimator = anim
-        anim.duration = 320L
+        anim.duration = REVEAL_MS
         anim.interpolator = android.view.animation.DecelerateInterpolator(1.6f)
         anim.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationEnd(a: android.animation.Animator) {
@@ -1646,7 +1679,7 @@ class MainActivity : AppCompatActivity() {
                 // 防快速连点：切页动画（圆形揭示 320ms）未结束前的重复点击直接忽略，
                 // 避免同一帧内多次 addView/removeView + 生命周期清理并发，导致闪退。
                 val now = System.currentTimeMillis()
-                if (now - lastBottomSwitchAt < 320L) return@setOnClickListener
+                if (now - lastBottomSwitchAt < BOTTOM_DEBOUNCE_MS) return@setOnClickListener
                 lastBottomSwitchAt = now
                 selectBottomItem(i)
                 // 底部栏切换一律用平移动画，不要圆形揭示
@@ -2462,10 +2495,15 @@ class MainActivity : AppCompatActivity() {
             btn?.setOnClickListener {
                 if (lockedModifiers.contains(mod)) {
                     lockedModifiers.remove(mod)
+                    // 解锁：先清 tint 再换回原背景。顺序反了的话，上一步锁定时设的
+                    // 蓝色 tint 会把 kb_modifier_bg 整片涂成蓝的。
+                    btn.backgroundTintList = null
                     btn.setBackgroundResource(R.drawable.kb_modifier_bg)
+                    btn.setTextColor(resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
                 } else {
                     lockedModifiers.add(mod)
-                    btn.setBackgroundColor(0xFFA9C7FF.toInt())
+                    // 锁定态：浅蓝底必须配黑字，否则「浅底浅字」看不清。
+                    btn.applySolidStyle(0xFFA9C7FF.toInt(), 0xFF000000.toInt())
                 }
                 updateModifierStatus()
             }
