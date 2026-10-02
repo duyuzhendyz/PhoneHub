@@ -385,3 +385,38 @@ Git 4ae6273 已推送。归档 outputs/PhoneHub_swipe_seekbar_fix_20261002.apk�
 
 结果：编译/打包 BUILD SUCCESSFUL，装机 Success，pid 29847 存活无崩溃。
 Git 79047f7 已推送。归档 outputs/PhoneHub_stagger_all_20261002.apk。
+
+---
+
+## 十三、UI 集中修复（2026-10-02 深夜，按清单）
+
+### 13.1 渐显异常（所有页面的共同根因）
+
+之前只有「主页→功能页」的圆形揭示分支调用了 staggerChildrenIn；
+另外三条分支（滑动切换、反向返回、无旧页的首次显示）**完全没做渐显**，
+而底栏/滑动是全局导航 —— 所以感觉「所有界面都没有渐显」。
+修复：四条分支统一调用；新增 showNewPageWithStagger() 收敛「无旧页」那三处
+（removeAllViews + addView + doOnPreDraw stagger），保证任何进入路径都有渐显。
+
+### 13.2 逐项修复
+
+| 页面 | 问题 | 修改 |
+|---|---|---|
+| 设置 | 显示设置卡片里的横向细线 | 直接删除该 View |
+| 媒体控制 | 外层仍叫「远程控制」 | FuncInfo 名称改为「媒体控制」（页面标题早已是媒体控制）|
+| 媒体控制 | 接受电脑声音开关动画太快 | 反射改 SwitchCompat.THUMB_ANIMATION_DURATION，×max(1.3, 全局倍率) |
+| 文件传输 | 历史缩略图消失（文件还在）| 缓存图读不到时回退 loadOrMakeThumb 现场重建，而不是留白 |
+| 剪贴板 | 内容过长无法下拖 | 当前剪贴板文本框限高 180dp + 内部滚动，长内容框内滚动，下方组件始终可见 |
+| 投屏 | 无画面时投屏层穿透到透明页 | 进入时不预显示 mirrorFrame；收到首帧才 VISIBLE；无帧超时/离开页面时 GONE |
+| 通知 | 分类组件无圆角、配色不对 | 分类条改圆角 18dp + 强调色/surfaceContainerHigh + outline 描边，全部引用主题变量 |
+| 推送网页 | 上方提示文字用了卡片样式 | 去掉 bg_card，改正文/提示文本样式 |
+
+### 13.3 说明
+
+- 开关动画时长在 SwitchCompat 里是 private static final，无公开 API，只能反射；
+  改的是类静态字段，对所有开关生效。
+- 投屏层穿透：mirrorFrame 是 FrameLayout + SurfaceView + 黑底，全屏后压在页面最底；
+  透明背景的推送网页会透出来。现在无画面就 GONE。
+
+结果：编译/打包 BUILD SUCCESSFUL，装机 Success，pid 4887 存活无崩溃。
+Git ef51c05 / 2a18cdc 已提交。归档 outputs/PhoneHub_ui_fix_20261002.apk、PhoneHub_ui_fix_v2_20261002.apk。

@@ -1129,9 +1129,7 @@ class MainActivity : AppCompatActivity() {
                 newView.translationX = startX
                 oldView.alpha = 1f
                 newView.doOnPreDraw {
-                    // 滑动切换（底栏 / 左右滑）同样要组件渐显 —— 之前这条分支里没有 stagger，
-                    // 于是从底栏切页、滑动切页时组件都是硬出现，看着就是「所有界面都没有渐显」。
-                    staggerChildrenIn(newView, animMs(60L))
+                    staggerChildrenIn(newView, animMs(40L))
                     // M3 emphasized 曲线：起步快、尾巴长，比纯减速更有「惯性」
                     val curve = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
                     newView.animate()
@@ -1208,9 +1206,8 @@ class MainActivity : AppCompatActivity() {
                     pageContainer.addView(oldView)
                     oldView.doOnPreDraw {
                         if (oldView.parent != null) {
-                            // 返回时露出的新页面（通常是首页）同样逐项渐显 —— 之前反向分支
-                            // 只做了圆形收回，没给新页面做 stagger，返回时组件是硬出现的。
-                            staggerChildrenIn(newView, animMs(60L))
+                            // 返回时露出的新页面（通常是首页）同样逐项渐显。
+                            staggerChildrenIn(newView, animMs(40L))
                             // 关闭同样是「反向的开启动画」：先铺同款深色底，
                             // 圆收回圆心的同时把深色底一起淡出，进出观感对称。
                             val scrim = addRevealScrim(oldView)
