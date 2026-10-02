@@ -72,3 +72,21 @@
   0dp 会被压成 0 高（剪贴板页历史列表就这么消失过）。改固定 dp 高度 + 列表自身滚动。
 - **给页面根容器做全屏/沉浸时，要把 `pageContainer` 里其它子 View 摘掉**：切页动画期间旧页面还留在里面，
   背景透明的页面（推送网页等）会叠在下面透出来。缓存页 `removeView` 不销毁，退出时再 `addView` 装回。
+- ⚠️ **`ScrollView.addView(view, layoutParams)` 不能传自建 LayoutParams**（2026-10-03 踩到，直接闪退）：
+  ScrollView 只认自己 `generateDefaultLayoutParams()` 生成的 `FrameLayout.LayoutParams`，
+  传别的进去要么整页塌成 0 高、要么 `ClassCastException`。要设尺寸就改子 View 自己的 params。
+- ⚠️ **`mainContainer.getChildAt(1)` 是 `pageContainer`，不是 tab 条**（2026-10-03）：
+  子 view 顺序 = titleBar(0) / pageContainer(1) / bottomBar(2)。代码里写
+  `getChildAt(1) as? HorizontalScrollView` 会 cast 成 null、静默什么都不做；
+  更糟的是有人拿它当「tab 条」设 GONE → pageContainer 消失 → LinearLayout 里只剩
+  bottomBar，**底部条被顶到页面最上面**。隐藏/恢复顶栏一律用 `findViewById(R.id.mainContainer)` +
+  `getChildAt(0)`，**永远别碰 getChildAt(1)**。
+- **转场纯黑空档**（2026-10-03 修）：`addRevealScrim` 的 scrim 若等 stagger 全淡入完才淡出，
+  中间就是整页纯黑 0.几秒。修法两条：scrim 透明度 0xC0 → 0x38；淡出时机提前到
+  `REVEAL_MS * 40 / 100`，与组件淡入**重叠**。
+- **图片铺满预览区用 cover（`maxOf`）不是 contain（`minOf`）**（2026-10-03）：
+  投屏预览 `mirrorBaseScale` 原来用 `minOf` → 16:9 画面进竖屏窄长条，上下各留一大截黑边。
+  预览窗口的语义就是「看画面」，要铺满并让 ImageView 自己裁掉溢出部分。
+- **SeekBar 一定要显式配色**（2026-10-03）：AppTheme 走 M3，默认轨道色在深色卡片上几乎看不见，
+  表现为「一条莫名其妙的横向细横线」。补 `progressTint` / `progressBackgroundTint` /
+  `thumbTint` / `backgroundTint`（accent + colorSurfaceContainerHighest）。

@@ -777,11 +777,17 @@ class MainActivity : AppCompatActivity() {
             systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
         supportActionBar?.hide()
-        val mainContainer = findViewById<LinearLayout>(R.id.mainContainer)
-        val titleBar = mainContainer?.getChildAt(0) as? android.widget.LinearLayout
-        val tabScroll = mainContainer?.getChildAt(1) as? android.widget.HorizontalScrollView
+        // ⚠️ mainContainer 的子 view 顺序是：titleBar(0) / pageContainer(1) / bottomBar(2)。
+        // 原来这里写的是 `getChildAt(1) as? HorizontalScrollView`，而 getChildAt(1)
+        // 其实是 **pageContainer**（SwipeFrameLayout），cast 失败得到 null，
+        // 于是 `tabScroll?.visibility = GONE` 什么也没做。
+        // 真正的后果在退出全屏时暴露：`titleBar` 被 GONE、pageContainer 也 GONE，
+        // LinearLayout 里只剩 bottomBar —— **底部条被顶到页面最上面**，
+        // 而用户还看到 titleBar 里的「PhoneHub / 已连接」压在它上面。
+        // 现在只按 id 显式取该藏的（顶栏），pageContainer 绝不碰。
+        findViewById<View>(R.id.menuButton)?.visibility = View.GONE
+        val titleBar = findViewById<LinearLayout>(R.id.mainContainer)?.getChildAt(0)
         titleBar?.visibility = View.GONE
-        tabScroll?.visibility = View.GONE
         allUiComponents.forEach { it?.visibility = View.GONE }
         // 需求：进入「全屏查看电脑画面」后不显示底部栏
         findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.GONE
@@ -841,11 +847,10 @@ class MainActivity : AppCompatActivity() {
             show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         }
         supportActionBar?.show()
-        val mainContainer = findViewById<LinearLayout>(R.id.mainContainer)
-        val titleBar = mainContainer?.getChildAt(0) as? android.widget.LinearLayout
-        val tabScroll = mainContainer?.getChildAt(1) as? android.widget.HorizontalScrollView
-        titleBar?.visibility = View.VISIBLE
-        tabScroll?.visibility = View.VISIBLE
+        // 与 enterMirrorFullscreen 对称：只恢复顶栏，绝不碰 pageContainer。
+        // （原来这里同样把 getChildAt(1) 当 tabScroll，恢复时它早已不是原来那个语义。）
+        findViewById<View>(R.id.menuButton)?.visibility = View.VISIBLE
+        findViewById<LinearLayout>(R.id.mainContainer)?.getChildAt(0)?.visibility = View.VISIBLE
         mirrorFullscreenComponents?.forEach { it?.visibility = View.VISIBLE }
         // 需求：退出全屏后不显示底部栏
         findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.VISIBLE
@@ -1236,12 +1241,18 @@ class MainActivity : AppCompatActivity() {
                         revealStarted[0] = true
                         // 顺序很重要：先在首帧前把「菜单项」置零，再开揭示。
                         // 揭示的覆盖率过 85% 后，这些项按每项 4 帧交错淡入。
-                        val staggerTotal = staggerChildrenIn(newView, STAGGER_START_MS)
-                        // 层次感：先在**背景层**铺一层比当前背景更深的底色，
-                        // 等整页组件渐显完成后才淡出，回到当前主题背景色。
+                        staggerChildrenIn(newView, STAGGER_START_MS)
+                        // 层次感：在**背景层**铺一层比当前背景略深的底色。
+                        // 淡出时机见下（与组件淡入重叠，避免出现纯黑空档）。
                         val scrim = addRevealScrim(newView)
                         revealCircle(newView, localCenterOf(newView, lastRevealCenter), 0f, maxRadius) {}
-                        newView.postDelayed({ fadeOutRevealScrim(scrim) }, staggerTotal.coerceAtLeast(REVEAL_MS))
+                        // ⚠️ scrim 淡出的时机：原来等 staggerTotal（整页组件全部淡入完）
+                        // 才开始淡出，而淡出本身还要 220ms —— 中间那段就是「扩散动画结束后
+                        // 整页纯黑 0.几秒」。现在提前到揭示动画播到一半就开始淡出，
+                        // 与后面组件的淡入**重叠**进行，全程都不会出现纯黑帧。
+                        newView.postDelayed({
+                            fadeOutRevealScrim(scrim)
+                        }, (REVEAL_MS * 40 / 100).coerceAtLeast(80L))
                         newView.postDelayed({
                             if (oldView.parent != null && oldView !== newView) pageContainer.removeView(oldView)
                         }, REVEAL_MS + 40L)
@@ -1565,9 +1576,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 揭示深色底的颜色：与页面背景同色相，但更深、带一点透明度。 */
+    /**
+     * 揭示深色底的颜色。
+     *
+     * ⚠️ 原来是 0xC0（75% 不透明）的深色。问题：淡出动画是在**整页组件全部淡入之后**
+     * 才开始的，而组件淡入期间页面底色就是这层深色 —— 于是「扩散动画播完」到
+     * 「scrim 开始淡出」之间有 0.几秒整页纯黑（用户报的「动画扩散完后会有 0.几秒的纯黑时刻」）。
+     *
+     * 现在把 scrim 压到很淡（0x38 ≈ 22%）：仍能看出「扩散出来的圈比背景略深」的层次，
+     * 但不会盖到「一片黑」，而且那 0.几秒的观感也几乎看不出来。
+     */
     private fun revealScrimColor(): Int =
-        (resolveAttrColor(android.R.attr.colorBackground) and 0x00FFFFFF) or (0xC0 shl 24)
+        (resolveAttrColor(android.R.attr.colorBackground) and 0x00FFFFFF) or (0x38 shl 24)
 
     /** 揭示完成后把深色底淡回原背景。 */
     private fun fadeOutRevealScrim(scrim: View?) {
@@ -3143,13 +3163,13 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        scroll.addView(
-            root,
-            android.widget.FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
+        // ⚠️ 必须用单参 addView，不能传 LayoutParams。
+        // ScrollView.onMeasure 只认自己 generateDefaultLayoutParams() 生成的
+        // FrameLayout.LayoutParams(width=match_parent, height=wrap_content)；
+        // 传一个自己 new 的进去，ScrollView 会在 measure 时拿不到预期尺寸，
+        // 轻则整页塌成 0 高、重则抛 ClassCastException 直接闪退（用户报的「进入剪贴板闪退」）。
+        // 宽度/高度由 ScrollView 自己按「内容宽度 + wrap_content 高度」决定。
+        scroll.addView(root)
 
         // ===== 标题 =====
         val title = TextView(this).apply {
@@ -4371,9 +4391,18 @@ class MainActivity : AppCompatActivity() {
     // ============================== 电脑画面：缩放 / 平移 / 鼠标 ==============================
 
     /** "自适应铺满"的基准缩放（FIT_CENTER 那个 min 比例） */
+    /**
+     * 基准缩放：**铺满（cover）**，不是「完整显示」。
+     *
+     * 原来用 `minOf(w/imgW, h/imgH)` = contain：竖屏时投屏区是窄长条，
+     * 而电脑画面是 16:9 宽画幅，于是画面上下各留一大截黑边、中间只占很小一块 ——
+     * 用户报的「进入投屏后竖屏预览电脑画面的那个组件出来手机依然不对」。
+     * 预览窗口的意义就是看画面，改成 cover（取 max）后画面铺满整个预览区，
+     * 超出部分由 ImageView 自身裁掉，不会再看到黑边。
+     */
     private fun mirrorBaseScale(viewW: Float, viewH: Float): Float {
         if (mirrorImgW <= 0f || mirrorImgH <= 0f || viewW <= 0f || viewH <= 0f) return 1f
-        return minOf(viewW / mirrorImgW, viewH / mirrorImgH)
+        return maxOf(viewW / mirrorImgW, viewH / mirrorImgH)
     }
 
     /** 把平移限制在画面范围内（缩放为 1 时不允许平移，否则会拖出黑边） */
