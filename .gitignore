@@ -105,3 +105,4 @@ outputs/
 # 本地手工备份目录（源码副本 / UI 备份，非权威内容，体积大）
 _phone_code_backup_20261001/
 _ui_backup_20261001/
+_apkx/  
