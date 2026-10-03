@@ -141,3 +141,9 @@
   `gradle clean assembleDebug` 一次就好（耗时约 10~20 分钟，耐心等）。
   校验手段：`zipfile` 读 `app/build/intermediates/compile_and_runtime_not_namespaced_r_class_jar/debug/processDebugResources/R.jar`
   里的 `com/phonehub/R$id.class`，确认新字段在不在。
+- ⚠️ **判断「要不要播入场动画」不能只看 `visibility != VISIBLE`**（2026-10-03 踩过）：
+  `setupScreen`（连接页）在 XML 里**默认就是 VISIBLE**，判据恒为 false，
+  渐显一次都没播出来。**用显式的 `xxxStaggerPending` 闸门 + 幂等的 play 函数**，
+  并在 `doOnPreDraw` 之外补一层 `post { }`（页面含 EditText 时 preDraw 可能被
+  输入法/焦点变化打断而迟迟不来）。「自上而下」由 `staggerChildrenIn` 内部
+  按屏幕 y 排序天然保证，不用另写排序逻辑。

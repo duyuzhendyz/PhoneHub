@@ -749,75 +749,6 @@ class MainActivity : AppCompatActivity() {
 
         // 运行时自动启动轨迹记录：打开 App 即自动尝试连接电脑并上传（除非已运行）
         autoStartTrackService()
-
-        // 启动画面：图标放大 + 标题浮出 + 整页淡出（抖音那套观感）
-        playSplash()
-    }
-
-    /**
-     * 启动画面入场动画（对齐抖音）。
-     *
-     * 抖音的观感拆成四段，这里逐段复刻：
-     *   1. 图标从**小尺寸**（0.72×）带弹性放大到 1.12×，再落回 1.0× —— 经典的「弹一下」；
-     *   2. 标题文字在图标稳定后淡入 + 轻微上移；
-     *   3. 两者一起**缩小上移让位**（模拟抖音打开后内容顶上来），把画面交还给下面那页；
-     *   4. 整层 splash 淡出并置 GONE。
-     *
-     * 关键约束：动画期间 splash 是**可点击且 focusable**（XML 里已设），
-     * 否则用户一按屏幕就把点击透传给了下面还没准备好的页面。
-     */
-    private fun playSplash() {
-        val splash = findViewById<FrameLayout>(R.id.zSplashScreen) ?: return
-        val icon = findViewById<android.widget.ImageView>(R.id.zSplashIcon) ?: return
-        val title = findViewById<TextView>(R.id.zSplashTitle) ?: return
-
-        val iScale = animMs(560L)
-        val iFade = animMs(240L)
-
-        // 第 1 段：图标弹入。0.72 → 1.12 → 1.0，用 Overshoot 收尾。
-        icon.scaleX = 0.72f; icon.scaleY = 0.72f
-        icon.alpha = 0f
-        icon.animate()
-            .alpha(1f).setDuration(iFade).setStartDelay(animMs(60L)).start()
-        icon.animate()
-            .scaleX(1.12f).scaleY(1.12f)
-            .setDuration((iScale * 0.62f).toLong())
-            .setInterpolator(android.view.animation.DecelerateInterpolator(1.4f))
-            .withEndAction {
-                // 第 2 段：回落到 1.0，同时标题淡入
-                icon.animate().scaleX(1f).scaleY(1f)
-                    .setDuration((iScale * 0.38f).toLong())
-                    .setInterpolator(android.view.animation.OvershootInterpolator(0.9f))
-                    .start()
-                title.animate().alpha(1f).translationY(0f)
-                    .setStartDelay(animMs(70L)).setDuration(animMs(300L))
-                    .start()
-            }
-            .start()
-
-        // 第 3+4 段：整体缩小上移 + 淡出，把画面交还给下面那页
-        val holdMs = (animScale() * 520L).toLong()
-        val exitAt = iFade + iScale * 62 / 100 + holdMs
-        splash.postDelayed({
-            val shrinkMs = animMs(300L)
-            val curve = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
-            listOf(icon, title).forEach { v ->
-                v.animate()
-                    .scaleX(0.86f).scaleY(0.86f)
-                    .translationY(-dp(24).toFloat())
-                    .setDuration(shrinkMs).setInterpolator(curve)
-                    .start()
-            }
-            splash.animate()
-                .alpha(0f)
-                .setStartDelay(animMs(90L))
-                .setDuration(animMs(240L))
-                .withEndAction {
-                    splash.visibility = View.GONE
-                    splash.animate().cancel()
-                }
-                .start()
-        }, exitAt)
     }
 
     override fun onDestroy() {
@@ -7074,6 +7005,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 连接页渐显是否「待播」。
+     *
+     * `updateSetupVisibility()` 会被连接状态 polling 反复调用，每次都进这个分支，
+     * 所以不能靠它自己触发动画 —— 用这个标记做一次性闸门，
+     * 保证「一次显示只播一次」，不会连着闪。
+     */
+    private var setupStaggerPending = false
+
+    /** 播一次连接页的自上而下渐显（同一时刻只播一次）。 */
+    private fun playSetupStaggerOnce() {
+        if (!setupStaggerPending) return
+        if (setupScreen.visibility != View.VISIBLE) return
+        setupStaggerPending = false
+        staggerChildrenIn(setupScreen, 0L)
+    }
+
     private fun updateSetupVisibility() {
         Handler(Looper.getMainLooper()).post {
             val isConnected = ConnectionManager.connectionState.value == ConnectionManager.ConnectionState.CONNECTED
@@ -7082,18 +7030,25 @@ class MainActivity : AppCompatActivity() {
                 mainContainer.visibility = View.VISIBLE
                 if (pageContainer.childCount == 0) switchTab(0)
             } else {
-                // 需求：连接页也做成渐显。
-                // setupScreen 是 XML 布局、不走 pageContainer 的切页动画，
-                // 所以这里自己调 staggerChildrenIn —— 它和切页用的是同一套收集规则，
-                // 观感才一致。
-                // 只在「从隐藏变可见」的那一刻播，否则连接状态每变一次（polling 回调）
-                // 就重播一遍，控件会反复闪。
-                val wasHidden = setupScreen.visibility != View.VISIBLE
+                // 需求：连接页也做成**自上而下逐项**渐显。
+                // setupScreen 是 XML 布局、不走 pageContainer 的切页动画，所以直接调
+                // staggerChildrenIn —— 它内部本来就按屏幕 y 排序，视觉上就是自上而下。
+                //
+                // ⚠️ 不能用「之前是不是隐藏」来判断要不要播：setupScreen 在 XML 里
+                // **默认就是 VISIBLE**（没写 visibility），冷启动进连接页时
+                // wasHidden 恒为 false → 渐显一次都播不出来（之前就是这样"没动画"）。
+                // 改用显式的「已播过」标记，且**每次真正显示出来都重播**——
+                // 用户断开连接后回到连接页，理应再看到一次入场。
                 setupScreen.visibility = View.VISIBLE
                 mainContainer.visibility = View.GONE
-                if (wasHidden) {
-                    setupScreen.doOnPreDraw { staggerChildrenIn(setupScreen, 0L) }
-                }
+                // 「自上而下」的节奏由 staggerChildrenIn 负责（它按屏幕 y 排序），
+                // 这里从 0 延迟起播即可。
+                setupStaggerPending = true
+                // doOnPreDraw 只挂在「即将绘制」这一帧上。连接页有 EditText、
+                // 可能被输入法/焦点变化打断，导致这一帧迟迟不来 → 动画不播。
+                // 再 post 一层兜底：下一帧一定触发，且闸门保证不会播两次。
+                setupScreen.doOnPreDraw { playSetupStaggerOnce() }
+                setupScreen.post { playSetupStaggerOnce() }
             }
         }
     }
