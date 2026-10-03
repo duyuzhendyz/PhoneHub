@@ -147,3 +147,9 @@
   并在 `doOnPreDraw` 之外补一层 `post { }`（页面含 EditText 时 preDraw 可能被
   输入法/焦点变化打断而迟迟不来）。「自上而下」由 `staggerChildrenIn` 内部
   按屏幕 y 排序天然保证，不用另写排序逻辑。
+- ⚠️ **改 public.xml 的标准顺序**（2026-10-03 定的，照做能一次过）：
+  ① **先**改 public.xml（末尾 + z 前缀 + 续编号）→ ② 脚本自检
+  （id 数 / 编号连续 / 字母序 / 全表 id 唯一 / 老 id 值未变）→ ③ 再动布局和 Kotlin
+  → ④ **`gradle clean assembleDebug`**（改了 public.xml 必须 clean）。
+  顺序反了或漏 ④ 就会 NoSuchFieldError。splash 淡出结束记得复位
+  `splash.alpha / icon.scale / title.alpha / translationY`，避免 Activity 重建时残留 alpha=0。
