@@ -75,6 +75,12 @@ import java.util.Calendar
 
 class MainActivity : AppCompatActivity() {
     private lateinit var setupScreen: LinearLayout
+    // 连接页的两种连接方式（局域网/端口 与 Cloudflare 隧道）做成左右两页，见 setupConnectionPager()
+    private lateinit var setupTabs: com.google.android.material.tabs.TabLayout
+    private lateinit var setupSwipe: SwipeFrameLayout
+    private lateinit var setupPageLan: View
+    private lateinit var setupPagePaw: View
+    private var setupPage = 0
     private lateinit var mainContainer: LinearLayout
     private lateinit var ipInput: EditText
     private lateinit var portInput: EditText
@@ -718,6 +724,9 @@ class MainActivity : AppCompatActivity() {
 
         connectBtn.applyDarkTheme(primary = true)
         connectBtn.setOnClickListener { attemptConnect() }
+
+        // 两种连接方式（局域网/端口 ↔ Cloudflare 隧道）拆成左右两页，不再平铺
+        setupConnectionPager()
 
         // 首次使用授权卡片：绑定按钮 + 首次进入判断（无障碍已开就直接跳通知使用权）
         setupFirstRunPermissions()
@@ -7164,6 +7173,87 @@ class MainActivity : AppCompatActivity() {
         if (acc && !notif && autoJump) {
             Toast.makeText(this, "无障碍已开启，请再开启通知使用权", Toast.LENGTH_LONG).show()
             openNotifListenSettings()
+        }
+    }
+
+    /**
+     * 连接页的两种连接方式：**局域网/端口直连** 与 **Cloudflare 隧道**，各占一页。
+     *
+     * 原先两种表单全平铺在一屏里，要滚很久才能看到隧道那一段，且两套 Token 输入框
+     * 长得一样容易填错。现在用 TabLayout + SwipeFrameLayout（与「首页↔设置」同一套手势容器）
+     * 左右拖动或点标签切换。
+     */
+    private fun setupConnectionPager() {
+        setupTabs = findViewById(R.id.zSetupTabs)
+        setupSwipe = findViewById(R.id.zSetupSwipe)
+        setupPageLan = findViewById(R.id.zSetupPageLan)
+        setupPagePaw = findViewById(R.id.zSetupPagePaw)
+
+        setupTabs.addTab(setupTabs.newTab().setText("局域网 / 端口"))
+        setupTabs.addTab(setupTabs.newTab().setText("Cloudflare 隧道"))
+        setupTabs.addOnTabSelectedListener(
+            object : com.google.android.material.tabs.TabLayout.OnTabSelectedListener {
+                override fun onTabSelected(tab: com.google.android.material.tabs.TabLayout.Tab) {
+                    showSetupPage(tab.position, animate = true)
+                }
+                override fun onTabUnselected(tab: com.google.android.material.tabs.TabLayout.Tab) {}
+                override fun onTabReselected(tab: com.google.android.material.tabs.TabLayout.Tab) {}
+            })
+
+        // 左右拖动切页。onSwipe 的约定：+1 = 向右滑、-1 = 向左滑（见 SwipeFrameLayout）。
+        // 向左滑 = 看右边那一页，所以目标页是 setupPage - dir。
+        setupSwipe.swipeEnabled = true
+        setupSwipe.onSwipe = { dir ->
+            val target = (setupPage - dir).coerceIn(0, 1)
+            if (target != setupPage) {
+                // 走 tab 选中，再由上面的监听器统一调 showSetupPage —— 保证标签与页面永远同步
+                setupTabs.getTabAt(target)?.select()
+            }
+        }
+        showSetupPage(0, animate = false)
+    }
+
+    /** 切到第 [index] 页（0=局域网/端口，1=Cloudflare 隧道）。 */
+    private fun showSetupPage(index: Int, animate: Boolean) {
+        val incoming = if (index == 0) setupPageLan else setupPagePaw
+        val outgoing = if (index == 0) setupPagePaw else setupPageLan
+        val prev = setupPage
+        setupPage = index
+
+        val w = setupSwipe.width.coerceAtLeast(1).toFloat()
+        if (!animate) {
+            incoming.animate().cancel()
+            outgoing.animate().cancel()
+            incoming.visibility = View.VISIBLE
+            incoming.translationX = 0f
+            incoming.alpha = 1f
+            outgoing.visibility = View.GONE
+            outgoing.translationX = 0f
+            outgoing.alpha = 1f
+            return
+        }
+        // ⚠️ 不能用「incoming 已经 VISIBLE 就直接 return」跳过：上一次切换还没播完就反向
+        // 滑动时，那一页虽然还是 VISIBLE，但 alpha/translationX 停在中间值上，早退会让它
+        // 卡在半透明 + 偏移的状态。所以每次都统一复位再重播。
+        // 1 = 新页从右侧推入；-1 = 从左侧推入
+        val dir = if (index >= prev) 1 else -1
+        val ms = animMs(260L)
+        incoming.animate().cancel()
+        outgoing.animate().cancel()
+        incoming.visibility = View.VISIBLE
+        incoming.translationX = dir * w
+        incoming.alpha = 1f
+        incoming.animate().translationX(0f).setDuration(ms).start()
+        // 新页的组件跟着做一次自上而下渐显，跟其它页面的入场节奏一致
+        incoming.postDelayed({ if (incoming.visibility == View.VISIBLE) staggerChildrenIn(incoming, 0L) }, 40L)
+        if (outgoing.visibility == View.VISIBLE) {
+            // 旧页反向推出一小段并淡出，读起来是一个连贯的推进动作（同 switchTab 的处理）
+            outgoing.animate().translationX(-dir * w * 0.25f).alpha(0f).setDuration(ms)
+                .withEndAction {
+                    outgoing.visibility = View.GONE
+                    outgoing.translationX = 0f
+                    outgoing.alpha = 1f
+                }.start()
         }
     }
 

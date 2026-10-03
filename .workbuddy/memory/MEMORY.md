@@ -36,7 +36,10 @@
 - AppTheme = `Theme.Material3.Dark.NoActionBar`；按钮底色**唯一色源 = `?attr/colorPrimary`（#A9C7FF）**，**不要用 `AppBackground.accent`**（accent 只做点击/选中反馈）。
 - M3 下 `<Button>` = MaterialButton，改底色**只能用 `backgroundTintList`**；⚠️ **绝不「先 `backgroundTintList=TRANSPARENT` 再 `setBackground`」**（背景整片消失、只剩一行字）。封装：`applyDarkTheme()` / `applySolidStyle()`。
 - 弹窗一律 `MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Material3_MaterialAlertDialog)`。Switch 不写死 `thumbTint`/`trackTint`。下拉框 `backgroundTint=colorPrimary` + `popupBackground=colorSurface`。SeekBar 必须显式配色。
-- 🚨 **`res/values/public.xml` 是锁死的资源 ID 表**：新增 id 必须**在 id 段末尾追加 + `z` 前缀 + 续编号**，然后 `clean` 重编（不登记 → 后面 id 全错位 → onCreate NPE，报错行极具误导性）。**千万别重排整段。**
+- **新增 id**：仍按老规矩在 `public.xml` 的 id 段**末尾追加 + `z` 前缀 + 续编号**（保持文件惯例，无害），
+  但实测**该文件里写的 `id=` 值 AAPT2/AGP 并不采纳**（会重新分配，详见 PITFALLS.md §J）。
+  真正必须做的是 **`gradle clean assembleDebug`**（增量编译的 R 类会过期 → `NoSuchFieldError`/NPE）。
+  **千万别重排整段。** clean 全量构建约 24 分钟，别随便触发。
 - **overlay（splash / 悬浮控件）必须放成容器最后一个子 View**（FrameLayout 先加的在底层，否则被整个盖住且不报错）。
 - **预览/画面区千万别写 `visibility="gone"`**（会被渐显收集跳过 + 占位失衡），空画面显示黑底 + 状态文字。
 - **ScrollView 里不用 `0dp+weight`、不放 ListView**；`ScrollView.addView` 不能传自建 LayoutParams。

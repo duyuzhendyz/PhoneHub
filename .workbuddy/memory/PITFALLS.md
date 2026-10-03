@@ -136,3 +136,29 @@
   状态，光恢复标志位不够，必须重新拉起**（本项目：`pcAudioListening` 为真时重新 `enablePcAudio()`）。
 - 连接页输入框统一用 `@drawable/bg_input`（圆角 14dp），别用裸 `?attr/colorSurfaceVariant`（直角）。
 - 验证 APK 资源是否真编进去：`aapt2 dump xmltree --file res/layout/xxx.xml app-debug.apk`。
+
+## I. 连接页「左右两页切换」的做法（2026-10-03）
+- 需求形态：两种连接方式（局域网/端口 与 Cloudflare 隧道）不要平铺，改成左右拖动切换。
+- 实现：`TabLayout` + **项目已有的 `SwipeFrameLayout`**（首页↔设置同一套手势容器）→ 零新依赖。
+  容器里放两个 `ScrollView` 页（一个默认 `gone`），`showSetupPage(index, animate)` 用
+  translationX + alpha 做推挤切换；手势回调里**只调 `tab.select()`**，由 `OnTabSelectedListener`
+  统一驱动切页 —— 标签与页面永不脱节。
+- ⚠️ **切页函数不能用「目标页已 VISIBLE 就 return」**：动画没播完就反向滑动时，那一页仍是
+  VISIBLE 但 alpha/translationX 是中间值，早退会把它卡在半透明+偏移。每次都要复位两页的状态。
+- ⚠️ 放进 `SwipeFrameLayout` 的页里**不要有横向滚动控件**（`HorizontalScrollView`/`SeekBar`/
+  ViewPager）——`wantsHorizontalDrag()` 会把整串手势让给它们，翻页就失效。
+- 挪动布局里的整块内容用脚本按锚点搬移 + `ET.parse()` 自检 + 比对 `@+id` 集合（新增/丢失），
+  比手改几十行靠谱。
+
+## J. ⚠️ public.xml 的 id 值其实不生效（2026-10-03 实测，纠正旧认知）
+- 实测：在 `res/values/public.xml` 里声明 `id="0x7f0802a8"`，构建后 `aapt2 dump resources` 得到的是
+  `0x7f0802f3`；`setupScreen` 声明 `0x7f080257` 实际 `0x7f08029f`。**AAPT2/AGP 会重新分配**，
+  文件里写的 id 属性没被采纳（文件本身也不会被构建改写）。
+- 不影响运行：R 类与布局的 `@+id/` 出自同一次 aapt2 运行，值自洽，`findViewById` 正常。
+- 所以「新增 id 不登记 public.xml → 老控件 findViewById 拿到别的视图 → onCreate NPE」这个旧结论
+  **很可能是误判**，真凶更可能是**增量编译的 R 类过期**（同目录 MEMORY.md 里 `NoSuchFieldError` 那条）。
+- 实操建议：新增 id 仍按老规矩登记（保持文件惯例，无害），但**真正必须做的是
+  `gradle clean assembleDebug`**；clean 全量构建约 24 分钟，不要轻易触发。
+- 校验手段：`aapt2 dump resources app-debug.apk | grep "id/xxx"` 看实际值；
+  `aapt2 dump xmltree --file res/layout/xxx.xml app-debug.apk` 看布局是否真编进去。
+  注意 **aapt2/adb 都不认 `/f/...` 这种 Git Bash 路径，要写 `F:/...`**。
