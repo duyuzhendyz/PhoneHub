@@ -115,3 +115,29 @@
   ① GONE 的 View 被 `collectStaggerItems` 跳过 → 整页唯一硬出现的块（"没有渐显"）；
   ② 不占位 → 页面 `weight=1` 分配失衡，下面按钮全被顶到页面顶部。
   空画面就让它显示黑底 + 状态提示文字，和摄像头页一致。
+- 🚨🚨 **`res/values/public.xml` 是锁死的资源 ID 表 —— 新增任何 id 必须在里面登记，否则必崩**（2026-10-03 踩过）。
+  它把 733 个 id 全部固定成 `0x7f080000` 起的连续值（如 `tokenInput=0x7f0802a8`）。
+  新增一个 id（如 splash 的三个控件）却不登记 → AAPT 自行分配、**把它后面所有已锁定 id 顶偏**，
+  运行时 `findViewById(R.id.tokenInput)` 拿到别的 id 的视图 → **NPE 崩在 onCreate**：
+  `java.lang.NullPointerException: findViewById(...) must not be null`。
+  **症状极具有误导性**（报错行指向一个跟新代码毫无关系的老控件），不知道这张表就查不出来。
+- **往 public.xml 加 id 的正确姿势**（别重排整段！）：
+  1. 只在 **id 段末尾追加**，续编号（原 730 个的 ID 一个都不动）；
+  2. 新 id 用 **`z` 前缀**（`zSplashIcon`/`zSplashScreen`/`zSplashTitle`）—— 这张表是
+     **严格字母序**的，`z*` 天然排在 `x_right` 之后，插中间就得给后面 100+ 个全部重编号；
+  3. 三条之间也要按字母序（`zSplashIcon` < `zSplashScreen` < `zSplashTitle`，
+     注意大写 `S` > 小写 `i`），并**按这个顺序分配连续编号**；
+  4. 改完用脚本自检：id 数、编号连续、字母序、全表 id 唯一；
+  5. ⚠️ **千万别写脚本把整个 id 段按字母序重排** —— 编号是按**原文件出现顺序**连续分配的，
+     一重排就是几百处编号不连续（我踩过，`0x7f0802da` 之后全错位），`git checkout --` 回退重来。
+- **闪退/异常一定要先取堆栈再动手**（2026-10-03 的教训，配合上一条方法论）：
+  `adb logcat -d -b crash | tail -60` 或 `adb shell dumpsys dropbox --print`。
+  有了堆栈 3 秒定位；没有堆栈就**直接说抓不到**，别拿推测当结论连续改几版。
+- ⚠️ **改了 `public.xml`（增删 id）必须 `clean` 再重编**（2026-10-03 踩过）：
+  增删 id 后 `processDebugResources` 会正确生成新的 `R.jar`（`R$id` 里字段齐全），
+  但 **Kotlin 增量编译仍用缓存的 R 类** → 运行时
+  `java.lang.NoSuchFieldError: No field xxx of type I in class Lcom/phonehub/R$id;`。
+  看到这个报错**先怀疑增量缓存**，别去查 public.xml 写没写对：
+  `gradle clean assembleDebug` 一次就好（耗时约 10~20 分钟，耐心等）。
+  校验手段：`zipfile` 读 `app/build/intermediates/compile_and_runtime_not_namespaced_r_class_jar/debug/processDebugResources/R.jar`
+  里的 `com/phonehub/R$id.class`，确认新字段在不在。

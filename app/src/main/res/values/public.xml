@@ -3974,6 +3974,17 @@
     <public type="id" name="wrap_content_constrained" id="0x7f0802d7" />
     <public type="id" name="x_left" id="0x7f0802d8" />
     <public type="id" name="x_right" id="0x7f0802d9" />
+    <!-- 启动画面（splash）的三个 id。
+         ⚠️ 这张表把每个资源 id 都**锁死**了，新增 id 必须在这里登记，
+         否则 AAPT 会自行分配、把后面已锁定的 id 顶偏，运行时
+         findViewById(R.id.xxx) 拿不到视图 → onCreate 里
+         NullPointerException: findViewById(...) must not be null（必崩）。
+         ⚠️ 只能**追加到 id 段末尾**并续编号：这张表是严格字母序的
+         （s* 排在 x* 前面），插到中间就得给后面 100+ 个 id 全部重编号，
+         极易出错 —— 千万别重排整段。 -->
+    <public type="id" name="zSplashIcon" id="0x7f0802da" />
+    <public type="id" name="zSplashScreen" id="0x7f0802db" />
+    <public type="id" name="zSplashTitle" id="0x7f0802dc" />
     <public type="integer" name="abc_config_activityDefaultDur" id="0x7f090000" />
     <public type="integer" name="abc_config_activityShortDur" id="0x7f090001" />
     <public type="integer" name="app_bar_elevation_anim_duration" id="0x7f090002" />

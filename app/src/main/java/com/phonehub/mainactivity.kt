@@ -767,9 +767,9 @@ class MainActivity : AppCompatActivity() {
      * 否则用户一按屏幕就把点击透传给了下面还没准备好的页面。
      */
     private fun playSplash() {
-        val splash = findViewById<FrameLayout>(R.id.splashScreen) ?: return
-        val icon = findViewById<android.widget.ImageView>(R.id.splashIcon) ?: return
-        val title = findViewById<TextView>(R.id.splashTitle) ?: return
+        val splash = findViewById<FrameLayout>(R.id.zSplashScreen) ?: return
+        val icon = findViewById<android.widget.ImageView>(R.id.zSplashIcon) ?: return
+        val title = findViewById<TextView>(R.id.zSplashTitle) ?: return
 
         val iScale = animMs(560L)
         val iFade = animMs(240L)

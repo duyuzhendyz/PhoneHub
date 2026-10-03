@@ -12,7 +12,7 @@
          播完自己淡出并置 GONE，不参与后面任何页面逻辑。
          图标用 @mipmap/ic_main（与应用图标同一个，保证视觉一致）。 -->
     <FrameLayout
-        android:id="@+id/splashScreen"
+        android:id="@+id/zSplashScreen"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="?android:attr/colorBackground"
@@ -20,7 +20,7 @@
         android:focusable="true">
 
         <ImageView
-            android:id="@+id/splashIcon"
+            android:id="@+id/zSplashIcon"
             android:layout_width="140dp"
             android:layout_height="140dp"
             android:layout_gravity="center"
@@ -28,7 +28,7 @@
             android:src="@mipmap/ic_main" />
 
         <TextView
-            android:id="@+id/splashTitle"
+            android:id="@+id/zSplashTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center_horizontal"
