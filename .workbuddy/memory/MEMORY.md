@@ -106,3 +106,12 @@
   （用 AskUserQuestion 给几个具体选项，比自己脑补快得多）；真机调试先 `adb logcat -b crash`
   + `dumpsys dropbox --print` 取堆栈。注意 EMUI 吞 logcat、adb daemon 会被回收，
   设备经常 `offline`/`10060` 掉线 —— 抓不到证据就**直说抓不到**，别拿推测当结论交付。
+- 🔧 **做「预览区 / 画面区」这类组件，先去找项目里已有的同类页面照抄**（2026-10-03）：
+  投屏预览区我先后试过 GONE 占位、INVISIBLE 占位、2 秒自动收起，都不对；
+  用户一句「参考摄像头的相同组件」直接定了案 —— `page_camera.xml` 的 `FrameLayout`
+  就是 **VISIBLE + `0dp` + `weight=1`、不写 visibility、状态靠叠在中间的文字表达**。
+  **别自己发明方案，先 grep 同类页面。**
+- ⚠️ **预览/画面区千万别写 `visibility="gone"`**（2026-10-03 两个连环坑）：
+  ① GONE 的 View 被 `collectStaggerItems` 跳过 → 整页唯一硬出现的块（"没有渐显"）；
+  ② 不占位 → 页面 `weight=1` 分配失衡，下面按钮全被顶到页面顶部。
+  空画面就让它显示黑底 + 状态提示文字，和摄像头页一致。

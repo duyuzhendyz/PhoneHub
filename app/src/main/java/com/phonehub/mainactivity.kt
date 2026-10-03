@@ -1336,9 +1336,14 @@ class MainActivity : AppCompatActivity() {
                 ConnectionManager.sendMediaCommand("pc_stream_stop")
                 ConnectionManager.stopPcFramePolling()
                 ConnectionManager.stopPcAudioPolling()
-                // 退出全屏并隐藏画面区域
+                // 退出全屏并清空画面
                 if (isMirrorFullscreen) exitMirrorFullscreen()
-                pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.visibility = View.GONE
+                // ⚠️ 不要再把 mirrorFrame 设 GONE：它现在常驻可见、靠 weight=1 占满
+                // 剩余空间（对齐摄像头页）。设 GONE 会让下次进页面时画面区高度塌成 0，
+                // 「全屏 / 停止投屏」两个按钮被顶到页面顶部 —— 用户报的「投屏依然不好」。
+                // 只清 bitmap + 提示文字，重新进页面时自然回到「正在连接…」状态。
+                mirrorImageView?.setImageBitmap(null)
+                pageCache[8]?.findViewById<TextView>(R.id.mirrorStatus)?.text = "未启动"
             }
             9 -> { // 摄像头页
                 ConnectionManager.sendAction("camera_stop", emptyMap())
@@ -4201,15 +4206,18 @@ class MainActivity : AppCompatActivity() {
         // （电脑端 connection_manager 已支持 pc_stream_start 命令，等价于点它界面上那个按钮）。
         ConnectionManager.sendMediaCommand("pc_stream_start")
         ConnectionManager.startPcFramePolling(controlMode = true)
-        // 先不显示画面层：等真的收到第一帧再显示。
-        // 原来一进来就 VISIBLE，而「2 秒无帧自动收起」的计时器是**收到帧才启动**的 ——
-        // 电脑端始终没推画面时，这个黑底 + SurfaceView 就一直留着，
-        // 全屏后更是压在其它页面最底层，透明页面（推送网页）能透出来。
+        // ⚠️ 预览区常驻可见，对齐「共享摄像头」页的 cameraPreview 做法
+        // （那边 FrameLayout 从 XML 起就是 VISIBLE + weight=1，靠内部 status 文字提示状态，
+        //   不用「先 GONE、收到帧再显示」这套）。
         //
-        // ⚠️ 用 INVISIBLE 而不是 GONE：GONE 的 View 会被 collectStaggerItems 直接跳过，
-        // 于是预览区成了整页唯一硬出现的块（用户报「预览区域没有逐渐显示的动画」）。
-        // INVISIBLE 保留占位、不显示，但**能参与交错渐显**；真正要不要显示由收到帧决定。
-        mirrorFrame.visibility = View.INVISIBLE
+        // 之前这里设 GONE / INVISIBLE 想等第一帧再显示，带来两个问题：
+        //   1. GONE/INVISIBLE 的 View 会被 collectStaggerItems 跳过 → 预览区成了
+        //      整页唯一硬出现的块（用户报「预览区域没有逐渐显示的动画」）；
+        //   2. 预览区不占位时，下面「全屏 / 停止投屏」两个按钮被顶到画面上方，
+        //      页面观感和摄像头页不一致。
+        // 现在：一直 VISIBLE + weight=1 占满剩余空间，黑底空着就空着，
+        // 状态文字（mirrorStatus）叠在中间提示，跟摄像头页同一套观感。
+        mirrorFrame.visibility = View.VISIBLE
         status.text = "已连接 - 正在查看电脑画面..."
 
         // 全屏：点击最大化投屏区域，隐藏页面其他组件
@@ -6853,11 +6861,15 @@ class MainActivity : AppCompatActivity() {
                                 exitMirrorFullscreen()
                             }
                             mirrorImageView?.setImageBitmap(null)
-                            // 没有画面：把整个投屏层收起来。
-                            // 只清 bitmap 不够 —— FrameLayout(mirrorFrame) 仍是 VISIBLE，
-                            // 它的黑底 + SurfaceView 会一直留在页面里；不透明页面看不见，
-                            // 但「推送网页」这种透明背景页会透出下面那层，看着像投屏层穿透了。
-                            pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.visibility = View.GONE
+                            // 没有画面：只清 bitmap，**不再把预览区设 GONE**。
+                            // 预览区现在常驻可见（对齐摄像头页），它靠 weight=1 占满剩余空间，
+                            // 设 GONE 会让整个画面区消失、下面按钮顶上来，而且下次有帧时
+                            // 才切回 VISIBLE，中途整页高度会跳一下。
+                            // 空画面时就显示一层黑底 + 中间的状态文字，观感与摄像头页一致。
+                            pageCache[8]?.findViewById<TextView>(R.id.mirrorStatus)?.apply {
+                                text = "未收到电脑画面"
+                                visibility = View.VISIBLE
+                            }
                             ConnectionManager.sendMediaCommand("pc_stream_stop")
                             ConnectionManager.stopPcFramePolling()
                         }.also { frameTimeoutHandler.postDelayed(it, 2000) }
