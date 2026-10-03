@@ -203,6 +203,14 @@ class CameraWindow(QWidget):
                 pass
         self._display_timer.start()
 
+    def hideEvent(self, event):
+        """切走页面时停掉 16ms 刷新定时器（原先只在 closeEvent 停，切页不停）。"""
+        try:
+            self._display_timer.stop()
+        except Exception:
+            pass
+        super().hideEvent(event)
+
     def closeEvent(self, event):
         if self.mode == "phone":
             try:
