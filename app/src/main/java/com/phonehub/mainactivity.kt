@@ -750,79 +750,11 @@ class MainActivity : AppCompatActivity() {
         // 运行时自动启动轨迹记录：打开 App 即自动尝试连接电脑并上传（除非已运行）
         autoStartTrackService()
 
-        // 启动画面：抖音那套「图标放大 → 拉开 → 淡出」
-        playSplash()
+        // 启动画面由系统启动窗口承担（AppThemeStarting 的 windowBackground =
+        // 纯黑 + 居中 160dp 图标），Activity 内不再叠一层 splash ——
+        // 那样反而会在启动窗口之上再盖一层，图标偏小、还多一次淡入淡出。
     }
 
-    /**
-     * 启动画面入场动画（对齐抖音）。
-     *
-     * 抖音的观感拆成四段，这里逐段复刻：
-     *   1. 图标从**小尺寸**（0.72×）带惯性放大到 1.12×，再落回 1.0× —— 经典的「弹一下」；
-     *   2. 标题在图标稳定后淡入；
-     *   3. 两者一起**缩小上移让位**（模拟抖音打开后内容顶上来），把画面交还给下面那页；
-     *   4. 整层 splash 淡出并置 GONE。
-     *
-     * 时长全部走 [animMs]，跟设置页的「动画速度」倍率联动。
-     * ⚠️ 必须等**首帧绘制前**把初始状态设好（下面直接设 scaleX/alpha），
-     *    放到 doOnPreDraw 里就成了「先正常显示一帧再抹掉」，看起来是一闪一闪。
-     */
-    private fun playSplash() {
-        val splash = findViewById<FrameLayout>(R.id.zSplashScreen) ?: return
-        val icon = findViewById<android.widget.ImageView>(R.id.zSplashIcon) ?: return
-        val title = findViewById<TextView>(R.id.zSplashTitle) ?: return
-
-        val iScale = animMs(560L)
-        val iFade = animMs(240L)
-
-        // 第 1 段：图标弹入。0.72 → 1.12 → 1.0，收尾用 Overshoot。
-        icon.scaleX = 0.72f; icon.scaleY = 0.72f
-        icon.alpha = 0f
-        icon.animate()
-            .alpha(1f).setDuration(iFade).setStartDelay(animMs(60L)).start()
-        icon.animate()
-            .scaleX(1.12f).scaleY(1.12f)
-            .setDuration((iScale * 62 / 100))
-            .setInterpolator(android.view.animation.DecelerateInterpolator(1.4f))
-            .withEndAction {
-                // 第 2 段：回落到 1.0，同时标题淡入
-                icon.animate().scaleX(1f).scaleY(1f)
-                    .setDuration(iScale * 38 / 100)
-                    .setInterpolator(android.view.animation.OvershootInterpolator(0.9f))
-                    .start()
-                title.animate().alpha(1f).translationY(0f)
-                    .setStartDelay(animMs(70L)).setDuration(animMs(300L))
-                    .start()
-            }
-            .start()
-
-        // 第 3+4 段：整体缩小上移 + 淡出，把画面交还给下面那页
-        val exitAt = iFade + iScale * 62 / 100 + animMs(520L)
-        splash.postDelayed({
-            val curve = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
-            listOf(icon, title).forEach { v ->
-                v.animate()
-                    .scaleX(0.86f).scaleY(0.86f)
-                    .translationY(-dp(24).toFloat())
-                    .setDuration(animMs(300L)).setInterpolator(curve)
-                    .start()
-            }
-            splash.animate()
-                .alpha(0f)
-                .setStartDelay(animMs(90L))
-                .setDuration(animMs(240L))
-                .withEndAction {
-                    splash.visibility = View.GONE
-                    // 复位，避免下次（Activity 重建）复用时残留 alpha=0
-                    splash.animate().cancel()
-                    splash.alpha = 1f
-                    icon.scaleX = 1f; icon.scaleY = 1f
-                    title.alpha = 0f
-                    title.translationY = 0f
-                }
-                .start()
-        }, exitAt)
-    }
 
     override fun onDestroy() {
         // 投屏（手机→电脑）跑在 PhoneHubMirrorService 前台服务里，退出界面不停它；

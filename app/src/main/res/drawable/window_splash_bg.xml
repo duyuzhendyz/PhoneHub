@@ -1,24 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  启动窗口背景：**纯黑 + 居中的应用图标**，与 splash 画面完全一致。
+  启动窗口背景：**纯黑 + 居中的应用图标**。
 
-  为什么需要它：系统点开图标到 Activity 首帧绘制之间有 0.5~1s 的空档
-  （进程冷启动、Application/Activity 初始化），这段默认显示 windowBackground。
-  AppTheme 的 windowBackground 是深灰 #FF111318，于是表现为「先卡一下灰屏再出 splash」。
-  把启动窗口画成 splash 的样子，两段就无缝衔接了 —— 看起来从点图标起就是那个画面。
+  这是 App 唯一的启动画面（Activity 里那层 splash 已按需求去掉）：
+  系统点开图标后先显示 windowBackground，直到 Activity 首帧绘制；
+  这段本来就躲不掉（进程冷启动），所以让它显示正确的画面，
+  于是「点桌面图标 → 看到界面」是无缝的、没有灰屏/黑屏空档。
 
-  ⚠️ 这张图会被拉伸铺满窗口，所以尺寸按正方形画、内容居中；
-     位图本身在 @drawable 里是 120dp 视觉大小居中，四周留黑。
+  图标大小：160dp。@mipmap/ic_main 在 xxxhdpi 下只有 192px（=64dp），
+  直接铺满窗口会显得很小，所以用 item 的 width/height 显式放大。
+
+  ⚠️ 若要再加回 Activity 内的 splash 动画，务必注意：
+     overlay 必须是 rootFrame 的**最后一个子 View**（先加的在下层会被盖住）。
 -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- 纯黑底：与 @mipmap/ic_main 的黑底、splash 的 #FF000000 三者一致。
+    <!-- 纯黑底：与 @mipmap/ic_main 的黑底统一，屏幕上只剩一个图标。
          走 @drawable 引用而不是 "#FF000000" 字面量 —— layer-list 的 android:drawable
          不接受颜色字面量（AAPT 报 incompatible with attribute drawable）。 -->
     <item android:drawable="@drawable/window_splash_bg_base" />
-    <!-- 居中图标 -->
-    <item>
-        <bitmap
-            android:src="@mipmap/ic_main"
-            android:gravity="center" />
+    <!-- 居中图标：160dp。android:width/height 是把 192px 的原图放大显示，
+         图标本身是黑底白图案的方形 PNG（不是圆角），所以看不出拉伸失真。 -->
+    <item
+        android:width="160dp"
+        android:height="160dp"
+        android:gravity="center">
+        <bitmap android:src="@mipmap/ic_main" />
     </item>
 </layer-list>

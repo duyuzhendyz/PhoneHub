@@ -148,14 +148,19 @@
   输入法/焦点变化打断而迟迟不来）。「自上而下」由 `staggerChildrenIn` 内部
   按屏幕 y 排序天然保证，不用另写排序逻辑。
 - 🎨 **「点桌面图标 → splash」之间有 0.5~1s 空档是系统行为，改不掉**（2026-10-03 结论）。
-  但可以**把空档填上正确画面**，两段就无缝，看起来"点开就在那个界面"：
+  正确做法：**启动画面就等于「系统启动窗口（windowBackground）」这一层，不要在 Activity 里
+  再叠 splash**（叠了反而多一次淡入淡出、图标也偏小 —— 用户 2026-10-03 最终定的案）。
   给对应 Activity 单独一个启动主题 `AppThemeStarting`
-  （parent=`AppTheme`，**只覆盖 `android:windowBackground`** 指向一个
-  与 splash 画面一致的 layer-list：纯黑 + 居中图标），
-  再在 Manifest 里给该 Activity 加 `android:theme="@style/AppThemeStarting"`
-  （`application` 保持原主题，其它 Activity 不受影响）。
-  ⚠️ `windowBackground` 是**整个生命周期**都生效的，不只在启动时 ——
-  所以它必须视觉上等于普通页面背景，否则播完 splash 会看到背景跳变。
+  （parent=`AppTheme`，**只覆盖 `android:windowBackground`** 指向一个 layer-list：
+  纯黑 + 居中 `@mipmap/ic_main`），Manifest 里该 Activity 加
+  `android:theme="@style/AppThemeStarting"`（`application` 保持原主题，其它 Activity 不受影响）。
+  - 图标要**显式放大**：`@mipmap/ic_main` 在 xxxhdpi 下只有 192px（=64dp），
+    不加 `android:width/height` 会显得很小；用 `item android:width="160dp" android:height="160dp" android:gravity="center"`。
+  - ⚠️ `windowBackground` 是**整个生命周期**都生效的，不只在启动时 ——
+    所以它必须视觉上等于普通页面背景，否则从启动窗口切到页面时会看到背景跳变。
+  - ⚠️ layer-list 的 `android:drawable` **不接受颜色字面量**（AAPT 报
+    `incompatible with attribute drawable`），要么引 `@color`，要么用独立 shape drawable
+    （别往 colors.xml 加，那要同步维护 public.xml 固定 ID 表）。
 - 🎨 **`@mipmap/ic_main` 是黑底白图案的方形 PNG**（192×192，四角也是纯黑、alpha=255，
   **不是圆角图标**）—— 放在深灰界面上就是一个突兀的黑方块。
   任何要「显示图标」的地方（splash 等）背景得用**纯黑 `#FF000000`** 才融得进去。

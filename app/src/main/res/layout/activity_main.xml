@@ -6,43 +6,6 @@
     android:layout_height="match_parent"
     android:background="?android:attr/colorBackground">
 
-    <!-- ================= 启动画面（splash）=================
-         抖音那套「图标放大 → 拉开 → 淡出」的入场界面。
-         放在 rootFrame 的**最外层第一个子 View**（盖在所有页面之上），
-         播完自己淡出置 GONE，不参与后续任何页面逻辑。
-         图标用 @mipmap/ic_main —— 与桌面上的应用图标同一个，视觉一致。
-         ⚠️ clickable/focusable 必须设：动画期间用户一按屏幕，
-            点击不能透传给下面还没准备好的页面。
-         ⚠️ 三个 id 已在 res/values/public.xml 登记（末尾 + z 前缀），删这里必须同步删表。 -->
-    <FrameLayout
-        android:id="@+id/zSplashScreen"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="?android:attr/colorBackground"
-        android:clickable="true"
-        android:focusable="true">
-
-        <ImageView
-            android:id="@+id/zSplashIcon"
-            android:layout_width="140dp"
-            android:layout_height="140dp"
-            android:layout_gravity="center"
-            android:contentDescription="PhoneHub"
-            android:src="@mipmap/ic_main" />
-
-        <TextView
-            android:id="@+id/zSplashTitle"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="36dp"
-            android:text="PhoneHub"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="22sp"
-            android:textStyle="bold"
-            android:alpha="0" />
-    </FrameLayout>
-
     <!-- ================= M3 抽屉骨架 ================= -->
     <androidx.drawerlayout.widget.DrawerLayout
         android:id="@+id/drawerLayout"
