@@ -261,6 +261,52 @@
             android:text="连接"
             android:layout_marginBottom="16dp" />
 
+        <!-- 首次使用授权：默认隐藏，两项都授权后由代码彻底移除。
+             「无障碍」和「通知使用权」是本应用缺一不可的两项系统权限，
+             放在连接按钮正下方，让用户连接前就能看到缺什么。 -->
+        <LinearLayout
+            android:id="@+id/zPermBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="首次使用需要开启以下权限"
+                android:textColor="?attr/colorOnSurface"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="4dp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="无障碍用于远程操控手机、通知使用权用于读取手机通知。"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="11sp"
+                android:layout_marginBottom="12dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/zPermBtnAccessibility"
+                style="@style/Widget.PhoneHub.Button"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="开启无障碍服务"
+                android:layout_marginBottom="8dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/zPermBtnNotifListen"
+                style="@style/Widget.PhoneHub.Button"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="开启通知使用权" />
+        </LinearLayout>
+
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

@@ -85,6 +85,24 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pawConnectBtn: Button
     private lateinit var pawLoadingOverlay: FrameLayout
     private lateinit var connectStatus: TextView
+
+    /**
+     * 「首次使用授权」卡片（连接按钮下方）。
+     *
+     * 需求：第一次进入时判断有没有开无障碍；开了无障碍就**直接跳到通知使用权**那一项。
+     * 两项都授权后整张卡片移除，不再占连接页空间。
+     */
+    private var permBar: LinearLayout? = null
+    private var permBtnAccessibility: com.google.android.material.button.MaterialButton? = null
+    private var permBtnNotifListen: com.google.android.material.button.MaterialButton? = null
+
+    /** 无障碍是否已开启（服务已连上 = 真正可用，光看设置勾了不够）。 */
+    private val isAccessibilityGranted: Boolean
+        get() = PhoneHubAccessibilityService.isEnabled(this)
+
+    /** 通知使用权（通知监听）是否已开启。 */
+    private val isNotifListenGranted: Boolean
+        get() = ConnectionManager.isNotificationListenerEnabled()
     private lateinit var statusText: TextView
     private lateinit var titleText: TextView
     private lateinit var pageContainer: FrameLayout
@@ -685,6 +703,9 @@ class MainActivity : AppCompatActivity() {
 
         connectBtn.applyDarkTheme(primary = true)
         connectBtn.setOnClickListener { attemptConnect() }
+
+        // 首次使用授权卡片：绑定按钮 + 首次进入判断（无障碍已开就直接跳通知使用权）
+        setupFirstRunPermissions()
 
         // 启动时自动请求所有权限（先弹说明弹窗，用户点"确定"后才发起授权跳转）
         promptAndRequestAllPermissions()
@@ -7019,6 +7040,91 @@ class MainActivity : AppCompatActivity() {
      */
     private var setupStaggerPending = false
 
+    // ============================== 首次使用授权（无障碍 / 通知使用权）=============================
+
+    /**
+     * 绑定连接页的「首次使用授权」卡片，并按当前授权状态刷新。
+     *
+     * 需求原话：「第一次进入后判断是否开启无障碍，授权后直接跳到通知使用权那里」。
+     * 实现要点：
+     * - 两项都授权 → 整张卡片 `View.GONE` 移除，不再占连接页空间；
+     * - **无障碍已授权、通知使用权未授权** → 不显示卡片，自动直接跳通知使用权设置页
+     *   （用户已经在这一步了，没必要再让他点一次按钮）；
+     * - 缺无障碍 → 显示卡片，等用户点「开启无障碍服务」。
+     */
+    private fun setupFirstRunPermissions() {
+        permBar = findViewById(R.id.zPermBar)
+        permBtnAccessibility = findViewById(R.id.zPermBtnAccessibility)
+        permBtnNotifListen = findViewById(R.id.zPermBtnNotifListen)
+
+        permBtnAccessibility?.setOnClickListener {
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+            }
+        }
+        permBtnNotifListen?.setOnClickListener { openNotifListenSettings() }
+
+        refreshFirstRunPermissions(autoJump = true)
+    }
+
+    /** 打开「通知使用权」设置页（通知访问权限）。 */
+    private fun openNotifListenSettings() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
+                startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
+            } else {
+                startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this, "无法打开通知使用权设置", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
+     * 刷新授权卡片状态。
+     *
+     * @param autoJump 是否允许「无障碍已授权但通知使用权未授权」时自动跳设置页。
+     *   首次进入传 true；从系统设置返回（onResume）传 false —— 那时是用户刚从
+     *   跳过去的页面回来的，再自动跳一次会形成「刚回来又被踢回去」的循环。
+     */
+    private fun refreshFirstRunPermissions(autoJump: Boolean) {
+        val acc = isAccessibilityGranted
+        val notif = isNotifListenGranted
+
+        val btnAcc = permBtnAccessibility
+        val btnNotif = permBtnNotifListen
+        val bar = permBar
+        if (btnAcc == null || btnNotif == null || bar == null) return
+
+        if (acc && notif) {
+            // 两项都齐了：整张卡片移除
+            if (bar.parent != null) (bar.parent as? android.view.ViewGroup)?.removeView(bar)
+            return
+        }
+
+        // 按钮文案跟随状态，已开启的置灰并显示「已开启」
+        btnAcc.text = if (acc) "无障碍服务已开启" else "开启无障碍服务"
+        btnAcc.isEnabled = !acc
+        btnNotif.text = if (notif) "通知使用权已开启" else "开启通知使用权"
+        btnNotif.isEnabled = !notif
+
+        bar.visibility = View.VISIBLE
+        // 渐显时这是一张带背景的卡片，会被整体收成一项
+        bar.alpha = 1f
+
+        // 无障碍已开 → 直接把用户送到通知使用权那一项
+        if (acc && !notif && autoJump) {
+            Toast.makeText(this, "无障碍已开启，请再开启通知使用权", Toast.LENGTH_LONG).show()
+            openNotifListenSettings()
+        }
+    }
+
     /** 播一次连接页的自上而下渐显（同一时刻只播一次）。 */
     private fun playSetupStaggerOnce() {
         if (!setupStaggerPending) return
@@ -7203,6 +7309,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateSetupVisibility()
+        // 从系统设置页返回时刷新授权卡片状态。
+        // autoJump=false：刚才就是从本卡片跳过去的，再自动跳一次会形成
+        // 「刚回来又被踢回设置页」的循环。
+        refreshFirstRunPermissions(autoJump = false)
         // 更新剪贴板页面当前内容
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
