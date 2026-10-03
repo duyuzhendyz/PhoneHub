@@ -147,6 +147,25 @@
   并在 `doOnPreDraw` 之外补一层 `post { }`（页面含 EditText 时 preDraw 可能被
   输入法/焦点变化打断而迟迟不来）。「自上而下」由 `staggerChildrenIn` 内部
   按屏幕 y 排序天然保证，不用另写排序逻辑。
+- 🎨 **「点桌面图标 → splash」之间有 0.5~1s 空档是系统行为，改不掉**（2026-10-03 结论）。
+  但可以**把空档填上正确画面**，两段就无缝，看起来"点开就在那个界面"：
+  给对应 Activity 单独一个启动主题 `AppThemeStarting`
+  （parent=`AppTheme`，**只覆盖 `android:windowBackground`** 指向一个
+  与 splash 画面一致的 layer-list：纯黑 + 居中图标），
+  再在 Manifest 里给该 Activity 加 `android:theme="@style/AppThemeStarting"`
+  （`application` 保持原主题，其它 Activity 不受影响）。
+  ⚠️ `windowBackground` 是**整个生命周期**都生效的，不只在启动时 ——
+  所以它必须视觉上等于普通页面背景，否则播完 splash 会看到背景跳变。
+- 🎨 **`@mipmap/ic_main` 是黑底白图案的方形 PNG**（192×192，四角也是纯黑、alpha=255，
+  **不是圆角图标**）—— 放在深灰界面上就是一个突兀的黑方块。
+  任何要「显示图标」的地方（splash 等）背景得用**纯黑 `#FF000000`** 才融得进去。
+  想确认图标真实配色：`zlib` 解 PNG 的 IDAT（颜色类型 6 = RGBA，逐行做 PNG 反滤波）。
+- ⚠️ **overlay（splash / 悬浮控件 / 加载遮罩）必须放成容器「最后一个子 View」**（2026-10-03 踩过）：
+  FrameLayout 的绘制顺序是「**先加的在下层，后加的在上层**」，
+  把 splash 放在 `rootFrame` 第一个子 View 会被后面的 drawer/setupScreen **整个盖住** →
+  表现是「启动时纯黑闪一下直接进主界面，splash 完全没出现」，
+  而且不会报错、logcat 也看不出异常，极易误判成「动画没播」。
+  遮挡关系由**子 View 顺序**决定，跟写在文件的哪个位置无关；不确定就 `bringToFront()`。
 - ⚠️ **改 public.xml 的标准顺序**（2026-10-03 定的，照做能一次过）：
   ① **先**改 public.xml（末尾 + z 前缀 + 续编号）→ ② 脚本自检
   （id 数 / 编号连续 / 字母序 / 全表 id 唯一 / 老 id 值未变）→ ③ 再动布局和 Kotlin

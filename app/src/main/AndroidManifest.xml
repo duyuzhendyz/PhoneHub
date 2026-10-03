@@ -89,6 +89,7 @@
             android:exported="true"
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
+            android:theme="@style/AppThemeStarting"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

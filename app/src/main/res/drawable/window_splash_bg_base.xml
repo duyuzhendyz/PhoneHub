@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 纯黑底。单独抽成 drawable 而不是用颜色字面量：
+     layer-list 的 android:drawable 不接受 "#FF000000" 这种字面量（AAPT 会报错），
+     而往 colors.xml 里加自定义颜色要同步维护 res/values/public.xml 那张固定 ID 表，
+     多一个资源多一分风险。这里用一个独立的 shape，避开两者。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#FF000000" />
+</shape>

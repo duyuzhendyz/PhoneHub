@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  启动窗口背景：**纯黑 + 居中的应用图标**，与 splash 画面完全一致。
+
+  为什么需要它：系统点开图标到 Activity 首帧绘制之间有 0.5~1s 的空档
+  （进程冷启动、Application/Activity 初始化），这段默认显示 windowBackground。
+  AppTheme 的 windowBackground 是深灰 #FF111318，于是表现为「先卡一下灰屏再出 splash」。
+  把启动窗口画成 splash 的样子，两段就无缝衔接了 —— 看起来从点图标起就是那个画面。
+
+  ⚠️ 这张图会被拉伸铺满窗口，所以尺寸按正方形画、内容居中；
+     位图本身在 @drawable 里是 120dp 视觉大小居中，四周留黑。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 纯黑底：与 @mipmap/ic_main 的黑底、splash 的 #FF000000 三者一致。
+         走 @drawable 引用而不是 "#FF000000" 字面量 —— layer-list 的 android:drawable
+         不接受颜色字面量（AAPT 报 incompatible with attribute drawable）。 -->
+    <item android:drawable="@drawable/window_splash_bg_base" />
+    <!-- 居中图标 -->
+    <item>
+        <bitmap
+            android:src="@mipmap/ic_main"
+            android:gravity="center" />
+    </item>
+</layer-list>

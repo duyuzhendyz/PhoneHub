@@ -48,6 +48,20 @@
         <item name="colorOnPrimaryContainer">#ffa9c7ff</item>
         <item name="colorOutlineVariant">#ff3a4a66</item>
     </style>
+
+    <!-- ================= 启动主题（AppTheme.Starting）=================
+         只给 MainActivity 用。作用：让「点图标 → Activity 首帧」这段空档
+         显示的就是 splash 的画面（纯黑 + 居中图标），而不是深灰底。
+         需求原话：「进入先卡 0.5~1s 再开始出画面」—— 那段空档本身由系统决定、
+         改不掉，但**可以把它填上正确的画面**，两段就无缝了。
+
+         继承 AppTheme 而不是 Theme.*：保住 M3 深色主题、按钮规范、
+         各种 M3 组件样式，只覆盖 windowBackground 一项。
+         启动结束后 Activity 会切回 AppTheme（onCreate 里不需要任何代码）。 -->
+    <style name="AppThemeStarting" parent="@style/AppTheme">
+        <item name="android:windowBackground">@drawable/window_splash_bg</item>
+    </style>
+
     <style name="Base.AlertDialog.AppCompat" parent="@android:style/Widget">
         <item name="android:layout">@layout/abc_alert_dialog_material</item>
         <item name="buttonIconDimen">@dimen/abc_alert_dialog_button_dimen</item>
