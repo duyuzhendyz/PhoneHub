@@ -1,10 +1,10 @@
 import os
 import json
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QSlider,
+# ⚠️ QSlider / Qt / bg_manager 随「界面背景」功能一起移除了（桌面端不再提供自定义外观），
+# 这里相应去掉它们的 import。QFileDialog 还在用（选接收文件夹）。
+from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QMessageBox, QFileDialog, QApplication)
-from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
-import bg_manager
 from styles import get_theme, set_theme, apply_dark_title_bar, _c, dark_msg_box
 from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             PushButton, PrimaryPushButton,
@@ -98,71 +98,8 @@ class SettingsPage(QWidget):
 
         scroll_layout.addWidget(theme_card)
 
-        # ===== 界面背景（纯色 / 渐变 / 图片 / 图片虚化）=====
-        bg_card = CardWidget()
-        bg_layout = QVBoxLayout(bg_card)
-        bg_layout.setContentsMargins(16, 16, 16, 16)
-        bg_layout.setSpacing(12)
-
-        bg_layout.addWidget(SubtitleLabel("界面背景"))
-        bg_layout.addWidget(BodyLabel("纯色 / 渐变色 / 选择图片 / 选择图片并虚化（图片铺满窗口）"))
-
-        self._bg_cfg = bg_manager.load_config()
-
-        bg_row = QHBoxLayout()
-        bg_row.setSpacing(12)
-        self.bg_solid_btn = PushButton("纯色")
-        self.bg_grad_btn = PushButton("渐变色")
-        self.bg_image_btn = PushButton("选择图片")
-        self.bg_blur_btn = PushButton("图片虚化")
-        for _b in (self.bg_solid_btn, self.bg_grad_btn, self.bg_image_btn, self.bg_blur_btn):
-            _b.setFixedHeight(36)
-            bg_row.addWidget(_b)
-        bg_row.addStretch()
-        bg_layout.addLayout(bg_row)
-
-        dim_row = QHBoxLayout()
-        dim_row.setSpacing(12)
-        dim_row.addWidget(BodyLabel("图片变暗:"))
-        self.bg_dim_slider = QSlider(Qt.Horizontal)
-        self.bg_dim_slider.setRange(0, 200)
-        self.bg_dim_slider.setValue(int(self._bg_cfg.get("dim", 90)))
-        self.bg_dim_slider.setMinimumWidth(180)
-        dim_row.addWidget(self.bg_dim_slider)
-        dim_row.addStretch()
-        bg_layout.addLayout(dim_row)
-
-        self.bg_status = BodyLabel("")
-        bg_layout.addWidget(self.bg_status)
-
-        self.bg_solid_btn.clicked.connect(lambda: self._apply_bg(mode="solid"))
-        self.bg_grad_btn.clicked.connect(lambda: self._apply_bg(mode="grad"))
-        self.bg_image_btn.clicked.connect(lambda: self._pick_bg_image(False))
-        self.bg_blur_btn.clicked.connect(lambda: self._pick_bg_image(True))
-        self.bg_dim_slider.valueChanged.connect(lambda v: self._apply_bg(dim=int(v)))
-
-        scroll_layout.addWidget(bg_card)
-
-        accent_card = CardWidget()
-        accent_layout = QVBoxLayout(accent_card)
-        accent_layout.setContentsMargins(16, 16, 16, 16)
-        accent_layout.setSpacing(12)
-        accent_layout.addWidget(SubtitleLabel("主题色"))
-        accent_layout.addWidget(BodyLabel("按钮点击 / 选中反馈的颜色"))
-        accent_row = QHBoxLayout()
-        accent_row.setSpacing(8)
-        self.accent_btns = []
-        for _col in bg_manager.ACCENTS:
-            _b = PushButton()
-            _b.setFixedSize(36, 36)
-            _b.setStyleSheet("PushButton { background: %s; border-radius: 18px; }" % _col)
-            _b.clicked.connect(lambda _=False, c=_col: self._apply_accent(c))
-            self.accent_btns.append(_b)
-            accent_row.addWidget(_b)
-        accent_row.addStretch()
-        accent_layout.addLayout(accent_row)
-        scroll_layout.addWidget(accent_card)
-        self._refresh_bg_status()
+        # ⚠️ 「界面背景」与「主题色」两块卡片已按需求移除（桌面端不再提供自定义外观）。
+        # 外观统一由 AppBackground 的默认值决定。
 
         # ===== 连接设置 =====
         conn_card = CardWidget()
@@ -380,53 +317,6 @@ class SettingsPage(QWidget):
         except Exception:
             pass
 
-    def _apply_bg(self, **kw):
-        """保存背景配置并立即应用到主窗口。"""
-        try:
-            cfg = bg_manager.save_config(kw)
-            self._bg_cfg = cfg
-            win = self.window()
-            bg_manager.apply_background(win, cfg)
-            self._refresh_bg_status()
-        except Exception as e:
-            InfoBar.error("背景设置失败", str(e), duration=3000, parent=self)
-
-    def _pick_bg_image(self, blur):
-        """选择图片作为背景（blur=True 时同时开启虚化）。"""
-        try:
-            path, _ = QFileDialog.getOpenFileName(
-                self, "选择背景图片", "", "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
-            if not path:
-                return
-            cfg = bg_manager.save_config({
-                "image": path,
-                "mode": "blur" if blur else "image",
-            })
-            self._bg_cfg = cfg
-            bg_manager.apply_background(self.window(), cfg)
-            self._refresh_bg_status()
-        except Exception as e:
-            InfoBar.error("选择图片失败", str(e), duration=3000, parent=self)
-
-    def _apply_accent(self, color):
-        try:
-            cfg = bg_manager.save_config({"accent": color})
-            self._bg_cfg = cfg
-            bg_manager.apply_accent(cfg)
-            InfoBar.success("主题色已更新", "", duration=1500, parent=self)
-        except Exception as e:
-            InfoBar.error("主题色设置失败", str(e), duration=3000, parent=self)
-
-    def _refresh_bg_status(self):
-        try:
-            mode = (self._bg_cfg or {}).get("mode", "solid")
-            name = {"solid": "纯色", "grad": "渐变色", "image": "图片", "blur": "图片虚化"}.get(mode, mode)
-            img = (self._bg_cfg or {}).get("image", "")
-            extra = (" — " + os.path.basename(img)) if (mode in ("image", "blur") and img) else ""
-            self.bg_status.setText("当前: %s%s" % (name, extra))
-        except Exception:
-            pass
-
     def _on_connection_changed(self, connected, channel):
         """根据连接状态更新手机状态标签显示"""
         self._last_connected = connected
@@ -449,15 +339,14 @@ class SettingsPage(QWidget):
         self.settings_data["theme"] = theme
         self._save_settings()
 
-        # 重新应用全局样式 + 自定义背景/主题色
+        # 重新应用全局样式
+        # ⚠️ 原来这里还会 bg_manager.apply_background() / apply_accent() 重刷
+        # 「自定义背景 + 主题色」—— 那两个功能已按需求移除，_bg_cfg 字段也没了，
+        # 留着会直接 AttributeError。现在外观统一由 AppBackground 默认值决定，
+        # 切主题只需 set_theme() + _repolish_all()。
         window = self.window()
         if window:
             apply_dark_title_bar(window)
-            try:
-                bg_manager.apply_background(window, self._bg_cfg)
-                bg_manager.apply_accent(self._bg_cfg)
-            except Exception:
-                pass
 
         # 关键：让已建好的页面按新主题重算样式，否则旧主题的内联配色会留在界面上
         self._repolish_all()

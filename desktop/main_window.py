@@ -9,7 +9,7 @@ from qfluentwidgets.components.widgets.stacked_widget import EntranceTransitionS
 
 from styles import apply_dark_title_bar, _c, get_theme
 from connection_manager import ConnectionManager
-import bg_manager
+# ⚠️ import bg_manager 随「自定义背景 / 主题色」功能一起移除了。
 
 # 页面导入
 from pages.dashboard import DashboardPage
@@ -54,12 +54,11 @@ class MainWindow(FluentWindow):
         # 深色标题栏
         apply_dark_title_bar(self)
 
-        # 自定义界面背景（纯色/渐变/图片/图片虚化）
-        try:
-            bg_manager.apply_background(self)
-            bg_manager.apply_accent()
-        except Exception:
-            pass
+        # ⚠️ 原来这里会 bg_manager.apply_background(self) / apply_accent()
+        # 按「用户之前保存的配置」套用自定义背景与主题色。
+        # 该功能已按需求移除，所以这两行去掉了 —— 否则用户以前设的图片背景 /
+        # 自定义主题色会一直生效，功能"去掉"了却还在显示，等于没去掉。
+        # 现在外观统一走 AppBackground / 主题的默认值。
 
         # 启动服务器
         self.manager.start_server()
