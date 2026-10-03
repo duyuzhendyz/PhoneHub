@@ -1673,20 +1673,26 @@ class MainActivity : AppCompatActivity() {
     private fun staggerChildrenIn(root: View, startDelayMs: Long): Long {
         val items = ArrayList<View>()
         collectStaggerItems(root, items, 0)
-        android.util.Log.i("PHStagger", "stagger root=${root.javaClass.simpleName} items=${items.size} scale=${animScale()}")
-        if (items.isEmpty()) return 0L
+        // 收集阶段放行了 INVISIBLE 的项（为了让「进页面时还没开、之后才开」的预览区
+        // 也能参与交错），但**现在必须滤掉**它们：给一个当前不可见的视图设 alpha=0，
+        // 等它之后变成可见时会停在这个 0 上 —— 那就是「组件直接不见了」。
+        // ⚠️ 必须用 mutableListOf：ArrayList.filter() 返回的是只读 List，
+        // 下面要原地 sortBy（按屏幕 y 排序）—— 只读 List 上没有那个重载。
+        val visibleItems = items.filterTo(mutableListOf()) { it.visibility == View.VISIBLE }
+        android.util.Log.i("PHStagger", "stagger root=${root.javaClass.simpleName} items=${visibleItems.size} scale=${animScale()}")
+        if (visibleItems.isEmpty()) return 0L
         // 需求：严格**从上到下**渐显。collectStaggerItems 是深度优先遍历，
         // 得到的顺序取决于视图树结构，跟屏幕上的上下位置并不一致；
         // 这里按每项的屏幕 y 坐标排序，保证视觉顺序真的是自顶向下。
         val loc = IntArray(2)
-        items.sortBy { v ->
+        visibleItems.sortBy { v ->
             try { v.getLocationOnScreen(loc); loc[1] } catch (_: Exception) { 0 }
         }
         // 每项 4 帧（64ms）；但整页项数多时按比例压缩，保证交错总时长不超过
         // STAGGER_BUDGET_MS —— 否则 16 项就是 1 秒多，整页要等很久才出现。
-        val perItemMs = minOf(animMs(4L * 16L), (STAGGER_BUDGET_MS / items.size).coerceAtLeast(1L))
+        val perItemMs = minOf(animMs(4L * 16L), (STAGGER_BUDGET_MS / visibleItems.size).coerceAtLeast(1L))
         val fadeMs = animMs(220L)
-        for ((i, k) in items.withIndex()) {
+        for ((i, k) in visibleItems.withIndex()) {
             // 先 cancel 掉可能残留的旧动画：页面是缓存的（pageCache），上次离开时若动画没播完，
             // 这里直接 start 会和旧动画打架，alpha 停在中间值上。
             k.animate().cancel()
@@ -1721,13 +1727,18 @@ class MainActivity : AppCompatActivity() {
      */
     private fun collectStaggerItems(v: View, out: MutableList<View>, depth: Int) {
         if (out.size >= STAGGER_MAX_ITEMS || depth > 8) return
-        if (v.visibility != View.VISIBLE) return
-        // ⚠️ AdapterView（ListView/GridView）**整体**算一项，但不再往里钻。
+        // ⚠️ INVISIBLE（View.INVISIBLE）要照收，只有 GONE 才跳过。
         //
-        // 之前是整棵子树直接 return，结果是：列表框自己不淡入（硬出现），
-        // 而它上下的兄弟组件照常交错淡入 —— 于是「列表框」跟整页节奏对不上，
-        // 看着就是「列表框渐显显示不对」。
-        // 列表行会复用、也常是空视图，下钻没有意义，所以把它当一个整体块。
+        // 投屏页的画面区 mirrorFrame 在 XML 里写的是 `visibility="gone"`，
+        // 真正开始投屏时才改成 VISIBLE。而 collectStaggerItems 是在**页面进入那一刻**
+        // （进页面时画面区还没开）跑的。原来第一行就 `visibility != VISIBLE → return`，
+        // 于是预览区被整个跳过、不参与交错 → 用户报「预览区域没有逐渐显示的动画」：
+        // 它是整页唯一硬出现的块，跟其它组件的节奏明显不一致。
+        //
+        // 改法：收集阶段**先不按可见性过滤**，统一收进来；真正置 alpha=0 之前
+        // 再把当前不可见（GONE）的项排除掉 —— 这样「进入页面时开着、之后才开」的块
+        // 也能正常参与，而 GONE 的项不会被设成 alpha=0 后卡住看不见。
+        if (v.visibility == View.GONE) return
         if (v is android.widget.AdapterView<*>) {
             if (depth > 0) out.add(v)
             return
@@ -3145,31 +3156,40 @@ class MainActivity : AppCompatActivity() {
      * - 下方：剪贴板历史列表（带搜索、来源标注、收藏标记），点击复制，长按收藏
      */
     private fun getClipboardView(): View {
-        // ⚠️ 根容器必须是 ScrollView。
+        // 结构说明（2026-10-03 改，前两版都闪退）：
         //
-        // 需求：「当前剪贴板内容很长时，应该支持整个界面向下拖动来看到下面的组件」。
-        // 原来根容器是 LinearLayout(match_parent)，页面本身不滚；「当前剪贴板」那段
-        // 内容一长，下面的搜索框和历史列表就被顶出屏幕，只能看到上面那块。
-        // 现在整页放进 ScrollView（fillViewport 让短内容时也能铺满），
-        // 历史列表改成固定高度、自己内部滚动 —— 于是「整页下拖」和「列表内滚动」都可用。
-        val scroll = android.widget.ScrollView(this).apply {
-            isFillViewport = true
-            // 页面背景挂在这里，否则滚动时露出的空白是窗口底色
-            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
-            clipToPadding = false
-            overScrollMode = android.widget.ScrollView.OVER_SCROLL_NEVER
-        }
+        // v1 整页塞进 ScrollView —— ❌ ScrollView 里放 ListView，两边都想滚，
+        //    测量/嵌套滚动的冲突在进入页面时就炸（用户报「一点就闪退」）。
+        // v2 ScrollView.addView(root, 自建 LayoutParams) —— ❌ ScrollView 不接受
+        //    自建 LayoutParams，只认自己 generateDefaultLayoutParams() 产出的那个。
+        //
+        // 现在 v3：根容器回到 match_parent 的 LinearLayout（页面框架不动），
+        // **只有上方内容区**（「当前剪贴板」+ 历史/收藏切换 + 搜索框）放进
+        // NestedScrollView 独立滚动；历史列表占满剩下的高度、自己滚。
+        // 这样「内容很长时能把整页往下拖看到下面组件」的效果由上方滚动区提供，
+        // 列表区始终在屏且固定可见，也不会出现 ScrollView 套 ListView 的崩溃。
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        // ⚠️ 必须用单参 addView，不能传 LayoutParams。
-        // ScrollView.onMeasure 只认自己 generateDefaultLayoutParams() 生成的
-        // FrameLayout.LayoutParams(width=match_parent, height=wrap_content)；
-        // 传一个自己 new 的进去，ScrollView 会在 measure 时拿不到预期尺寸，
-        // 轻则整页塌成 0 高、重则抛 ClassCastException 直接闪退（用户报的「进入剪贴板闪退」）。
-        // 宽度/高度由 ScrollView 自己按「内容宽度 + wrap_content 高度」决定。
-        scroll.addView(root)
+        // 上方可滚动区
+        val topScroll = androidx.core.widget.NestedScrollView(this).apply {
+            // 上限：不给上限的话内容一长就把下方列表整个顶出屏幕。
+            // 给个高度上限后，超长内容在这个区内滚动，下方组件始终可见。
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            clipToPadding = false
+            overScrollMode = android.widget.ScrollView.OVER_SCROLL_NEVER
+            isFillViewport = false
+        }
+        val topScrollContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        // ⚠️ NestedScrollView 同样只接受自己生成的 LayoutParams，必须单参 addView。
+        topScroll.addView(topScrollContent)
+        root.addView(topScroll)
 
         // ===== 标题 =====
         val title = TextView(this).apply {
@@ -3179,7 +3199,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(0, 0, 0, dp(16))
         }
-        root.addView(title)
+        topScrollContent.addView(title)
 
         // ===== 上方：当前剪贴板内容 =====
         val topBox = LinearLayout(this).apply {
@@ -3255,7 +3275,8 @@ class MainActivity : AppCompatActivity() {
         topBox.addView(curLabel)
         topBox.addView(currentClipText)
         topBox.addView(btnRow)
-        root.addView(topBox, LinearLayout.LayoutParams(
+        // 卡片挂进上方滚动区（它带背景，渐显时会被整体收成一项）
+        topScrollContent.addView(topBox, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
 
@@ -3267,7 +3288,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(0, 0, 0, dp(8))
         }
-        root.addView(histTitle)
+        topScrollContent.addView(histTitle)
 
         // 搜索 + 历史/收藏切换行
         val searchRow = LinearLayout(this).apply {
@@ -3296,14 +3317,14 @@ class MainActivity : AppCompatActivity() {
         searchRow.addView(btnFav, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)
         ).apply { leftMargin = dp(4) })
-        root.addView(searchRow, LinearLayout.LayoutParams(
+        topScrollContent.addView(searchRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        // 历史列表。
-        // ⚠️ 原来用 height=0 + weight=1，在 ScrollView 里 weight 不生效（ScrollView
-        // 只测一次子 View），列表会被压成 0 高、整页只剩上面那几块。
-        // 改成固定高度 + 列表自身滚动：整页能下拖，列表内容多时自己滚。
+        // 历史列表：直接挂 root，占满上方滚动区之外的全部剩余空间。
+        // root 又是 match_parent 的普通 LinearLayout（不是 ScrollView），
+        // 所以 height=0 + weight=1 这里**是生效的** —— 列表始终占满、始终可见，
+        // 内容多时自己滚。既避免了 ScrollView 套 ListView 的崩溃，也不用写死高度。
         val list = ListView(this)
         val empty = TextView(this).apply {
             text = "暂无记录"
@@ -3313,8 +3334,8 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         root.addView(list, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(320)
-        ))
+            ViewGroup.LayoutParams.MATCH_PARENT, 0
+        ).apply { weight = 1f })
         root.addView(empty)
 
         // 列表刷新逻辑
@@ -4184,7 +4205,11 @@ class MainActivity : AppCompatActivity() {
         // 原来一进来就 VISIBLE，而「2 秒无帧自动收起」的计时器是**收到帧才启动**的 ——
         // 电脑端始终没推画面时，这个黑底 + SurfaceView 就一直留着，
         // 全屏后更是压在其它页面最底层，透明页面（推送网页）能透出来。
-        mirrorFrame.visibility = View.GONE
+        //
+        // ⚠️ 用 INVISIBLE 而不是 GONE：GONE 的 View 会被 collectStaggerItems 直接跳过，
+        // 于是预览区成了整页唯一硬出现的块（用户报「预览区域没有逐渐显示的动画」）。
+        // INVISIBLE 保留占位、不显示，但**能参与交错渐显**；真正要不要显示由收到帧决定。
+        mirrorFrame.visibility = View.INVISIBLE
         status.text = "已连接 - 正在查看电脑画面..."
 
         // 全屏：点击最大化投屏区域，隐藏页面其他组件

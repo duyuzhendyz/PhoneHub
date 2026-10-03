@@ -90,3 +90,19 @@
 - **SeekBar 一定要显式配色**（2026-10-03）：AppTheme 走 M3，默认轨道色在深色卡片上几乎看不见，
   表现为「一条莫名其妙的横向细横线」。补 `progressTint` / `progressBackgroundTint` /
   `thumbTint` / `backgroundTint`（accent + colorSurfaceContainerHighest）。
+- ⚠️ **别在 ScrollView / NestedScrollView 里放 ListView**（2026-10-03 闪退两版才修对）：
+  两个都能滚 + 嵌套测量冲突，页面一进去就崩。正确结构 = 根 LinearLayout(match_parent)，
+  只有**上方内容区**套 NestedScrollView，ListView 直接挂根、用 `height=0 + weight=1` 吃满剩余
+  （根不是 ScrollView 时 weight **是生效的**）。列表要设上限/独立滚，别指望外层滚。
+- ⚠️ **`collectStaggerItems` 的可见性判定**（2026-10-03）：
+  原来 `visibility != VISIBLE → return` 会把「进页面时 GONE、之后才开」的块整个跳过 ——
+  投屏预览区 `mirrorFrame` 就是这种（等第一帧才 VISIBLE），于是它成了整页唯一硬出现的块。
+  现在收集阶段只跳过 **GONE**（放行 INVISIBLE），并把这些块初始 visibility 设为
+  `INVISIBLE`（保留占位不显示，又能参与交错）；**真正设 alpha=0 之前必须再 filter 一遍
+  `== VISIBLE`**，否则给不可见视图设 0 会让它之后可见时卡在透明（= 组件不见了）。
+- 🔧 **方法论：拿到现象再动手，别靠猜**（2026-10-03 教训）。剪贴板闪退我连改两版都是猜
+  （先猜 `addView` 的 LayoutParams、再猜「ScrollView 套 ListView」），两次都没修对，
+  而真实原因从来没验证过。**下次遇到「依旧 / 还是」类反馈，第一件事是问清具体现象**
+  （用 AskUserQuestion 给几个具体选项，比自己脑补快得多）；真机调试先 `adb logcat -b crash`
+  + `dumpsys dropbox --print` 取堆栈。注意 EMUI 吞 logcat、adb daemon 会被回收，
+  设备经常 `offline`/`10060` 掉线 —— 抓不到证据就**直说抓不到**，别拿推测当结论交付。
