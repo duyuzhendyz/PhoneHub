@@ -12,8 +12,25 @@ from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             InfoBar, InfoBarPosition)
 
 
+def _rate_text(bps):
+    """网卡速率（字节/秒）→ 人类可读文本。
+
+    单位与精度**跟手机端 `mainactivity.kt` 的 `netRateText()` 保持一致**
+    （1 KB = 1024 B；KB 档取整、MB 档一位小数），这样两端显示同一个速率时
+    不会出现「一个 12 KB/s、一个 11.7 KB/s」的错位。
+    """
+    if bps < 0:
+        bps = 0
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{bps:.0f} B/s"
+
+
 class StatProgressBar(QWidget):
     """带进度条的统计卡片"""
+
     def __init__(self, title, parent=None):
         super().__init__(parent)
         self._title = title
@@ -51,6 +68,57 @@ class StatProgressBar(QWidget):
     def setValue(self, pct):
         self.value_label.setText(f"{pct:.0f}%")
         self.progress.setValue(int(pct))
+
+
+class StatDualValue(QWidget):
+    """两个数据并列的统计卡片（**不带进度条**）
+
+    需求：「电脑端的电脑网络显示不要用条，就用两个数据表示上传下载」。
+    网卡速率是有界的「当前速度」，跟内存/磁盘那种「占用百分比」性质不同 ——
+    画成进度条没有可映射的 0~100 百分比，条的长度只会误导人看。
+    所以这里只放两个数值：上行 / 下行。
+    """
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self._title = title
+        self.setMinimumSize(160, 80)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+        t = BodyLabel(self._title)
+        setFont(t, 11)
+        layout.addWidget(t)
+
+        # 上行 / 下行两行；用 ↑ ↓ 前缀区分方向，颜色跟随主题文字色
+        self.up_label = BodyLabel("↑ --")
+        setFont(self.up_label, 11, QFont.Bold)
+        self.down_label = BodyLabel("↓ --")
+        setFont(self.down_label, 11, QFont.Bold)
+        layout.addWidget(self.up_label)
+        layout.addWidget(self.down_label)
+        self._apply_color()
+
+    def _apply_color(self):
+        c = _c()
+        color = c['text_secondary']
+        self.up_label.setStyleSheet(f"color:{color};")
+        self.down_label.setStyleSheet(f"color:{color};")
+
+    def refresh_theme(self):
+        """主题切换后重设文字颜色。"""
+        try:
+            self._apply_color()
+        except Exception:
+            pass
+
+    def setRates(self, up_text, down_text):
+        """更新上行/下行文本（调用方负责拼好单位）。"""
+        self.up_label.setText(f"↑ {up_text}")
+        self.down_label.setText(f"↓ {down_text}")
 
 
 class ConnectionDot(QWidget):
@@ -158,7 +226,9 @@ class DashboardPage(QWidget):
         sg.setColumnStretch(0, 1); sg.setColumnStretch(1, 1)
         self.pc_mem_stat = StatProgressBar("电脑内存"); sg.addWidget(self.pc_mem_stat, 0, 0)
         # 需求：停止获取手机运行内存，电脑端不再展示「手机内存」
-        self.pc_net_stat = StatProgressBar("电脑网络"); sg.addWidget(self.pc_net_stat, 0, 1)
+        # 需求：「电脑网络显示不要用条，就用两个数据表示上传下载」
+        # → 用 StatDualValue（上行/下行两个数字），不用 StatProgressBar
+        self.pc_net_stat = StatDualValue("电脑网络"); sg.addWidget(self.pc_net_stat, 0, 1)
         self.pc_disk_stat = StatProgressBar("电脑磁盘"); sg.addWidget(self.pc_disk_stat, 1, 0)
         self.phone_disk_stat = StatProgressBar("手机磁盘"); sg.addWidget(self.phone_disk_stat, 1, 1)
         self.phone_battery_stat = StatProgressBar("手机电量"); sg.addWidget(self.phone_battery_stat, 2, 0)
@@ -190,6 +260,8 @@ class DashboardPage(QWidget):
             c = _c()
             for k in getattr(self, "_key_labels", []):
                 k.setStyleSheet(f"color:{c['text_secondary']};")
+            # 「电脑网络」卡片的 ↑↓ 文字也要跟着换色
+            self.pc_net_stat.refresh_theme()
         except Exception:
             pass
 
@@ -245,9 +317,11 @@ class DashboardPage(QWidget):
             else:
                 dt = time.time() - self._net_prev_t
                 if dt > 0:
-                    up = (now_s - self._net_prev_s) / dt / 1024
-                    down = (now_r - self._net_prev_r) / dt / 1024
-                    self.net_label.setText(f"↑{up:.1f}  ↓{down:.1f} KB/s")
+                    up = (now_s - self._net_prev_s) / dt
+                    down = (now_r - self._net_prev_r) / dt
+                    self.pc_net_stat.setRates(_rate_text(up), _rate_text(down))
+                    # 「连接信息」里那一行「网络速率」同步（同一个数据源，别留一个写死的 --）
+                    self.net_label.setText(f"↑{_rate_text(up)}  ↓{_rate_text(down)}")
                 self._net_prev_s, self._net_prev_r, self._net_prev_t = now_s, now_r, time.time()
         except Exception:
             pass
