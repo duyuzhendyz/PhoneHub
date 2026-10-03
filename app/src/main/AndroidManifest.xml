@@ -84,13 +84,17 @@
         android:requestLegacyExternalStorage="true"
         tools:targetApi="36">
 
+        <!-- ⚠️ configChanges 里的 smallestScreenSize|screenLayout 是必须的：
+             进入/退出「小窗 / 分屏」时系统会改变这两项配置，不声明就会**重建 Activity** ——
+             表现是「切到小窗后直接跳回首页，且正在收听的电脑声音被关掉」。
+             本页所有布局都是 match_parent，重建之外的配置变化靠重新布局即可自适应。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
             android:theme="@style/AppThemeStarting"
-            android:configChanges="orientation|screenSize|keyboardHidden">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -114,7 +118,7 @@
         <activity
             android:name=".ScreenshotActivity"
             android:exported="false"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:theme="@style/AppTheme" />
 
         <!-- 文本选择菜单中的「同步复制」选项 -->
@@ -259,7 +263,7 @@
         <activity
             android:name=".livemap.TrackViewActivity"
             android:exported="false"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:theme="@style/AppTheme" />
 
     </application>

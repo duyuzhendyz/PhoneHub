@@ -117,6 +117,10 @@ class MainActivity : AppCompatActivity() {
     private var savedTab = 0   // Remember previous tab before entering keyboard fullscreen
     private var currentTab = 0
 
+    // 配置变化（旋转 / 内存回收 / 小窗）导致 Activity 重建时，要恢复到的页签。
+    // 清单里已声明 smallestScreenSize|screenLayout，正常进小窗不再重建；这里是兜底。
+    private var restoreTab = 0
+
     // ===== 自定义界面背景 =====
     /** 选图时是否按「虚化」处理 */
     private var bgWantBlur = false
@@ -250,6 +254,10 @@ class MainActivity : AppCompatActivity() {
          * 实测 0.1s 太短（系统对话框还没画出来就点了 → 白点一下），改成 1 秒。
          */
         private const val MIRROR_CONSENT_TAP_DELAY_MS = 1000L
+
+        // Activity 重建时用于恢复状态的键（见 onSaveInstanceState）
+        private const val STATE_CURRENT_TAB = "phonehub_current_tab"
+        private const val STATE_PC_AUDIO_LISTENING = "phonehub_pc_audio_listening"
     }
     private var mirrorImageView: android.widget.ImageView? = null  // save.md 功能7 电脑画面显示
     private var cameraImageView: android.widget.ImageView? = null  // save.md 功能8 电脑摄像头显示
@@ -608,6 +616,13 @@ class MainActivity : AppCompatActivity() {
         // 不再无条件常亮：屏幕常亮只在投屏/观看电脑画面期间按需设置，避免正常使用时长亮耗电
         setContentView(R.layout.activity_main)
 
+        // Activity 重建（旋转 / 被系统回收 / 某些机型进小窗）时恢复状态：
+        // 不恢复的话会「跳回首页 + 正在收听的电脑声音被自动关掉」。
+        if (savedInstanceState != null) {
+            restoreTab = savedInstanceState.getInt(STATE_CURRENT_TAB, 0)
+            pcAudioListening = savedInstanceState.getBoolean(STATE_PC_AUDIO_LISTENING, false)
+        }
+
         setupScreen = findViewById(R.id.setupScreen)
         mainContainer = findViewById(R.id.mainContainer)
         ipInput = findViewById(R.id.ipInput)
@@ -718,6 +733,20 @@ class MainActivity : AppCompatActivity() {
         setupFlows()
         updateSetupVisibility()
 
+        // 重建后恢复「接收电脑声音」：音频 WebView 已在 onDestroy 里销毁，
+        // 光把开关设成选中是不够的（会变成"开关开着但没声音"），必须等界面就绪后重新拉起。
+        if (pcAudioListening) {
+            setupScreen.post {
+                if (ConnectionManager.connectionState.value ==
+                    ConnectionManager.ConnectionState.CONNECTED) {
+                    enablePcAudio()
+                } else {
+                    pcAudioListening = false
+                    syncPcAudioSwitch()
+                }
+            }
+        }
+
         // 处理从通知启动的情况（应用被杀后重启）
         handleTextNotificationIntent(intent)
         handleFileTransferNotificationIntent(intent)
@@ -792,6 +821,19 @@ class MainActivity : AppCompatActivity() {
         ConnectionManager.setPcAudioKeepAlive(false)
         instance = null
         super.onDestroy()
+    }
+
+    /**
+     * 保存「当前页签」与「是否在收听电脑声音」。
+     *
+     * 用途：Activity 因配置变化重建时（旋转、被系统回收、个别机型进小窗），
+     * 不保存就会跳回首页、收听开关还被自动关掉。真正的修复在清单的 configChanges，
+     * 这里只是兜底。
+     */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_CURRENT_TAB, currentTab)
+        outState.putBoolean(STATE_PC_AUDIO_LISTENING, pcAudioListening)
     }
 
     private fun enterMirrorFullscreen(mirrorFrame: FrameLayout?, allUiComponents: List<View?>) {
@@ -7139,7 +7181,9 @@ class MainActivity : AppCompatActivity() {
             if (isConnected || ConnectionManager.hasReceivedPcCpu()) {
                 setupScreen.visibility = View.GONE
                 mainContainer.visibility = View.VISIBLE
-                if (pageContainer.childCount == 0) switchTab(0)
+                // 用 restoreTab 而不是写死 0：Activity 重建后要回到原来的页签，
+                // 否则「切小窗 / 旋转」一律被弹回首页。
+                if (pageContainer.childCount == 0) switchTab(restoreTab, forward = false)
             } else {
                 // 需求：连接页也做成**自上而下逐项**渐显。
                 // setupScreen 是 XML 布局、不走 pageContainer 的切页动画，所以直接调

@@ -143,238 +143,277 @@
     </androidx.drawerlayout.widget.DrawerLayout>
 
     <!-- ================= 设置 / 连接页 ================= -->
+    <!-- ⚠️ 内容必须放在 ScrollView 里：
+         原来是「gravity=center 的垂直 LinearLayout」，而这一页内容比屏幕高，
+         居中后上下同时溢出、顶部又被父容器裁掉 —— 表现就是最上方标题只露出半截
+         （用户报的「最上方文字显示不全」）。
+         ScrollView + fillViewport：装得下时内层仍垂直居中，装不下时整页可滚，不再裁切。
+         注意 pawLoadingOverlay 是 rootFrame 的兄弟节点，不能挪进来。 -->
     <LinearLayout
         android:id="@+id/setupScreen"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="?android:attr/colorBackground"
-        android:gravity="center"
-        android:orientation="vertical"
-        android:padding="32dp">
+        android:orientation="vertical">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="PhoneHub"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="34sp"
-            android:textStyle="bold"
-            android:layout_marginBottom="8dp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="连接电脑开始使用"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="14sp"
-            android:layout_marginBottom="40dp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="电脑IP地址"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="13sp"
-            android:layout_gravity="start"
-            android:layout_marginBottom="8dp" />
-
-        <EditText
-            android:id="@+id/ipInput"
+        <ScrollView
             android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:background="?attr/colorSurfaceVariant"
-            android:hint="192.168.3.9"
-            android:textColorHint="?attr/colorOnSurfaceVariant"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="14sp"
-            android:paddingHorizontal="16dp"
-            android:inputType="textUri"
-            android:layout_marginBottom="12dp" />
+            android:layout_height="match_parent"
+            android:fillViewport="true"
+            android:overScrollMode="never"
+            android:scrollbars="none">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="端口"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="13sp"
-            android:layout_gravity="start"
-            android:layout_marginBottom="8dp" />
-
-        <EditText
-            android:id="@+id/portInput"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:background="?attr/colorSurfaceVariant"
-            android:hint="58627"
-            android:textColorHint="?attr/colorOnSurfaceVariant"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="14sp"
-            android:paddingHorizontal="16dp"
-            android:inputType="number"
-            android:layout_marginBottom="12dp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Token"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="13sp"
-            android:layout_gravity="start"
-            android:layout_marginBottom="8dp" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:orientation="horizontal"
-            android:layout_marginBottom="16dp">
-
-            <EditText
-                android:id="@+id/tokenInput"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="?attr/colorSurfaceVariant"
-                android:hint="541881452418845"
-                android:textColorHint="?attr/colorOnSurfaceVariant"
-                android:textColor="?attr/colorOnSurface"
-                android:textSize="14sp"
-                android:paddingHorizontal="16dp"
-                android:inputType="textPassword" />
-
-            <TextView
-                android:id="@+id/toggleTokenVisibility"
-                android:layout_width="52dp"
-                android:layout_height="match_parent"
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
                 android:gravity="center"
-                android:text="显示"
-                android:textColor="?attr/colorOnSurfaceVariant"
-                android:textSize="12sp"
-                android:background="?attr/colorSurfaceVariant"
-                android:layout_marginStart="6dp" />
-        </LinearLayout>
+                android:orientation="vertical"
+                android:paddingStart="28dp"
+                android:paddingTop="44dp"
+                android:paddingEnd="28dp"
+                android:paddingBottom="28dp">
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/connectBtn"
-            style="@style/Widget.PhoneHub.Button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="连接"
-            android:layout_marginBottom="16dp" />
+                <!-- 品牌标题：sans-serif-black 比默认 Roboto Bold 更利落，
+                     letterSpacing 收紧一点，避免大字号下字距发散 -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="PhoneHub"
+                    android:textColor="?attr/colorOnSurface"
+                    android:fontFamily="sans-serif-black"
+                    android:textSize="32sp"
+                    android:letterSpacing="0.02"
+                    android:layout_marginBottom="6dp" />
 
-        <!-- 首次使用授权：默认隐藏，两项都授权后由代码彻底移除。
-             「无障碍」和「通知使用权」是本应用缺一不可的两项系统权限，
-             放在连接按钮正下方，让用户连接前就能看到缺什么。 -->
-        <LinearLayout
-            android:id="@+id/zPermBar"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:background="@drawable/bg_card"
-            android:padding="16dp"
-            android:layout_marginBottom="12dp"
-            android:visibility="gone">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="连接电脑开始使用"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="13sp"
+                    android:letterSpacing="0.10"
+                    android:layout_marginBottom="36dp" />
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="首次使用需要开启以下权限"
-                android:textColor="?attr/colorOnSurface"
-                android:textSize="14sp"
-                android:textStyle="bold"
-                android:layout_marginBottom="4dp" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="电脑IP地址"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:fontFamily="sans-serif-medium"
+                    android:textSize="12sp"
+                    android:letterSpacing="0.06"
+                    android:layout_gravity="start"
+                    android:layout_marginBottom="8dp" />
 
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="无障碍用于远程操控手机、通知使用权用于读取手机通知。"
-                android:textColor="?attr/colorOnSurfaceVariant"
-                android:textSize="11sp"
-                android:layout_marginBottom="12dp" />
+                <EditText
+                    android:id="@+id/ipInput"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:background="@drawable/bg_input"
+                    android:hint="192.168.3.9"
+                    android:textColorHint="?attr/colorOnSurfaceVariant"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="15sp"
+                    android:paddingHorizontal="16dp"
+                    android:inputType="textUri"
+                    android:layout_marginBottom="12dp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/zPermBtnAccessibility"
-                style="@style/Widget.PhoneHub.Button"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:text="开启无障碍服务"
-                android:layout_marginBottom="8dp" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="端口"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:fontFamily="sans-serif-medium"
+                    android:textSize="12sp"
+                    android:letterSpacing="0.06"
+                    android:layout_gravity="start"
+                    android:layout_marginBottom="8dp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/zPermBtnNotifListen"
-                style="@style/Widget.PhoneHub.Button"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:text="开启通知使用权" />
-        </LinearLayout>
+                <EditText
+                    android:id="@+id/portInput"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:background="@drawable/bg_input"
+                    android:hint="58627"
+                    android:textColorHint="?attr/colorOnSurfaceVariant"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="15sp"
+                    android:paddingHorizontal="16dp"
+                    android:inputType="number"
+                    android:layout_marginBottom="12dp" />
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="公网地址（自己填写；端口由 App 拼接）"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="13sp"
-            android:layout_gravity="start"
-            android:layout_marginBottom="8dp"
-            android:layout_marginTop="8dp" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Token"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:fontFamily="sans-serif-medium"
+                    android:textSize="12sp"
+                    android:letterSpacing="0.06"
+                    android:layout_gravity="start"
+                    android:layout_marginBottom="8dp" />
 
-        <EditText
-            android:id="@+id/pawUrlInput"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:background="?attr/colorSurfaceVariant"
-            android:hint="https://xxx.trycloudflare.com"
-            android:textColorHint="?attr/colorOnSurfaceVariant"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="14sp"
-            android:paddingHorizontal="16dp"
-            android:inputType="textUri"
-            android:layout_marginBottom="12dp" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:orientation="horizontal"
+                    android:layout_marginBottom="16dp">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="连接令牌 Token（与电脑端一致）"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="13sp"
-            android:layout_gravity="start"
-            android:layout_marginBottom="8dp" />
+                    <EditText
+                        android:id="@+id/tokenInput"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_input"
+                        android:hint="541881452418845"
+                        android:textColorHint="?attr/colorOnSurfaceVariant"
+                        android:textColor="?attr/colorOnSurface"
+                        android:textSize="15sp"
+                        android:paddingHorizontal="16dp"
+                        android:inputType="textPassword" />
 
-        <EditText
-            android:id="@+id/pawTokenInput"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:background="?attr/colorSurfaceVariant"
-            android:hint="541881452418845"
-            android:textColorHint="?attr/colorOnSurfaceVariant"
-            android:textColor="?attr/colorOnSurface"
-            android:textSize="14sp"
-            android:paddingHorizontal="16dp"
-            android:inputType="textPassword"
-            android:layout_marginBottom="12dp" />
+                    <TextView
+                        android:id="@+id/toggleTokenVisibility"
+                        android:layout_width="52dp"
+                        android:layout_height="match_parent"
+                        android:gravity="center"
+                        android:text="显示"
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:fontFamily="sans-serif-medium"
+                        android:textSize="12sp"
+                        android:background="@drawable/bg_input"
+                        android:layout_marginStart="6dp" />
+                </LinearLayout>
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/savePawBtn"
-            style="@style/Widget.PhoneHub.Button.Outlined"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="保存隧道设置"
-            android:layout_marginBottom="16dp" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/connectBtn"
+                    style="@style/Widget.PhoneHub.Button"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="连接"
+                    android:layout_marginBottom="16dp" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/pawConnectBtn"
-            style="@style/Widget.PhoneHub.Button.Tonal"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="隧道连接"
-            android:layout_marginBottom="16dp" />
+                <!-- 首次使用授权：默认隐藏，两项都授权后由代码彻底移除。
+                     「无障碍」和「通知使用权」是本应用缺一不可的两项系统权限，
+                     放在连接按钮正下方，让用户连接前就能看到缺什么。 -->
+                <LinearLayout
+                    android:id="@+id/zPermBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:background="@drawable/bg_card"
+                    android:padding="16dp"
+                    android:layout_marginBottom="12dp"
+                    android:visibility="gone">
 
-        <TextView
-            android:id="@+id/connectStatus"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text=""
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="12sp" />
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="首次使用需要开启以下权限"
+                        android:textColor="?attr/colorOnSurface"
+                        android:fontFamily="sans-serif-medium"
+                        android:textSize="14sp"
+                        android:layout_marginBottom="4dp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="无障碍用于远程操控手机、通知使用权用于读取手机通知。"
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:textSize="11sp"
+                        android:lineSpacingExtra="2dp"
+                        android:layout_marginBottom="12dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/zPermBtnAccessibility"
+                        style="@style/Widget.PhoneHub.Button"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:text="开启无障碍服务"
+                        android:layout_marginBottom="8dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/zPermBtnNotifListen"
+                        style="@style/Widget.PhoneHub.Button"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:text="开启通知使用权" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="公网地址（自己填写；端口由 App 拼接）"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:fontFamily="sans-serif-medium"
+                    android:textSize="12sp"
+                    android:letterSpacing="0.06"
+                    android:layout_gravity="start"
+                    android:layout_marginBottom="8dp"
+                    android:layout_marginTop="8dp" />
+
+                <EditText
+                    android:id="@+id/pawUrlInput"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:background="@drawable/bg_input"
+                    android:hint="https://xxx.trycloudflare.com"
+                    android:textColorHint="?attr/colorOnSurfaceVariant"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="15sp"
+                    android:paddingHorizontal="16dp"
+                    android:inputType="textUri"
+                    android:layout_marginBottom="12dp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="连接令牌 Token（与电脑端一致）"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:fontFamily="sans-serif-medium"
+                    android:textSize="12sp"
+                    android:letterSpacing="0.06"
+                    android:layout_gravity="start"
+                    android:layout_marginBottom="8dp" />
+
+                <EditText
+                    android:id="@+id/pawTokenInput"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:background="@drawable/bg_input"
+                    android:hint="541881452418845"
+                    android:textColorHint="?attr/colorOnSurfaceVariant"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="15sp"
+                    android:paddingHorizontal="16dp"
+                    android:inputType="textPassword"
+                    android:layout_marginBottom="12dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/savePawBtn"
+                    style="@style/Widget.PhoneHub.Button.Outlined"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="保存隧道设置"
+                    android:layout_marginBottom="16dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/pawConnectBtn"
+                    style="@style/Widget.PhoneHub.Button.Tonal"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="隧道连接"
+                    android:layout_marginBottom="16dp" />
+
+                <TextView
+                    android:id="@+id/connectStatus"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text=""
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </ScrollView>
     </LinearLayout>
 
     <!-- Cloudflare 隧道连接加载遮罩 -->
