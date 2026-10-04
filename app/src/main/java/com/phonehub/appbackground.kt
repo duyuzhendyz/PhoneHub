@@ -57,6 +57,152 @@ object AppBackground {
     /** 一次 applyTo 的会话号：避免同一轮里对同一个 View 重复处理 */
     private var session = 0
 
+    // ================================================================
+    //  自动反色：按背景亮度决定前景用深色还是浅色
+    // ================================================================
+    //
+    //  需求：「UI 和图标都做上按照背景颜色自动反色」。
+    //  用户能任意选背景色（纯色/渐变/图片），固定的白字或黑字在某些背景上会看不清
+    //  （比如浅色背景配深灰字、深色背景配纯白字），所以前景色必须跟着背景走。
+    //
+    //  算法用**感知亮度**（WCAG 定义的相对亮度，不是简单的 (r+g+b)/3）：
+    //  绿��在人眼里比蓝色亮得多，简单平均会把黄色算暗、把蓝色算亮，判断就反了。
+    //  阈值取 0.5：背景亮 → 用深色前景；背景暗 → 用浅色前景。
+
+    /** 颜色的感知亮度 0~1（WCAG relative luminance）。 */
+    fun luminance(c: Int): Double {
+        fun ch(v: Int): Double {
+            val s = v / 255.0
+            return if (s <= 0.03928) s / 12.92
+            else Math.pow((s + 0.055) / 1.055, 2.4)
+        }
+        val r = ch(Color.red(c))
+        val g = ch(Color.green(c))
+        val b = ch(Color.blue(c))
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /**
+     * ARGB → HSV，返回 `[色相0~360, 饱和度0~1, 明度0~1]`。
+     *
+     * 为什么不直接用现成的：
+     * - `android.graphics.Color` **没有** colorToHSV / colorToHSL；
+     * - `androidx.core.graphics.ColorUtils` 本项目未引入（编译报 Unresolved reference）。
+     * 所以这里按标准算法自己实现一份，取色器与「从当前色初始化滑块」都要用。
+     */
+    fun rgbToHsv(color: Int): FloatArray {
+        val r = Color.red(color) / 255f
+        val g = Color.green(color) / 255f
+        val b = Color.blue(color) / 255f
+        val mx = maxOf(r, g, b)
+        val mn = minOf(r, g, b)
+        val df = mx - mn
+
+        val h = when {
+            df == 0f -> 0f
+            mx == r -> 60f * (((g - b) / df) % 6f)
+            mx == g -> 60f * (((b - r) / df) + 2f)
+            else -> 60f * (((r - g) / df) + 4f)
+        }
+        // 负值补到 360（% 在这里会保留负号）
+        val hue = if (h < 0f) h + 360f else h
+        val s = if (mx == 0f) 0f else df / mx
+        return floatArrayOf(hue, s, mx)
+    }
+
+    /** 前景色不透明度：与背景亮度相乘得到「够暗/够亮但不透」的黑或白。 */
+    private const val FG_ALPHA_DARK = 0xF2   // 背景亮 → 前景取近黑
+    private const val FG_ALPHA_LIGHT = 0xFF  // 背景暗 → 前景取纯白
+
+    /**
+     * 按背景色自动反色，返回可直接用的前景 ARGB。
+     * 背景亮 → 近黑；背景暗 → 纯白。
+     */
+    fun autoFg(bg: Int): Int {
+        return if (luminance(bg) > 0.5) {
+            Color.argb(FG_ALPHA_DARK, 0, 0, 0)
+        } else {
+            Color.argb(FG_ALPHA_LIGHT, 0xFF, 0xFF, 0xFF)
+        }
+    }
+
+    /** 自动反色的「弱化版」（次要文字/图标用，比正文轻一号但仍保持可读）。 */
+    fun autoFgMuted(bg: Int): Int {
+        return if (luminance(bg) > 0.5) {
+            Color.argb(0xB0, 0, 0, 0)
+        } else {
+            Color.argb(0xB3, 0xFF, 0xFF, 0xFF)
+        }
+    }
+
+    /**
+     * 当前背景的「代表色」——用于决定文字/图标颜色。
+     * - solid/default：直接用 color
+     * - grad：取两个渐变端点的中间值（再按亮度决定反色方向）
+     * - image/blur：图片取缩略后**左上角区域**的平均色 —— 卡片和标题一般在左上，
+     *   用整体平均会被大片无关区域带偏。
+     */
+    fun effectiveBgColor(ctx: Context): Int {
+        return when (mode) {
+            "solid" -> color
+            "grad" -> blend(gradA, gradB, 0.5f)
+            "image", "blur" -> {
+                // 图片模式用「左上角一小块」的平均色，更贴近标题/图标的实际底色
+                val bmp = cachedBackdrop ?: buildBackdrop(ctx)
+                if (bmp != null) averageCorner(bmp) else PAGE_BG
+            }
+            else -> PAGE_BG
+        }
+    }
+
+    private fun blend(a: Int, b: Int, t: Float): Int {
+        fun ch(shift: Int): Int {
+            val va = (a shr shift) and 0xFF
+            val vb = (b shr shift) and 0xFF
+            return Math.round(va + (vb - va) * t)
+        }
+        return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+    }
+
+    /** 取位图左上角 1/4 区域的平均色。 */
+    private fun averageCorner(bmp: Bitmap): Int {
+        val w = (bmp.width / 4).coerceAtLeast(1)
+        val h = (bmp.height / 4).coerceAtLeast(1)
+        var r = 0L
+        var g = 0L
+        var b = 0L
+        var n = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val p = bmp.getPixel(x, y)
+                r += Color.red(p); g += Color.green(p); b += Color.blue(p)
+                n++
+                x += 4
+            }
+            y += 4
+        }
+        if (n == 0) return PAGE_BG
+        return Color.rgb((r / n).toInt(), (g / n).toInt(), (b / n).toInt())
+    }
+
+    /**
+     * 预热：把当前模式要用的 drawable 与背景位图先构建好并缓存。
+     *
+     * 需求背景：用户报「启动时图标闪一下之后背景又跳一次」。
+     * 原因是图片/虚化模式下，`buildDrawable()` 要解码图片、还要做模糊（几十~几百 ms），
+     * 如果这一步发生在首帧之后，画面会先用默认深灰顶一帧、再突然换成图片。
+     * 在 `setContentView()` 之前先调一次，首帧就是最终背景。
+     */
+    fun warmUp(ctx: Context) {
+        try {
+            buildDrawable(ctx)
+            if (mode == "image" || mode == "blur") buildBackdrop(ctx)
+        } catch (_: Exception) {
+        }
+    }
+
     fun load(ctx: Context) {
         val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
         mode = p.getString("mode", "default") ?: "default"

@@ -36,10 +36,17 @@
 - AppTheme = `Theme.Material3.Dark.NoActionBar`；按钮底色**唯一色源 = `?attr/colorPrimary`（#A9C7FF）**，**不要用 `AppBackground.accent`**（accent 只做点击/选中反馈）。
 - M3 下 `<Button>` = MaterialButton，改底色**只能用 `backgroundTintList`**；⚠️ **绝不「先 `backgroundTintList=TRANSPARENT` 再 `setBackground`」**（背景整片消失、只剩一行字）。封装：`applyDarkTheme()` / `applySolidStyle()`。
 - 弹窗一律 `MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Material3_MaterialAlertDialog)`。Switch 不写死 `thumbTint`/`trackTint`。下拉框 `backgroundTint=colorPrimary` + `popupBackground=colorSurface`。SeekBar 必须显式配色。
-- **新增 id**：仍按老规矩在 `public.xml` 的 id 段**末尾追加 + `z` 前缀 + 续编号**（保持文件惯例，无害），
-  但实测**该文件里写的 `id=` 值 AAPT2/AGP 并不采纳**（会重新分配，详见 PITFALLS.md §J）。
-  真正必须做的是 **`gradle clean assembleDebug`**（增量编译的 R 类会过期 → `NoSuchFieldError`/NPE）。
-  **千万别重排整段。** clean 全量构建约 24 分钟，别随便触发。
+- **新增 id 的正确流程**（2026-10-04 定，**务必照做**）：⚠️ id 段**不保证「z 前缀都在末尾」**
+  —— 可能已有 `zSetup*` 之类占着靠后的编号，「z 前缀天然排最后」这个想当然的认知会让编号顶乱、
+  甚至造成 id 值重复（2026-10-04 实测踩中）。
+  1. 先 `grep 'type="id"' public.xml | tail -8` **确认真实末尾**；
+  2. 新 id **接在末尾 + 续编号**；
+  3. 名字必须**真的排在最后一个已有 id 之后**（末尾若是 `zSetup*` 就用 `zTone*`，T > S）；
+  4. **字母序与编号顺序要同时递增**（`zToneHue=e1, zToneLum=e2, zTonePreview=e3, zToneSat=e4, zToneSwatch=e5`），
+     不能名字递增而编号乱排；
+  5. 改完跑脚本自检**五项**：id 数 / 编号连续 / 字母序无乱序 / 全表 id 唯一 / 老 id 值未变。
+  另外：改了 `public.xml` 必须 **`gradle clean assembleDebug`**（增量编译缓存 R 类 →
+  `NoSuchFieldError`）。**千万别重排整段。** clean 全量构建 30 分钟左右，别随便触发。
 - **overlay（splash / 悬浮控件）必须放成容器最后一个子 View**（FrameLayout 先加的在底层，否则被整个盖住且不报错）。
 - **预览/画面区千万别写 `visibility="gone"`**（会被渐显收集跳过 + 占位失衡），空画面显示黑底 + 状态文字。
 - **ScrollView 里不用 `0dp+weight`、不放 ListView**；`ScrollView.addView` 不能传自建 LayoutParams。

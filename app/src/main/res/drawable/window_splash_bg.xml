@@ -1,25 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  启动窗口背景：**纯黑 + 居中的应用图标**。
+  启动窗口背景：底色 + 居中的应用图标。
 
   这是 App 唯一的启动画面（Activity 里那层 splash 已按需求去掉）：
   系统点开图标后先显示 windowBackground，直到 Activity 首帧绘制；
   这段本来就躲不掉（进程冷启动），所以让它显示正确的画面，
   于是「点桌面图标 → 看到界面」是无缝的、没有灰屏/黑屏空档。
 
+  ⚠️ 底色必须与 Activity 首帧的背景**完全一致**（见 window_splash_bg_base.xml）：
+  两者色差就是用户报的「显示完启动画面又闪一下才出现渐显动画」——
+  启动窗口消失、rootFrame 背景顶上来时颜色跳一档。
+  现在底色 = AppBackground.PAGE_BG = #FF111318，与首帧同色，跳变消除。
+
   图标大小：160dp。@mipmap/ic_main 在 xxxhdpi 下只有 192px（=64dp），
   直接铺满窗口会显得很小，所以用 item 的 width/height 显式放大。
+  它是「黑底白图案」的方形 PNG，所以底色接近黑时看不出方块边界。
 
   ⚠️ 若要再加回 Activity 内的 splash 动画，务必注意：
      overlay 必须是 rootFrame 的**最后一个子 View**（先加的在下层会被盖住）。
 -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- 纯黑底：与 @mipmap/ic_main 的黑底统一，屏幕上只剩一个图标。
-         走 @drawable 引用而不是 "#FF000000" 字面量 —— layer-list 的 android:drawable
+    <!-- 底色单独放在 window_splash_bg_base.xml：layer-list 的 android:drawable
          不接受颜色字面量（AAPT 报 incompatible with attribute drawable）。 -->
     <item android:drawable="@drawable/window_splash_bg_base" />
-    <!-- 居中图标：160dp。android:width/height 是把 192px 的原图放大显示，
-         图标本身是黑底白图案的方形 PNG（不是圆角），所以看不出拉伸失真。 -->
+    <!-- 居中图标：160dp -->
     <item
         android:width="160dp"
         android:height="160dp"

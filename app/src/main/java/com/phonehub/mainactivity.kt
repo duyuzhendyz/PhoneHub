@@ -168,9 +168,78 @@ class MainActivity : AppCompatActivity() {
      * 调色板变化后同步已创建控件，而不是只刷新背景和底栏。
      * 旧实现只重刷 AppBackground + bottomBar，缓存页里的主按钮、开关、Spinner、进度条仍留着旧色。
      */
+    /**
+     * 按当前背景自动反色：把**直接画在大背景上**的文字与图标改成前景色。
+     *
+     * 需求：「UI 和图标都做上按照背景颜色自动反色」。
+     * 背景色由用户任意指定（纯色 / 渐变 / 图片），固定白字在浅色背景上会糊掉。
+     *
+     * 只处理「祖先里没有自带背景容器」的控件 —— 一旦某个祖先有卡片背景
+     * （bg_card / roundedBg / MaterialCardView），那里的底色是主题 surface，
+     * 文字应按 surface 反色而不是按大背景反色，否则浅色背景下卡片里会变成深字压深底。
+     */
+    private fun autoInvertFg(root: View) {
+        val bg = AppBackground.effectiveBgColor(this)
+        val fg = AppBackground.autoFg(bg)
+        val fgMuted = AppBackground.autoFgMuted(bg)
+        applyAutoInvert(root, fg, fgMuted, onCard = false)
+    }
+
+    /** 祖先链里是否存在「自带背景的容器」（卡片 / 圆角面板）。 */
+    private fun isInsideCard(v: View): Boolean {
+        var p = v.parent as? View ?: return false
+        while (p != null) {
+            if (p is com.google.android.material.card.MaterialCardView) return true
+            // roundedBg 生成的 GradientDrawable 卡片、以及 @drawable/bg_card
+            if (p.background is android.graphics.drawable.GradientDrawable) return true
+            p = p.parent as? View ?: break
+        }
+        return false
+    }
+
+    private fun applyAutoInvert(v: View, fg: Int, fgMuted: Int, onCard: Boolean) {
+        // 已在卡片里的一律不动，保持卡片自身的主题配色。
+        // 递归时把「是否在卡片里」往下传，避免每个节点都重走一遍祖先链（O(n²)）。
+        val inCard = onCard || isInsideCard(v)
+        if (!inCard) {
+            when (v) {
+                is android.widget.TextView -> {
+                    // 只改「普通正文/说明文字」：当前颜色等于 M3 主题文字色时换成自动前景色；
+                    // 强调色/状态色（按钮文字、错误红等）保持原样，否则语义就丢了。
+                    val cur = v.currentTextColor
+                    val themed = resolveAttrColor(android.R.attr.textColorPrimary)
+                    val secondary = resolveAttrColor(android.R.attr.textColorSecondary)
+                    if (cur == themed || cur == secondary) {
+                        v.setTextColor(fg)
+                    } else if (android.graphics.Color.alpha(cur) in 1..250) {
+                        v.setTextColor(fgMuted)
+                    }
+                }
+                is android.widget.ImageView -> {
+                    // 只染色矢量图标，位图/照片不动
+                    if (v.drawable is android.graphics.drawable.VectorDrawable) {
+                        v.setColorFilter(fg)
+                    }
+                }
+            }
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                applyAutoInvert(v.getChildAt(i), fg, fgMuted, inCard)
+            }
+        }
+    }
+
     private fun refreshAccentWidgets(root: View?) {
         root ?: return
         if (root is Button) root.refreshPhoneHubButtonTheme()
+        // ===== 自动反色：文字/图标跟随当前背景亮暗 =====
+        // 需求：「UI 和图标都做上按照背景颜色自动反色」。
+        // 用户可以任意换背景（纯色/渐变/图片），固定的白字在浅色背景上会看不见。
+        // 这里只处理**直接画在大背景上**的 TextView / ImageView；
+        // 卡片内部（自带 bg_card 背景）的控件不碰 —— 那里的底色仍是主题 surface，
+        // 由 refreshPhoneHubButtonTheme 之类按固定规则处理，动它反而会弄错对比度。
+        autoInvertFg(root)
         when (root) {
             is com.google.android.material.materialswitch.MaterialSwitch -> {
                 // Material You（M3）开关：造型（轨道描边、滑块缩放动画）由 MaterialSwitch 自己负责，
@@ -620,6 +689,16 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 不再无条件常亮：屏幕常亮只在投屏/观看电脑画面期间按需设置，避免正常使用时长亮耗电
+
+        // 背景**必须在 setContentView 之前**加载并预热。
+        // 否则首帧先用默认深灰画一帧，等 applyTo() 解码图片/做模糊时背景才换成用户设的那张 ——
+        // 表现出来就是「图标闪一下之后背景又跳一次」。
+        // 这里提前把 drawable 备好，setContentView 后第一帧就是最终背景。
+        try {
+            AppBackground.load(this)
+            AppBackground.warmUp(this)
+        } catch (_: Exception) {
+        }
         setContentView(R.layout.activity_main)
 
         // Activity 重建（旋转 / 被系统回收 / 某些机型进小窗）时恢复状态：
@@ -2302,23 +2381,25 @@ class MainActivity : AppCompatActivity() {
 
     /** 构建单个功能图标按钮（颜文字 + 文字，居中，>=80dp） */
     private fun buildFuncButton(func: FuncInfo, small: Boolean): View {
+        val surface = resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            roundedBg(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
             setPadding(dp(8), dp(12), dp(8), dp(12))
             minimumHeight = dp(84)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat()
-                setColor(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
-            }
+            // ⚠️ 原来这里先 roundedBg() 又立刻 background = GradientDrawable{}，
+            // 等于同一次构建里设了两遍背景（后者覆盖前者），很容易改成直角。
+            // 现在只保留 roundedBg 这一处，圆角统一走它。
+            roundedBg(surface, 20f)
         }
         val iconSize = if (small) 22f else 28f
         val textSize = if (small) 10f else 11f
-        val icon = makeFuncIcon(func, if (small) 26 else 30, resolveAttrColor(android.R.attr.textColorPrimary))
+        // 图标与文字颜色跟着当前背景自动反色（原来是硬编码纯白，浅色背景上会看不见）
+        val fg = AppBackground.autoFg(AppBackground.effectiveBgColor(this))
+        val icon = makeFuncIcon(func, if (small) 26 else 30, fg)
         val label = TextView(this).apply {
             text = func.name
-            setTextColor(0xFFFFFFFF.toInt())
+            setTextColor(fg)
             this.textSize = textSize
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, 0)
@@ -6348,6 +6429,75 @@ class MainActivity : AppCompatActivity() {
                 refreshBackground()
                 // 需求：主题切换后不要弹提示条 / Toast
             }
+        }
+
+        // ===== 自定义取色器（任意颜色）=====
+        // 需求：「颜色选择是可以选择任意颜色，通过拖拽一个取色器」。
+        // 上面 8 个色块只能给固定颜色，这里用「色相 / 饱和度 / 明度」三条滑块覆盖整个色彩空间。
+        // 拖动时实时更新预览块（滑块轨道也染成当前色，所见即所得），点「应用这个颜色」才落盘 ——
+        // 拖动过程不落盘，否则每动一下就写一次 SharedPreferences 还会全量刷背景。
+        val seekHue = v.findViewById<android.widget.SeekBar>(R.id.zToneHue)
+        val seekSat = v.findViewById<android.widget.SeekBar>(R.id.zToneSat)
+        val seekLum = v.findViewById<android.widget.SeekBar>(R.id.zToneLum)
+        val viewPreview = v.findViewById<View>(R.id.zTonePreview)
+        val tvHex = v.findViewById<TextView>(R.id.zToneHexText)
+        val btnTone = v.findViewById<Button>(R.id.zToneSwatch)
+
+        // 打开设置页时用当前强调色初始化滑块（从 RGB 反推 HSV，避免跳到无关颜色）
+        // ⚠️ 自己算 HSV，不依赖任何工具类：
+        //     `android.graphics.Color` **没有** colorToHSL / colorToHSV，
+        //     而 `androidx.core.graphics.ColorUtils` 这个项目里也没引入（Unresolved reference）。
+        //     标准算法：max/min 求 V 与 S，色相按三段公式分情况。
+        val initHsv = AppBackground.rgbToHsv(AppBackground.accent)
+        seekHue?.progress = initHsv[0].toInt()
+        seekSat?.progress = (initHsv[1] * 100).toInt()
+        seekLum?.progress = (initHsv[2] * 100).toInt()
+
+        fun currentTone(): Int = android.graphics.Color.HSVToColor(
+            floatArrayOf(seekHue?.progress?.toFloat() ?: 0f,
+                         (seekSat?.progress ?: 0) / 100f,
+                         (seekLum?.progress ?: 0) / 100f)
+        )
+
+        fun paintTonePreview() {
+            val c = currentTone()
+            viewPreview?.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(22).toFloat()
+                setColor(c)
+            }
+            tvHex?.text = String.format("#%06X", 0xFFFFFF and c)
+            // 预览块上的文字按取到的颜色自动反色（浅色配深字、深色配白字）
+            tvHex?.setTextColor(AppBackground.autoFg(c))
+            // 三条轨道的滑块染成当前色，所见即所得
+            listOfNotNull(seekHue, seekSat, seekLum).forEach {
+                it.progressTintList = android.content.res.ColorStateList.valueOf(c)
+                it.thumbTintList = android.content.res.ColorStateList.valueOf(c)
+            }
+            // 「应用这个颜色」按钮本身也染成当前色（前景按颜色自动反色）
+            btnTone?.backgroundTintList = android.content.res.ColorStateList.valueOf(c)
+            btnTone?.setTextColor(AppBackground.autoFg(c))
+        }
+        paintTonePreview()
+
+        val toneListener = object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                paintTonePreview()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        }
+        seekHue?.setOnSeekBarChangeListener(toneListener)
+        seekSat?.setOnSeekBarChangeListener(toneListener)
+        seekLum?.setOnSeekBarChangeListener(toneListener)
+
+        // 这个按钮要显示用户拖出来的颜色，不能被通用按钮主题重刷
+        btnTone?.markThemePaletteSwatch()
+
+        btnTone?.setOnClickListener {
+            AppBackground.accent = currentTone()
+            AppBackground.save(this)
+            refreshBackground()
         }
 
         // ===== 动画速度 =====

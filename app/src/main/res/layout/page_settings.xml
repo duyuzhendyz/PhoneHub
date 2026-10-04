@@ -319,6 +319,74 @@
             </LinearLayout>
 
             <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="自定义颜色（拖动滑块任选）"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="12sp"
+                android:layout_marginTop="14dp"
+                android:layout_marginBottom="6dp" />
+
+            <!-- 当前取到的颜色预览：圆角，跟随背景自动反色显示上面的文字 -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginBottom="8dp">
+
+                <View
+                    android:id="@+id/zTonePreview"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_pill" />
+
+                <TextView
+                    android:id="@+id/zToneHexText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="10dp"
+                    android:text="#A9C7FF"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp"
+                    android:fontFamily="monospace" />
+            </LinearLayout>
+
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="色相" android:textColor="?attr/colorOnSurfaceVariant" android:textSize="11sp" />
+            <SeekBar
+                android:id="@+id/zToneHue"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="359"
+                android:progress="205" />
+
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="饱和度" android:textColor="?attr/colorOnSurfaceVariant" android:textSize="11sp" android:layout_marginTop="2dp" />
+            <SeekBar
+                android:id="@+id/zToneSat"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="100"
+                android:progress="100" />
+
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="明度" android:textColor="?attr/colorOnSurfaceVariant" android:textSize="11sp" android:layout_marginTop="2dp" />
+            <SeekBar
+                android:id="@+id/zToneLum"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="100"
+                android:progress="100" />
+
+            <!-- 自定义色块：点它即可用上面拖出来的颜色 -->
+            <Button
+                android:id="@+id/zToneSwatch"
+                style="@style/Widget.PhoneHub.Button"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="8dp"
+                android:text="应用这个颜色" />
+
+            <TextView
                 android:id="@+id/tvBgStatus"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
