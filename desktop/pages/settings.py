@@ -6,9 +6,10 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QMessageBox, QFileDialog, QApplication)
 from PyQt5.QtGui import QFont
 from styles import get_theme, set_theme, apply_dark_title_bar, _c, dark_msg_box
-from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
+from ui import palette
+from ui.compat import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             PushButton, PrimaryPushButton,
-                            LineEdit, CheckBox,
+                            LineEdit, CheckBox, ComboBox,
                             setFont, FluentIcon as FIF,
                             InfoBar, InfoBarPosition, setThemeColor,
                             SmoothScrollArea)
@@ -64,7 +65,7 @@ class SettingsPage(QWidget):
         scroll_layout.setContentsMargins(0, 0, 0, 0)
         scroll_layout.setSpacing(12)
 
-        # ===== 主题设置（Fluent Design）=====
+        # ===== 外观 / 主题 =====
         theme_card = CardWidget()
         theme_layout = QVBoxLayout(theme_card)
         theme_layout.setContentsMargins(16, 16, 16, 16)
@@ -73,28 +74,28 @@ class SettingsPage(QWidget):
         theme_title = SubtitleLabel("外观")
         theme_layout.addWidget(theme_title)
 
-        theme_desc = BodyLabel("选择 Fluent Design 主题风格，切换后立即生效")
+        theme_desc = BodyLabel("选一个界面风格，切换后立即生效，重启程序也保持")
         theme_layout.addWidget(theme_desc)
 
         theme_btn_layout = QHBoxLayout()
-        theme_btn_layout.setSpacing(12)
+        theme_btn_layout.setSpacing(10)
 
-        self.dark_btn = PushButton(FIF.BRIGHTNESS, "  深色主题")
-        self.dark_btn.setFixedHeight(40)
-        self.light_btn = PushButton(FIF.BRUSH, "  浅色主题")
-        self.light_btn.setFixedHeight(40)
+        self.theme_combo = ComboBox()
+        self.theme_combo.setFixedWidth(260)
+        self._theme_keys = []
+        for key, label in palette.theme_items():
+            self.theme_combo.addItem(label, userData=key)
+            self._theme_keys.append(key)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_combo)
 
-        self.dark_btn.clicked.connect(lambda: self._switch_theme("dark"))
-        self.light_btn.clicked.connect(lambda: self._switch_theme("light"))
-
-        theme_btn_layout.addWidget(self.dark_btn)
-        theme_btn_layout.addWidget(self.light_btn)
+        theme_btn_layout.addWidget(BodyLabel("界面风格"))
+        theme_btn_layout.addWidget(self.theme_combo)
         theme_btn_layout.addStretch()
         theme_layout.addLayout(theme_btn_layout)
 
-        current = get_theme()
-        self.theme_status = BodyLabel(f"当前: {'深色' if current == 'dark' else '浅色'}主题")
+        self.theme_status = BodyLabel("")
         theme_layout.addWidget(self.theme_status)
+        self._sync_theme_widgets()            # 初始化文案与下拉选中项
 
         scroll_layout.addWidget(theme_card)
 
@@ -330,30 +331,49 @@ class SettingsPage(QWidget):
         except Exception:
             pass
 
+    def _sync_theme_widgets(self):
+        """让状态文案和下拉选中项跟随真实主题。"""
+        try:
+            cur = palette.current_name()
+            self.theme_status.setText("当前：%s" % palette.THEME_LABELS.get(cur, cur))
+            idx = self._theme_keys.index(cur) if cur in self._theme_keys else 0
+            self.theme_combo.blockSignals(True)
+            self.theme_combo.setCurrentIndex(idx)
+            self.theme_combo.blockSignals(False)
+        except Exception:
+            pass
+
+    def _on_theme_combo(self, index):
+        try:
+            key = self.theme_combo.itemData(index)
+        except Exception:
+            key = None
+        if key:
+            self._switch_theme(key)
+
     def _switch_theme(self, theme):
-        """切换 Fluent Design 主题"""
-        if theme == get_theme():
+        """切换界面风格（theme 是主题键，见 ui/palette.THEMES）"""
+        if theme == palette.current_name():
+            # 已经在这个风格上：不静默 return（那样用户点了没反应会以为坏了），
+            # 给一条提示并把控件状态同步一次
+            self._sync_theme_widgets()
+            InfoBar.info("已是这个风格", palette.THEME_LABELS.get(theme, theme),
+                         parent=self, duration=1500, position=InfoBarPosition.TOP)
             return
 
         set_theme(theme)
         self.settings_data["theme"] = theme
         self._save_settings()
 
-        # 重新应用全局样式
-        # ⚠️ 原来这里还会 bg_manager.apply_background() / apply_accent() 重刷
-        # 「自定义背景 + 主题色」—— 那两个功能已按需求移除，_bg_cfg 字段也没了，
-        # 留着会直接 AttributeError。现在外观统一由 AppBackground 默认值决定，
-        # 切主题只需 set_theme() + _repolish_all()。
         window = self.window()
         if window:
             apply_dark_title_bar(window)
 
         # 关键：让已建好的页面按新主题重算样式，否则旧主题的内联配色会留在界面上
         self._repolish_all()
+        self._sync_theme_widgets()
 
-        # 显示提示
-        theme_name = "深色" if theme == "dark" else "浅色"
-        InfoBar.success("主题已切换", f"已切换到{theme_name}主题",
+        InfoBar.success("风格已切换", palette.THEME_LABELS.get(theme, theme),
                         parent=self, duration=2000, position=InfoBarPosition.TOP)
 
     # ==================== 公网地址（Cloudflare 隧道）====================

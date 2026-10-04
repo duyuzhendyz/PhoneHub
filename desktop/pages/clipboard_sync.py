@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QMessageBox, QMenu)
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
-from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel,
+from ui.compat import (CardWidget, TitleLabel, BodyLabel,
                             PushButton, PrimaryPushButton,
                             LineEdit, CheckBox, ListWidget, TextEdit,
                             TabBar,

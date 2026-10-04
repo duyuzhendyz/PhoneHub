@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QPainter, QPixmap, QImage, QFont
 from styles import get_theme, _c, apply_dark_title_bar, dark_dialog_style, dark_msg_box
-from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
+from ui.compat import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             PushButton, PrimaryPushButton, ComboBox, setFont,
                             FluentIcon as FIF, InfoBar, InfoBarPosition)
 

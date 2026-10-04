@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QAbstractItemView)
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont
-from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel,
+from ui.compat import (CardWidget, TitleLabel, BodyLabel,
                             PushButton, PrimaryPushButton,
                             LineEdit, TreeWidget,
                             setFont, FluentIcon as FIF)

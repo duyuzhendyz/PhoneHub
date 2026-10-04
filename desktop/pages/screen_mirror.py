@@ -24,7 +24,7 @@ from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QMessageBox, QSlider, QSizePolicy)
 
 from styles import dark_msg_box
-from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
+from ui.compat import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             PushButton, PrimaryPushButton, setFont, FlowLayout,
                             InfoBar, InfoBarPosition)
 
@@ -176,7 +176,6 @@ class ScreenMirrorPage(QWidget):
         vol_row.addWidget(self.vol_mute_btn)
         self.mute_indicator = BodyLabel("未静音")
         self.mute_indicator.setObjectName("muteIndicator")
-        self.mute_indicator.setStyleSheet("color: #FF6B6B; font-weight: bold;")
         vol_row.addWidget(self.mute_indicator)
         vol_row.addStretch()
         control_layout.addLayout(vol_row)

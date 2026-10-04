@@ -111,7 +111,7 @@ def main():
     
     app.setApplicationName("PhoneHub")
     app.setOrganizationName("PhoneHub")
-    app.setFont(QFont("Segoe UI Variable", 9))
+    app.setFont(QFont("Microsoft YaHei UI", 9))   # 与 ttk 主题一致（实测 TkDefaultFont 就是它）
 
     # 设置主题（首次触发 qfluentwidgets 导入，此时 QApplication 已存在）
     from styles import get_theme, _c
@@ -146,31 +146,8 @@ def main():
         window.showNormal(), window.activateWindow(), window.raise_()
     ) if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger) else None)
 
-    # 深色主题右键菜单
-    c = _c()
+    # 右键菜单样式统一由全局 QSS 负责（ui/palette.py），这里不再内联
     tray_menu = QMenu()
-    tray_menu.setStyleSheet(f"""
-        QMenu {{
-            background-color: {c['surface']};
-            color: {c['text']};
-            border: 1px solid {c['border']};
-            border-radius: 4px;
-            padding: 4px;
-        }}
-        QMenu::item {{
-            padding: 6px 24px 6px 12px;
-            border-radius: 3px;
-        }}
-        QMenu::item:selected {{
-            background-color: {c['accent']};
-            color: #ffffff;
-        }}
-        QMenu::separator {{
-            height: 1px;
-            background: {c['border']};
-            margin: 4px 8px;
-        }}
-    """)
 
     def _show_window():
         t0 = time.time()

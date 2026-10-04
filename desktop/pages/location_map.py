@@ -10,7 +10,7 @@ import webbrowser
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFrame
 from PyQt5.QtCore import QUrl, Qt, QTimer
 from PyQt5.QtGui import QFont, QColor
-from qfluentwidgets import BodyLabel, setFont, FluentIcon as FIF, PushButton
+from ui.compat import BodyLabel, setFont, FluentIcon as FIF, PushButton
 from styles import _c, get_theme
 
 # 地图服务地址（桌面端 connection_manager 已拉起 livemap_server，监听本机 5678）
@@ -73,13 +73,16 @@ class LocationMapPage(QWidget):
         top = QFrame()
         self._top = top
         top.setFixedHeight(46)
-        top.setStyleSheet("background-color: #2d2d2d; border: none;")
+        top.setStyleSheet(
+            "background-color: %s; border-bottom: 1px solid %s;"
+            % (_c()["window"], _c()["frame_border"]))
         tl = QHBoxLayout(top)
         tl.setContentsMargins(16, 0, 16, 0)
         tl.setSpacing(12)
 
         title = BodyLabel("移动路线图")
-        title.setStyleSheet("color: #ffffff; font-size: 15px; font-weight: 600;")
+        self._title = title
+        title.setStyleSheet("color: %s; font-size: 15px; font-weight: 600;" % _c()["text"])
         tl.addWidget(title)
         tl.addStretch(1)
 
@@ -107,7 +110,10 @@ class LocationMapPage(QWidget):
         try:
             light = "light" in str(get_theme()).lower()
             self._top.setStyleSheet(
-                "background-color: %s; border: none;" % ("#f3f3f3" if light else "#2d2d2d"))
+                "background-color: %s; border-bottom: 1px solid %s;"
+                % (_c()["window"], _c()["frame_border"]))
+            self._title.setStyleSheet(
+                "color: %s; font-size: 15px; font-weight: 600;" % _c()["text"])
             self._web.page().setBackgroundColor(QColor(_page_bg()))
         except Exception:
             pass

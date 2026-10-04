@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QFileDialog, QDialog)
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont
-from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel,
+from ui.compat import (CardWidget, TitleLabel, BodyLabel,
                             PushButton, PrimaryPushButton,
                             ListWidget, LineEdit, ProgressBar,
                             InfoBar, InfoBarPosition,

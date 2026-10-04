@@ -224,3 +224,92 @@
 - 顺带：在 bash 里写含 "PowerShell" 字样的文本（哪怕是注释）会被安全过滤拦下，
   报「Invoking PowerShell from Bash bypasses PowerShell security checks」——
   写这类记忆请改用 Write/Edit 工具，或先写临时文件再 `cat >>` 追加。
+
+## N. Qt 界面截图自检的两个坑（2026-10-04）
+- ⚠️ **`QT_QPA_PLATFORM=offscreen` 在本机字体族数量为 0 → 完全画不出文字**
+  （`QFontDatabase().families()` 返回空列表，抓图里所有文字消失，只剩色块）。
+  **离屏只适合验证「逻辑跑通/尺寸计算」，不要用它判断界面长什么样。**
+- ✅ **想看真实渲染又不打扰用户**：用**默认平台**（不设 `QT_QPA_PLATFORM`）、
+  **不调用 `show()`**，直接 `w.ensurePolished(); w.layout().activate(); w.grab().save(...)`。
+  实测字体族 298 个、文字正常，且全程没有窗口弹出来。
+  （内容在 QScrollArea 里时，抓 `scroll.widget()` 那个内层 page 并 `resize` 到 `sizeHint().height()` 才能拿到完整长图。）
+- ⚠️ **QSS 的 `border` 拼三角形 hack 在 Qt 里不生效**（`border-left/right: transparent` +
+  `border-top: solid` 会渲染成一个小方块）。下拉箭头、勾选标记、单选圆点这类图形
+  一律用**运行时生成的 PNG**（`QPixmap` + `QPainter` 画好 `save()` 到临时目录，QSS 用 `image: url(...)`）。
+- 预览程序里值得复用的做法：磁贴/开关这类组件**自己 `paintEvent` 直接画**
+  （实色矩形+几何描边），比堆 QSS 更可控，渲染成本也更低。
+
+## O. 「复刻某个 GUI 的外观」不要凭印象画 —— 直接量（2026-10-04）
+用户要「像 tkinter 的 ttk 那样」，我按记忆画了一版 Vista/Aero，被否。**本机就有 tkinter，
+直接跑起来量**，5 分钟拿到全部真值：
+
+```python
+import tkinter as tk
+from tkinter import ttk
+r = tk.Tk(); s = ttk.Style()
+print(s.theme_use(), s.theme_names())          # → vista / (winnative, clam, alt, default, classic, vista, xpnative)
+print(s.lookup('TButton', 'background'))       # → SystemButtonFace（是系统色名，不是 #RRGGBB）
+for c in ('SystemButtonFace', 'SystemWindow', 'SystemHighlight', 'SystemWindowText'):
+    print(c, r.winfo_rgb(c))                   # 系统色 → 实际 RGB（除以 256）
+print(r.tk.call('font', 'actual', 'TkDefaultFont'))   # → Microsoft YaHei UI 9pt
+```
+再摆一屏控件、`PIL.ImageGrab.grab(bbox=(winfo_rootx, winfo_rooty, +w, +h))` 截图，
+然后用 PIL 对**具体控件区域**采样主色、并逐行扫出描边颜色。这样得到的是真值而不是印象。
+
+### 本机真实 ttk(vista) 的取值（可直接复用）
+- 字体 **Microsoft YaHei UI 9pt**；底色 **#F0F0F0**；文字 **#000000**
+- 按钮 **#E1E1E1 / 边 #ADADAD**（纯平无渐变）；禁用 #CCCCCC / 文字 #6D6D6D
+- 输入框 **#FFFFFF / 边 #7A7A7A**；Labelframe 边 #DCDCDC；Notebook 边 #D9D9D9（选中标签白底）
+- Treeview **#FFFFFF / 边 #828790**、表头白底；选中 **#0078D7**
+- 进度 **#06B025** / 槽 #E6E6E6；滑块头 **#007AD9**、轨道 #D6D6D6（已滑过不填充）
+
+### 顺带两条踩坑
+- ⚠️ 用 `psutil` 找自己起的子进程时，**别用 `cmdline[1]` 定位脚本**：我这次给子进程加了 `-u`，
+  `cmdline[1]` 就变成 `-u` 了，导致「进程明明在跑却报找不到」。
+  稳妥写法：`any(a.lower().endswith('x.py') for a in cmdline)` 且排除 `-c`。
+- ⚠️ 图片查看工具会**按内容哈希去重**：同名文件重新渲染后可能仍显示旧图（我因此误判「深色没生效」）。
+  判断渲染结果要**采样像素值**（`PIL` 读关键点颜色 / `ImageStat` 平均亮度），别只看图。
+
+## P. 「界面到底有没有变」要抓真实窗口，别只靠 grab()（2026-10-04）
+- ⚠️ `widget.grab()` 是**离屏渲染**：它直接把控件画进 QPixmap，**绕过「屏幕有没有真的重绘」**。
+  排查「切主题/改样式后没反应」这类问题时，grab() 一切正常也可能用户屏幕上毫无变化。
+- ✅ 抓真实窗口像素（不依赖窗口是否在前台）：
+  ```python
+  hwnd = int(win.winId())
+  hdc  = user32.GetWindowDC(hwnd)
+  mem  = gdi32.CreateCompatibleDC(hdc); bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+  gdi32.SelectObject(mem, bmp)
+  user32.PrintWindow(hwnd, mem, 2)      # 2 = PW_RENDERFULLCONTENT
+  # 再 GetDIBits 取 32 位像素，算平均亮度即可判断「变暗了没」
+  ```
+  实测：浅色窗口平均 230 → 切深色后 57，一眼就能判定。
+- **PyQt5 的槽函数里抛未捕获异常会调用 `abort()` 结束整个进程**（本项目 main.py 已覆盖
+  `sys.excepthook` 落盘）。所以「程序还活着」本身就是「这个槽没抛异常」的强证据 ——
+  排查「点了没反应」时先看进程是否存活，能省一大圈。
+- 教训（这次的真凶）：**切换生效了，但反馈缺失**。
+  ① 状态文案只在构造时算一次、从不更新；② 已在目标状态时静默 `return`。
+  用户看到的就是「点了没反应」。**凡是切换类操作，都要同步状态文案/控件选中态，并对
+  「已经是这个状态」给出明确提示**，否则用户一定会判为「坏了」。
+
+## Q. ⚠️ 别用 `id()` 当缓存键 —— 临时对象会让缓存全部串位（2026-10-04 实测）
+写图标重着色缓存时用了 `key = (id(src_qicon), color, size)`。而 `FluentIcon.X.icon()`
+**每次返回一个新的临时 QIcon**，它被回收后 `id` 立刻被下一个临时对象复用 →
+所有图标全命中同一条缓存。**现象：界面上所有图标变成同一个**（实测 7 个不同图标的
+位图 md5 完全相同）。用户报的就是「图标全都成了仪表盘的了」。
+- 结论：`id()` 只能给**生命周期确定的对象**当键（并且要在缓存里持有强引用）。
+  临时对象一律用对象本身当键（需可哈希），或者干脆别缓存。
+- 这次直接**去掉缓存**：重着色一张 16x16 图只要几十微秒，不值得为它冒险。
+- 排查手法：对每个图标算 **位图 md5**（逐像素拼 RGBA 再哈希）比"看着不一样"可靠得多。
+
+## R. 屏蔽第三方库的启动广告（2026-10-04）
+- `qfluentwidgets/common/config.py` 在**模块级无条件** `print()` 一段 Pro 版广告，没有开关。
+- 唯一办法：**在导入期间重定向 stdout**。本项目做法 —— 单独建一个 `ui/icon_source.py`
+  作为全项目唯一导入点：
+  ```python
+  import contextlib, io
+  with contextlib.redirect_stdout(io.StringIO()):
+      from qfluentwidgets import FluentIcon
+  ```
+  好处：① 只吞这一次；② 将来要换掉这个依赖只改这一个文件。
+- ⚠️ 记得 `grep` 一遍**函数内的局部 import**（这次就在 `main_window.py` 里发现一处
+  `from qfluentwidgets import InfoBar` 藏在函数体里，差点漏掉）。

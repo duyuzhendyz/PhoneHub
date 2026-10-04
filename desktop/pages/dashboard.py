@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
 from PyQt5.QtCore import Qt, QTimer, QSize
 from PyQt5.QtGui import QFont, QColor, QPainter
 from styles import _c
-from qfluentwidgets import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
+from ui.compat import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             PushButton, PrimaryPushButton,
                             setFont, FluentIcon as FIF,
                             InfoBar, InfoBarPosition)
@@ -59,11 +59,10 @@ class StatProgressBar(QWidget):
         self._apply_color("#60CDFF", "#4FC3F7")
         layout.addWidget(self.progress)
 
-    def _apply_color(self, c1, c2):
-        self.progress.setStyleSheet(
-            f"QProgressBar {{background:rgba(255,255,255,0.06);border:none;border-radius:3px;}}"
-            f"QProgressBar::chunk {{border-radius:3px;background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {c1},stop:1 {c2});}}"
-        )
+    def _apply_color(self, c1=None, c2=None):
+        # 进度条配色统一交给全局 QSS（ttk 绿 #06B025 / 槽 #E6E6E6）。
+        # 原来这里写死了蓝渐变 + 半透明白槽，是深色 Fluent 主题的遗留，浅色主题下不成立。
+        self.progress.setStyleSheet("")
 
     def setValue(self, pct):
         self.value_label.setText(f"{pct:.0f}%")
@@ -135,7 +134,7 @@ class ConnectionDot(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        color = QColor("#6CCB5F") if self._connected else QColor("#FF6B6B")
+        color = QColor(_c()["success"] if self._connected else _c()["error"])
         painter.setPen(Qt.NoPen)
         glow = QColor(color); glow.setAlpha(60)
         painter.setBrush(glow)
@@ -207,7 +206,7 @@ class DashboardPage(QWidget):
             k = BodyLabel(key); setFont(k, 11)
             self._key_labels = getattr(self, "_key_labels", [])
             self._key_labels.append(k)
-            k.setStyleSheet("color:rgba(255,255,255,0.45);")
+            k.setStyleSheet("color:%s;" % _c()['text_secondary'])
             k.setFixedWidth(72)
             row.addWidget(k)
             v = BodyLabel(default); setFont(v, 11)
@@ -249,7 +248,7 @@ class DashboardPage(QWidget):
         al.addStretch()
         self.phone_net_label = BodyLabel("--")
         setFont(self.phone_net_label, 11)
-        self.phone_net_label.setStyleSheet("color:rgba(255,255,255,0.45);")
+        self.phone_net_label.setStyleSheet("color:%s;" % _c()["text_secondary"])
         al.addWidget(self.phone_net_label)
         layout.addWidget(actions_card)
         layout.addStretch()

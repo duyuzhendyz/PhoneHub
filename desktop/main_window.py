@@ -2,18 +2,16 @@ from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QDialog, 
 from PyQt5.QtCore import Qt, QTimer, QSize
 from PyQt5.QtGui import QFont, QPixmap, QImage, QClipboard
 
-from qfluentwidgets import (FluentWindow, NavigationItemPosition, FluentIcon as FIF,
-                            PushButton, BodyLabel, TitleLabel, SubtitleLabel,
-                            setFont, InfoBar, InfoBarPosition)
-# ⚠️ 换掉了 qfluentwidgets 自带的 EntranceTransitionStackedWidget：
-# 它每次切页都把整页 grab() 成整窗 QPixmap 再挂 QGraphicsOpacityEffect 做淡出，
-# 带透明特效的整窗合成走软件路径。2026-10-04 实测动画期间每帧 28~44ms、峰值 235ms，
-# 450ms 的动画实际要 475ms 才播完。改用本项目自己的纯位移过渡（见 page_transition.py）。
-from page_transition import SlideTransitionStackedWidget
+# 主题层：原生 Qt 控件 + 全局 QSS（复刻本机 tkinter/ttk 实测值），见 desktop/ui/
+# 不再用 qfluentwidgets 的控件 —— 它的标题栏/侧栏/卡片阴影/提示条动画都是 QPainter 手绘，
+# QSS 压不动，而且绘制开销正是「这台电脑带不动」的来源。
+from ui.compat import (NavigationItemPosition, FluentIcon as FIF,
+                       PushButton, BodyLabel, TitleLabel, SubtitleLabel,
+                       setFont, InfoBar, InfoBarPosition)
+from ui.window_shell import PhoneHubWindow
 
 from styles import apply_dark_title_bar, _c, get_theme
 from connection_manager import ConnectionManager
-# ⚠️ import bg_manager 随「自定义背景 / 主题色」功能一起移除了。
 
 # 页面导入
 from pages.dashboard import DashboardPage
@@ -32,30 +30,25 @@ from pages.push_web import PushWebPage
 from pages.settings import SettingsPage
 
 
-class MainWindow(FluentWindow):
+class MainWindow(PhoneHubWindow):
     def __init__(self):
         # 先完成 QObject/QWidget 初始化再创建 ConnectionManager，
         # 避免其后台线程在对象构造完成前就开始发射信号
-        super().__init__()
+        super().__init__("PhoneHub")
         self.manager = ConnectionManager()
-        self.setWindowTitle("PhoneHub")
         self.resize(1000, 680)
         self.setMinimumSize(960, 640)
-
-        # 替换默认的弹出动画为更流畅的滑入滑出过渡动画
-        # 注意：必须在 _create_pages 之前调用，这样 addSubInterface 会使用新的 view
-        self._setup_smooth_transition()
 
         # 创建页面
         self._create_pages()
 
-        # 状态栏（导航底部）
+        # 状态栏（侧栏底部）
         self._create_status_widget()
 
         # 连接信号
         self._connect_signals()
 
-        # 深色标题栏
+        # 标题栏明暗跟随主题
         apply_dark_title_bar(self)
 
         # ⚠️ 原来这里会 bg_manager.apply_background(self) / apply_accent()
@@ -71,36 +64,6 @@ class MainWindow(FluentWindow):
         # self._f3_thread = None
         # self._f3_running = False
         # self._start_f3_listener()
-
-    def _setup_smooth_transition(self):
-        """设置平滑的页面切换过渡动画"""
-        # 获取当前的 StackedWidget
-        stacked = self.stackedWidget
-
-        # 保存当前的 view 引用
-        old_view = stacked.view
-
-        # 创建新的入场过渡动画组件
-        new_view = SlideTransitionStackedWidget(stacked)
-
-        # 替换布局中的组件
-        stacked.hBoxLayout.removeWidget(old_view)
-        stacked.hBoxLayout.addWidget(new_view)
-
-        # 更新引用
-        stacked.view = new_view
-
-        # 连接新 view 的信号到 stacked 的 currentChanged
-        new_view.currentChanged.connect(stacked.currentChanged)
-
-        # 断开旧 view 的信号连接（在连接新信号之后）
-        try:
-            old_view.currentChanged.disconnect(stacked.currentChanged)
-        except:
-            pass
-
-        # 旧组件删除
-        old_view.deleteLater()
 
     def _create_pages(self):
         """创建所有页面并添加到导航"""
@@ -164,11 +127,18 @@ class MainWindow(FluentWindow):
             pass
 
     def _create_status_widget(self):
-        """创建导航底部状态栏"""
+        """侧栏底部的连接状态。
+        原来这两个标签建了却从来没挂到界面上（FluentWindow 迁移时漏了），现在挂到侧栏底部。"""
         self.status_label = BodyLabel("等待连接...")
-        setFont(self.status_label, 11)
+        setFont(self.status_label, 12)
+        self.status_label.setWordWrap(True)
         self.ip_label = BodyLabel(f"IP: {self.manager.local_ip}:{self.manager.port}")
-        setFont(self.ip_label, 10)
+        setFont(self.ip_label, 11)
+        self.ip_label.setObjectName('cap')
+        try:
+            self.set_status_widget(self.status_label, self.ip_label)
+        except Exception:
+            pass
 
     def _connect_signals(self):
         self.manager.connection_status_changed.connect(self._on_connection_changed)
@@ -206,7 +176,7 @@ class MainWindow(FluentWindow):
 
             countdown_label = TitleLabel("30")
             countdown_label.setAlignment(Qt.AlignCenter)
-            countdown_label.setStyleSheet("color: #0078D4; font-size: 36px;")
+            countdown_label.setStyleSheet("color: %s; font-size: 36px;" % _c()['accent'])
             layout.addWidget(countdown_label)
 
             progress = QProgressBar()
@@ -292,18 +262,16 @@ class MainWindow(FluentWindow):
         dlg.setWindowTitle("粘贴截图 — 按 Ctrl+V 粘贴图片")
         dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowStaysOnTopHint)
         dlg.setFixedSize(500, 420)
-        dlg.setStyleSheet("background-color: #1e1e1e;")
 
         layout = QVBoxLayout(dlg)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
         title = SubtitleLabel("粘贴截图")
-        title.setStyleSheet("color: #ffffff;")
         layout.addWidget(title)
 
         hint = BodyLabel("按 Ctrl+V 粘贴你刚截的图片，粘贴后会自动发送到手机")
-        hint.setStyleSheet("color: #b0b0b0;")
+        hint.setStyleSheet("color: %s;" % _c()['text_secondary'])
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -312,7 +280,9 @@ class MainWindow(FluentWindow):
         preview_label = QLabel()
         preview_label.setAlignment(Qt.AlignCenter)
         preview_label.setMinimumHeight(250)
-        preview_label.setStyleSheet("background-color: #2d2d2d; border-radius: 6px; color: #606060;")
+        preview_label.setStyleSheet(
+            "background-color: %s; border: 1px solid %s; color: %s;"
+            % (_c()['field'], _c()['frame_border'], _c()['text_secondary']))
         preview_label.setText("等待粘贴图片...")
         layout.addWidget(preview_label, 1)
 
@@ -338,7 +308,7 @@ class MainWindow(FluentWindow):
                     pixmap = QPixmap.fromImage(img)
                     scaled = pixmap.scaled(460, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                     preview_label.setPixmap(scaled)
-                    preview_label.setStyleSheet("background-color: #2d2d2d; border-radius: 6px;")
+                    preview_label.setStyleSheet("background-color: %s; border: 1px solid %s;" % (_c()['field'], _c()['frame_border']))
                     # 保存到临时文件
                     import os
                     import time as _time
@@ -355,7 +325,7 @@ class MainWindow(FluentWindow):
                         if not pixmap.isNull():
                             scaled = pixmap.scaled(460, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                             preview_label.setPixmap(scaled)
-                            preview_label.setStyleSheet("background-color: #2d2d2d; border-radius: 6px;")
+                            preview_label.setStyleSheet("background-color: %s; border: 1px solid %s;" % (_c()['field'], _c()['frame_border']))
                             saved_path[0] = file_path
                             send_btn.setEnabled(True)
 
@@ -363,7 +333,6 @@ class MainWindow(FluentWindow):
             if saved_path[0]:
                 self.manager.send_file(saved_path[0])
                 self.manager.send_action("screenshot_saved", extra={"message": "电脑截图已发送"})
-                from qfluentwidgets import InfoBar
                 InfoBar.success("已发送", "截图已发送到手机", parent=self,
                                 duration=2000, position=InfoBarPosition.TOP)
             dlg.accept()
