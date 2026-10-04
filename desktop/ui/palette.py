@@ -48,8 +48,12 @@ LIGHT = dict(
     nav_sel='#CCE4F7', nav_hover='#E5F1FB',
     card='#F0F0F0',
     alt_row='#F7F7F7',
-    # ---- 风格参数（其它 8 套风格会覆盖这几个）----
+    # ---- 风格参数（其它风格会覆盖这几个）----
     r_sm=2, r_lg=2, font='Microsoft YaHei UI', fs=9,
+    btn_shape='rect', btn_fill='flat', input_style='box', tab_style='tab',
+    density='normal', border_w=1, bevel=False,
+    # 风格覆盖规则用的名字（与 _expand 出来的保持一致）
+    btn_bg='#E1E1E1', track='#E6E6E6', panel_border='#DCDCDC',
     # ---- 兼容旧代码的键名（页面里大量 c['success'] / c['accent'] 这类用法）----
     bg='#F0F0F0', surface='#F0F0F0', surface_hover='#E5F1FB',
     border='#ADADAD', border_subtle='#DCDCDC',
@@ -87,6 +91,9 @@ DARK = dict(
     alt_row='#262626',
     # ---- 风格参数 ----
     r_sm=2, r_lg=2, font='Microsoft YaHei UI', fs=9,
+    btn_shape='rect', btn_fill='flat', input_style='box', tab_style='tab',
+    density='normal', border_w=1, bevel=False,
+    btn_bg='#3A3A3A', track='#232323', panel_border='#3D3D3D',
     # ---- 兼容旧代码的键名 ----
     bg='#2B2B2B', surface='#2B2B2B', surface_hover='#454545',
     border='#5A5A5A', border_subtle='#3D3D3D',
@@ -114,7 +121,7 @@ def _expand(d):
         btn_hover=d['btn_hover'], btn_hover_border=d['accent'],
         btn_press=d['sel'], btn_press_border=d['accent'],
         btn_dis=d['track'], btn_dis_border=d['border'],
-        entry_border=d['input_border'],
+        entry_border=d['input_border'], input_border=d['input_border'],
         frame_border=d['panel_border'],
         tab_border=d['panel_border'], tab_sel=d['panel'], tab_un=d['bg'],
         tree_border=d['panel_border'], header=d['panel'],
@@ -133,6 +140,14 @@ def _expand(d):
         nav_sel=d['sel'], nav_hover=d['btn_hover'],
         card=d['panel'], alt_row=d['panel'],
         r_sm=d['r_sm'], r_lg=d['r_lg'], font=d['font'], fs=d['fs'],
+        # 保留演示风格的原始键名，让「风格覆盖规则」两端名字一致
+        btn_bg=d['btn_bg'], track=d['track'],
+        panel=d['panel'], panel_border=d['panel_border'],
+        # 形状 / 装饰 / 疏密（这些才是把各套风格拉开差距的东西）
+        btn_shape=d.get('btn_shape', 'rect'), btn_fill=d.get('btn_fill', 'flat'),
+        input_style=d.get('input_style', 'box'), tab_style=d.get('tab_style', 'tab'),
+        density=d.get('density', 'normal'), border_w=d.get('border_w', 1),
+        bevel=d.get('bevel', False),
         # 旧键名别名
         bg=d['bg'], surface=d['panel'], surface_hover=d['btn_hover'],
         border=d['border'], border_subtle=d['panel_border'],
@@ -251,6 +266,117 @@ def apply(app=None):
     app.setStyleSheet(build_qss())
 
 
+def _rgb(h):
+    return [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+
+
+def _shade(h, t):
+    """t>0 往白靠（变亮），t<0 往黑靠（变暗）。"""
+    r, g, b = _rgb(h)
+    if t >= 0:
+        return '#%02X%02X%02X' % tuple(int(v + (255 - v) * t) for v in (r, g, b))
+    k = 1 + t
+    return '#%02X%02X%02X' % tuple(int(v * k) for v in (r, g, b))
+
+
+def _luma(h):
+    r, g, b = _rgb(h)
+    return (r * 299 + g * 587 + b * 114) / 1000
+
+
+def _overrides(c):
+    """按风格的「形状 / 装饰 / 疏密」参数追加 QSS。
+
+    基础模板只管配色与基本结构；**各套风格的真正差别在这里** ——
+    QSS 是后写覆盖先写，所以这些规则追加在末尾就能生效。
+    """
+    out = []
+    light = _luma(c['window']) > 140
+
+    # ---------------- 疏密 ----------------
+    d = c.get('density', 'normal')
+    if d == 'compact':
+        out.append('QPushButton { padding: 1px 9px; min-height: 13px; }'
+                   'QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { padding: 1px 4px; min-height: 13px; }'
+                   'QListWidget::item, QTreeWidget::item { padding: 1px 4px; }')
+    elif d == 'roomy':
+        out.append('QPushButton { padding: 5px 18px; min-height: 20px; }'
+                   'QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { padding: 5px 8px; min-height: 18px; }'
+                   'QListWidget::item, QTreeWidget::item { padding: 5px 7px; }')
+
+    # ---------------- 按钮形状 ----------------
+    if c.get('btn_shape') == 'pill':
+        out.append('QPushButton, QToolButton { border-radius: 999px; }')
+
+    fill = c.get('btn_fill', 'flat')
+    if fill == 'gradient':
+        out.append('QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,'
+                   ' stop:0 %s, stop:1 %s); }'
+                   % (_shade(c['btn_bg'], 0.10), _shade(c['btn_bg'], -0.09)))
+        out.append('QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,'
+                   ' stop:0 %s, stop:1 %s); }'
+                   % (_shade(c['btn_hover'], 0.12), _shade(c['btn_hover'], -0.06)))
+    elif fill == 'gloss':
+        # 玻璃高光：上半段亮、中间一道分界、下半段暗，再加一条高光顶边
+        out.append('QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,'
+                   ' stop:0 %s, stop:0.48 %s, stop:0.5 %s, stop:1 %s); }'
+                   % (_shade(c['btn_bg'], 0.55), _shade(c['btn_bg'], 0.18),
+                      _shade(c['btn_bg'], -0.05), _shade(c['btn_bg'], -0.18)))
+        out.append('QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,'
+                   ' stop:0 %s, stop:0.48 %s, stop:0.5 %s, stop:1 %s); }'
+                   % (_shade(c['btn_hover'], 0.6), _shade(c['btn_hover'], 0.2),
+                      _shade(c['btn_hover'], -0.04), _shade(c['btn_hover'], -0.16)))
+        out.append('QPushButton { border-top: 1px solid %s; }' % _shade(c['btn_bg'], 0.7))
+
+    if c.get('bevel'):
+        # 立体斜面：输入类控件左上偏暗、右下偏亮（Win7 那种内凹感）
+        out.append('QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit {'
+                   ' border-top-color: %s; border-left-color: %s;'
+                   ' border-right-color: %s; border-bottom-color: %s; }'
+                   % (_shade(c['input_border'], -0.3), _shade(c['input_border'], -0.22),
+                      _shade(c['input_border'], 0.25), _shade(c['input_border'], 0.3)))
+
+    # ---------------- 输入框形态 ----------------
+    ist = c.get('input_style', 'box')
+    if ist == 'underline':
+        # Fluent 风：只留一条底边
+        out.append('QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {'
+                   ' border: none; border-bottom: 1px solid %s; border-radius: 0px;'
+                   ' background: %s; padding-bottom: 3px; }'
+                   % (c['entry_border'], c['field']))
+        out.append('QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {'
+                   ' border-bottom: 2px solid %s; }' % c['select'])
+    elif ist == 'filled':
+        # Material 风：无描边、填充底，聚焦时底部一条强调色
+        fill_bg = _shade(c['field'], -0.05 if light else 0.07)
+        out.append('QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {'
+                   ' border: none; border-bottom: 1px solid %s; border-top-left-radius: %dpx;'
+                   ' border-top-right-radius: %dpx; border-bottom-left-radius: 0px;'
+                   ' border-bottom-right-radius: 0px; background: %s; }'
+                   % (c['entry_border'], c['r_sm'], c['r_sm'], fill_bg))
+        out.append('QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {'
+                   ' border-bottom: 2px solid %s; }' % c['select'])
+
+    # ---------------- 标签页形态 ----------------
+    ts = c.get('tab_style', 'tab')
+    if ts == 'underline':
+        out.append('QTabBar::tab { background: transparent; border: none;'
+                   ' border-bottom: 2px solid transparent; border-radius: 0px;'
+                   ' padding: 5px 12px; margin: 0 1px; }'
+                   'QTabBar::tab:selected { background: transparent;'
+                   ' border-bottom: 2px solid %s; padding-bottom: 5px; }' % c['select'])
+    elif ts == 'segment':
+        seg_bg = _shade(c['track'], -0.04 if light else 0.06)
+        out.append('QTabBar::tab { background: %s; border: none; border-radius: 999px;'
+                   ' padding: 4px 15px; margin: 2px 3px; color: %s; }'
+                   % (seg_bg, c['text_dim']))
+        out.append('QTabBar::tab:hover { color: %s; }' % c['text'])
+        out.append('QTabBar::tab:selected { background: %s; color: %s; padding-bottom: 4px; }'
+                   % (c['select'], c['select_text']))
+
+    return '\n'.join(out)
+
+
 def build_qss(pal=None):
     """生成全局 QSS（结果按配色缓存）。"""
     name = current_name() if pal is None else 'custom'
@@ -266,6 +392,10 @@ def build_qss(pal=None):
         danger_hover=c['danger_hover'],
         info_fg=c['text'], ok_fg=c['text'],
     )
+    # 风格专属规则（形状 / 装饰 / 疏密）追加在末尾 —— QSS 后写覆盖先写
+    extra = _overrides(c)
+    if extra:
+        qss += '\n' + extra
     if pal is None:
         _cached_qss[name] = qss
     return qss
