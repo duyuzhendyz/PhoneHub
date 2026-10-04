@@ -377,14 +377,8 @@
                 android:max="100"
                 android:progress="100" />
 
-            <!-- 自定义色块：点它即可用上面拖出来的颜色 -->
-            <Button
-                android:id="@+id/zToneSwatch"
-                style="@style/Widget.PhoneHub.Button"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="8dp"
-                android:text="应用这个颜色" />
+            <!-- 需求：去掉「应用这个颜色」按钮 —— 拖动滑块时**实时生效**，
+                 不再需要点一下才生效。原来那个 zToneSwatch 按钮已删除。 -->
 
             <TextView
                 android:id="@+id/tvBgStatus"

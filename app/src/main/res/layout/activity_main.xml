@@ -498,9 +498,41 @@
                 android:id="@+id/pawLoadingText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="正在通过 Cloudflare 隧道连接..."
-                android:textColor="?attr/colorOnSurface"
-                android:textSize="16sp" />
+                    android:text="正在通过 Cloudflare 隧道连接..."
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="16sp" />
         </LinearLayout>
+    </FrameLayout>
+
+    <!-- ================= 启动画面「延续层」=================
+         只**静止显示**（不播任何动画），作用是让系统启动窗口里的那个图标
+         在 Activity 首帧之后**继续留在屏幕上**，等连接页的渐显真正开始再淡出。
+
+         为什么要它：系统启动窗口（windowBackground）画的是「底色 + 居中图标」，
+         但它只活到 Activity 首帧；首帧画的是 rootFrame（连接页），**图标就没了**。
+         「图标突然消失」正是用户报的「进入程序时依然会闪一下」。
+         底色已改成与首帧同色（#FF111318），所以只剩图标这一处跳变；
+         加上这一层、把淡出接上渐显起点，就是连续的。
+
+         ⚠️ **必须是 rootFrame 的最后一个子 View**：FrameLayout 先加的在下层，
+            放在前面会被 setupScreen / DrawerLayout 整个盖住（之前踩过）。
+         ⚠️ 底色必须与 @drawable/window_splash_bg_base.xml 完全一致（#FF111318），
+            两处要同步改，否则又会闪。
+         ⚠️ clickable/focusable：淡出前不能把点击透传给下面还没准备好的连接页。 -->
+    <FrameLayout
+        android:id="@+id/zVSplashScreen"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF111318"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ImageView
+            android:id="@+id/zVSplashIcon"
+            android:layout_width="160dp"
+            android:layout_height="160dp"
+            android:layout_gravity="center"
+            android:contentDescription="PhoneHub"
+            android:src="@mipmap/ic_main" />
     </FrameLayout>
 </FrameLayout>

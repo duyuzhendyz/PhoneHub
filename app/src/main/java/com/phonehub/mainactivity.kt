@@ -6434,14 +6434,14 @@ class MainActivity : AppCompatActivity() {
         // ===== 自定义取色器（任意颜色）=====
         // 需求：「颜色选择是可以选择任意颜色，通过拖拽一个取色器」。
         // 上面 8 个色块只能给固定颜色，这里用「色相 / 饱和度 / 明度」三条滑块覆盖整个色彩空间。
-        // 拖动时实时更新预览块（滑块轨道也染成当前色，所见即所得），点「应用这个颜色」才落盘 ——
-        // 拖动过程不落盘，否则每动一下就写一次 SharedPreferences 还会全量刷背景。
+        // 后续需求：去掉「应用这个颜色」按钮，改成**拖动时实时生效**。
+        // 实现要点：拖动过程中节流写盘 + 刷背景（每移动一格就写一次 SharedPreferences
+        // 会让拖动卡顿，而且 applyTo 会全量重刷毛玻璃），松手时再强制刷一次保证最终值生效。
         val seekHue = v.findViewById<android.widget.SeekBar>(R.id.zToneHue)
         val seekSat = v.findViewById<android.widget.SeekBar>(R.id.zToneSat)
         val seekLum = v.findViewById<android.widget.SeekBar>(R.id.zToneLum)
         val viewPreview = v.findViewById<View>(R.id.zTonePreview)
         val tvHex = v.findViewById<TextView>(R.id.zToneHexText)
-        val btnTone = v.findViewById<Button>(R.id.zToneSwatch)
 
         // 打开设置页时用当前强调色初始化滑块（从 RGB 反推 HSV，避免跳到无关颜色）
         // ⚠️ 自己算 HSV，不依赖任何工具类：
@@ -6467,38 +6467,45 @@ class MainActivity : AppCompatActivity() {
                 setColor(c)
             }
             tvHex?.text = String.format("#%06X", 0xFFFFFF and c)
-            // 预览块上的文字按取到的颜色自动反色（浅色配深字、深色配白字）
+            // 预览色值文字按取到的颜色自动反色（浅色配深字、深色配白字）
             tvHex?.setTextColor(AppBackground.autoFg(c))
             // 三条轨道的滑块染成当前色，所见即所得
             listOfNotNull(seekHue, seekSat, seekLum).forEach {
                 it.progressTintList = android.content.res.ColorStateList.valueOf(c)
                 it.thumbTintList = android.content.res.ColorStateList.valueOf(c)
             }
-            // 「应用这个颜色」按钮本身也染成当前色（前景按颜色自动反色）
-            btnTone?.backgroundTintList = android.content.res.ColorStateList.valueOf(c)
-            btnTone?.setTextColor(AppBackground.autoFg(c))
+        }
+
+        /** 把当前取到的颜色应用到整个 App，并落盘。 */
+        fun applyTone() {
+            val c = currentTone()
+            if (AppBackground.accent == c) return
+            AppBackground.accent = c
+            AppBackground.save(this)
+            // 只刷强调色相关控件，不走 refreshBackground()（那会连背景带毛玻璃全量重算，
+            // 拖动时太重）。切换强调色原本就是这个函数该做的事。
+            refreshAccentWidgets(rootFrame)
+            for (vv in pageCache.values) refreshAccentWidgets(vv)
+            buildBottomBar()
         }
         paintTonePreview()
 
         val toneListener = object : android.widget.SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                // 只在用户拖动时实时生效；setProgress 初始化时不触发应用
+                if (!fromUser) { paintTonePreview(); return }
                 paintTonePreview()
+                applyTone()
             }
             override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
-            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                paintTonePreview()
+                applyTone()
+            }
         }
         seekHue?.setOnSeekBarChangeListener(toneListener)
         seekSat?.setOnSeekBarChangeListener(toneListener)
         seekLum?.setOnSeekBarChangeListener(toneListener)
-
-        // 这个按钮要显示用户拖出来的颜色，不能被通用按钮主题重刷
-        btnTone?.markThemePaletteSwatch()
-
-        btnTone?.setOnClickListener {
-            AppBackground.accent = currentTone()
-            AppBackground.save(this)
-            refreshBackground()
-        }
 
         // ===== 动画速度 =====
         // 拖动时实时预览文案；抬手才落盘。落盘后立即生效 ——
@@ -7412,7 +7419,37 @@ class MainActivity : AppCompatActivity() {
         if (!setupStaggerPending) return
         if (setupScreen.visibility != View.VISIBLE) return
         setupStaggerPending = false
+        // 延续层（静止的启动图标）先淡出，再让连接页组件开始渐显 ——
+        // 两者接力而不是同时发生，看上去就是「图标化进背景里、内容浮出来」，
+        // 没有图标突然消失的那一下。
+        fadeOutSplashContinuation()
         staggerChildrenIn(setupScreen, 0L)
+    }
+
+    /**
+     * 淡出启动画面「延续层」。
+     *
+     * 背景：系统启动窗口（windowBackground）= 底色 + 居中图标，只活到 Activity 首帧；
+     * 首帧后图标会突然消失，就是用户报的「进入时闪一下」。
+     * 这一层把同一个画面在 Activity 里**静止**延续下来，等连接页开始渐显时再淡出。
+     *
+     * 幂等：可重复调用；已 GONE 就直接返回。
+     */
+    private fun fadeOutSplashContinuation() {
+        val splash = findViewById<FrameLayout>(R.id.zVSplashScreen) ?: return
+        if (splash.visibility != View.VISIBLE) return
+        splash.animate()
+            .alpha(0f)
+            .setDuration(animMs(200L))
+            .withEndAction {
+                splash.visibility = View.GONE
+                // 复位：Activity 重建（旋转/小窗）时这层会被复用，
+                // 残留 alpha=0 就等于启动画面直接不见了。
+                splash.animate().cancel()
+                splash.alpha = 1f
+                findViewById<android.widget.ImageView>(R.id.zVSplashIcon)?.alpha = 1f
+            }
+            .start()
     }
 
     private fun updateSetupVisibility() {
@@ -7421,6 +7458,9 @@ class MainActivity : AppCompatActivity() {
             if (isConnected || ConnectionManager.hasReceivedPcCpu()) {
                 setupScreen.visibility = View.GONE
                 mainContainer.visibility = View.VISIBLE
+                // 已连接时直接进首页，不走连接页渐显 → 延续层没人负责淡出，
+                // 会一直盖在界面上。这里补一次淡出（幂等，重复调用无副作用）。
+                fadeOutSplashContinuation()
                 // 用 restoreTab 而不是写死 0：Activity 重建后要回到原来的页签，
                 // 否则「切小窗 / 旋转」一律被弹回首页。
                 if (pageContainer.childCount == 0) switchTab(restoreTab, forward = false)
@@ -7593,6 +7633,15 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateSetupVisibility()
+        // 启动画面延续层的兜底：正常由连接页渐显（或已连接分支）负责淡出，
+        // 但若那条路径异常没跑到（doOnPreDraw 与 post 都落空、或中途抛异常），
+        // 这一层会永久盖住整个界面、App 直接不可用。
+        // 延时一拍再查：此时该走的路径已经走完了，仍是 VISIBLE 才说明漏掉了。
+        rootFrame?.postDelayed({
+            if (findViewById<FrameLayout>(R.id.zVSplashScreen)?.visibility == View.VISIBLE) {
+                fadeOutSplashContinuation()
+            }
+        }, 1200L)
         // 从系统设置页返回时刷新授权卡片状态。
         // autoJump=false：刚才就是从本卡片跳过去的，再自动跳一次会形成
         // 「刚回来又被踢回设置页」的循环。

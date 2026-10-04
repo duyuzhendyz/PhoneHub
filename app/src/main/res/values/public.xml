@@ -3999,18 +3999,20 @@
     <public type="id" name="zSetupPagePaw" id="0x7f0802de" />
     <public type="id" name="zSetupSwipe" id="0x7f0802df" />
     <public type="id" name="zSetupTabs" id="0x7f0802e0" />
-    <!-- 取色器（任意颜色选择）的控件。
-         ⚠️ 这几个 id 刻意排在 zSetup* 之后、且用 zT* 前缀：
-         id 段要求「字母序 + 编号连续」同时成立，所以新 id 只能接在末尾，
-         名字也必须真的排在最后一个已有 id（zSetup*）之后 —— zColor/zSeek/zSwatch
-         都会插到 zSetup 前面，把连续编号顶乱。
-         规则见本文件头。 -->
-    <public type="id" name="zToneHue" id="0x7f0802e1" />
-    <public type="id" name="zToneLum" id="0x7f0802e2" />
-    <public type="id" name="zTonePreview" id="0x7f0802e3" />
-    <public type="id" name="zToneSat" id="0x7f0802e4" />
-    <public type="id" name="zToneSwatch" id="0x7f0802e5" />
-    <public type="id" name="zToneHexText" id="0x7f0802e6" />
+    <!-- 取色器（任意颜色选择）+ 启动画面延续层的控件。
+         ⚠️ 规则见本文件头：id 段要求「字母序 + 编号连续」**同时**成立，
+         所以新 id 只能接在末尾、名字也必须真的排在最后一个已有 id 之后
+         （这里最后一个是 zSetup*，所以用 zTone* / zV*，T、S < V 都排在它后面）。
+         字母序与编号顺序必须同时递增 —— 见下面 e1~e7 的排列。 -->
+    <public type="id" name="zToneHexText" id="0x7f0802e1" />
+    <public type="id" name="zToneHue" id="0x7f0802e2" />
+    <public type="id" name="zToneLum" id="0x7f0802e3" />
+    <public type="id" name="zTonePreview" id="0x7f0802e4" />
+    <public type="id" name="zToneSat" id="0x7f0802e5" />
+    <!-- 启动画面延续层：让系统启动窗口里的图标在 Activity 首帧继续存在，
+         连接页开始渐显时再淡出 —— 消除「图标突然消失」的那一下闪烁。 -->
+    <public type="id" name="zVSplashIcon" id="0x7f0802e6" />
+    <public type="id" name="zVSplashScreen" id="0x7f0802e7" />
          末尾追加、z 前缀（z* 排在 x_right 之后）、按字母序连续编号。 -->
     <public type="integer" name="abc_config_activityDefaultDur" id="0x7f090000" />
     <public type="integer" name="abc_config_activityShortDur" id="0x7f090001" />

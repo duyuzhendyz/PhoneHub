@@ -48,6 +48,26 @@
   另外：改了 `public.xml` 必须 **`gradle clean assembleDebug`**（增量编译缓存 R 类 →
   `NoSuchFieldError`）。**千万别重排整段。** clean 全量构建 30 分钟左右，别随便触发。
 - **overlay（splash / 悬浮控件）必须放成容器最后一个子 View**（FrameLayout 先加的在底层，否则被整个盖住且不报错）。
+- ⚠️ **启动画面：`系统启动窗口` 与 `Activity 首帧` 必须「像素级一致」**，否则交接那一帧必闪
+  （2026-10-04 用户两次反馈「依然会闪」）。做法：
+  - 用**启动主题** `AppThemeStarting`（parent=`AppTheme`，**只覆盖 `android:windowBackground`**
+    指向 layer-list：底色 + 居中 `@mipmap/ic_main`），Manifest 里该 Activity 加
+    `android:theme="@style/AppThemeStarting"`（`application` 保持原主题）。
+  - **两处必须逐像素对齐**：① 底色（启动窗口曾用 `#000000`，首帧是 `PAGE_BG #FF111318`）；
+    ② **图标**（启动窗口有、首帧 rootFrame 没有 → 图标突然消失，这才是主因）。
+  - 所以还要加一层**静止的「延续层」**（rootFrame 最后一个子 View，底色+图标与启动窗口
+    相同、**不播动画**），等页面渐显开始时淡出接力。
+    ⚠️ 延续层**必须三处都调淡出**，少一处会永久盖死界面（App 不可用）：
+    渐显入口 / 已连接直接进首页的分支 / `onResume` 延时兜底；淡出结束复位 alpha。
+  - 图标要**显式放大**到 160dp（`@mipmap/ic_main` 在 xxxhdpi 只有 192px=64dp，直接铺太小）。
+  - ⚠️ layer-list 的 `android:drawable` **不接受颜色字面量**（AAPT 报 incompatible），
+    用独立 shape drawable（别往 colors.xml 加，那要同步维护 public.xml 固定 ID 表）。
+  - ⚠️ 图片/虚化背景要在 `onCreate` 里 **`setContentView` 之前** `AppBackground.load+warmUp()`，
+    否则解码+模糊几百毫秒，首帧先顶一帧默认深灰再换图（又一次闪）。
+  - ⚠️ `windowBackground` **整个生命周期都生效**，不只在启动时 —— 它必须视觉上等于
+    正常页面背景，否则从启动窗口切到页面时仍会跳变。
+- ⚠️ **public.xml 的 id 段按 ASCII 字母序**（别凭直觉）：`zToneHexText` 的 `e` < `zToneHue` 的 `u`，
+  所以 HexText 排在 Hue **之前**。
 - **预览/画面区千万别写 `visibility="gone"`**（会被渐显收集跳过 + 占位失衡），空画面显示黑底 + 状态文字。
 - **ScrollView 里不用 `0dp+weight`、不放 ListView**；`ScrollView.addView` 不能传自建 LayoutParams。
 - 切页渐显 `collectStaggerItems()`：「块组件」整体算一项不下钻（isClickable / 有背景容器 / 预览面）；收无文字 Button 和 EditText；根容器 `depth==0` 不入；`doOnPreDraw` 里置 alpha=0。
