@@ -5,7 +5,11 @@ from PyQt5.QtGui import QFont, QPixmap, QImage, QClipboard
 from qfluentwidgets import (FluentWindow, NavigationItemPosition, FluentIcon as FIF,
                             PushButton, BodyLabel, TitleLabel, SubtitleLabel,
                             setFont, InfoBar, InfoBarPosition)
-from qfluentwidgets.components.widgets.stacked_widget import EntranceTransitionStackedWidget
+# ⚠️ 换掉了 qfluentwidgets 自带的 EntranceTransitionStackedWidget：
+# 它每次切页都把整页 grab() 成整窗 QPixmap 再挂 QGraphicsOpacityEffect 做淡出，
+# 带透明特效的整窗合成走软件路径。2026-10-04 实测动画期间每帧 28~44ms、峰值 235ms，
+# 450ms 的动画实际要 475ms 才播完。改用本项目自己的纯位移过渡（见 page_transition.py）。
+from page_transition import SlideTransitionStackedWidget
 
 from styles import apply_dark_title_bar, _c, get_theme
 from connection_manager import ConnectionManager
@@ -77,7 +81,7 @@ class MainWindow(FluentWindow):
         old_view = stacked.view
 
         # 创建新的入场过渡动画组件
-        new_view = EntranceTransitionStackedWidget(stacked)
+        new_view = SlideTransitionStackedWidget(stacked)
 
         # 替换布局中的组件
         stacked.hBoxLayout.removeWidget(old_view)
