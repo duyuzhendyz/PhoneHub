@@ -29,6 +29,10 @@ HTTP_PORT = 4598
 WS_PORT = 4599
 FRAME_MS = 20          # 每片时长，约 20ms 一片
 
+# 连续多少次读不到音频才判定设备失效（2026-10-05）。
+# 一片 20ms，5 次 ≈ 100ms；调太大恢复慢，太小会被偶发抖动误触发。
+_DEAD_RUN = 5
+
 # ----------------------------------------------------------------------------
 # 0) 低带宽模式（Cloudflare 隧道 / 弱网）
 # ----------------------------------------------------------------------------
@@ -85,12 +89,30 @@ class Capture:
         self.rate = 48000
         self.channels = 2
         self.frames_per_buffer = int(self.rate * FRAME_MS / 1000)
+        # 自愈状态（2026-10-05 加）
+        # _empty_run: 连续读到「空」的次数。注意**空 ≠ 失效**：电脑静音时 WASAPI
+        #   照样按 20ms 一片返回全 0 的 PCM，那是有数据的（长度对）。
+        #   真正读不到东西（返回 b''）才是设备层面的问题。
+        self._empty_run = 0
+        self._reopen_cool = 0.0      # 上次重开时刻，用于退避
+        self._fail_count = 0         # 连续重开失败次数
         self._open()
 
     def _open(self):
         try:
             import pyaudiowpatch as pyaudio
+        except Exception as e:
+            _log(f"[audio_web_player] pyaudiowpatch 不可用: {e}")
+            self.stream = None
+            return False
+        try:
             self.p = pyaudio.PyAudio()
+        except Exception as e:
+            _log(f"[audio_web_player] PyAudio 初始化失败: {e}")
+            self.stream = None
+            return False
+
+        try:
             try:
                 dev = self.p.get_default_wasapi_loopback()
             except Exception:
@@ -114,9 +136,39 @@ class Capture:
                     input=True, input_device_index=dev["index"],
                     frames_per_buffer=self.frames_per_buffer)
             _log(f"[audio_web_player] loopback: {self.rate}Hz / {self.channels}ch  ({dev.get('name')})")
+            self._fail_count = 0
+            return True
         except Exception as e:
             _log(f"[audio_web_player] 采集不可用: {e}（网页仍可用，但不会出声）")
             self.stream = None
+            return False
+
+    def reopen(self, why=""):
+        """丢弃旧句柄并重新打开 loopback 设备。返回是否成功。"""
+        self._empty_run = 0
+        # 先把旧句柄拆干净：PyAudio 对象残留会占住设备，导致重开失败
+        try:
+            if self.stream:
+                self.stream.stop_stream()
+                self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
+        try:
+            if self.p:
+                self.p.terminate()
+        except Exception:
+            pass
+        self.p = None
+        self._reopen_cool = time.time()
+        ok = self._open()
+        if ok:
+            _log("[audio_web_player] 采集已恢复%s" % ("（%s）" % why if why else ""))
+        else:
+            self._fail_count += 1
+            _log("[audio_web_player] 采集重开失败（第 %d 次）%s"
+                 % (self._fail_count, why))
+        return ok
 
     @staticmethod
     def _scan_loopback(p):
@@ -132,16 +184,34 @@ class Capture:
         return None
 
     def read(self):
-        """返回一片原始 PCM(int16) 字节，无数据返回 b''。"""
+        """返回一片原始 PCM(int16) 字节。
+
+        ⚠️ **返回 b'' 表示"设备层面读不到"**（失效），不是"这一片是静音"。
+        静音时返回的是长度正常的全 0 数据。调用方据此判断要不要重开设备 ——
+        以前这两种情况都返回 b''，上层分不出来，一旦设备失效就是**永久静音到重启**。
+
+        返回 (data, dead)：
+          data — PCM 字节，空则无数据可推
+          dead — True 表示这次是读取异常（stream 可能已失效）
+        """
         if self.stream is None:
-            return b""
+            return b"", True
         try:
             data = self.stream.read(self.frames_per_buffer,
                                     exception_on_overflow=False)
-            return data if isinstance(data, (bytes, bytearray)) else b""
+            if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
+                return b"", True
+            return bytes(data), False
         except Exception as e:
             _log(f"[audio_web_player] read 异常: {e}")
-            return b""
+            # 立刻让 stream 失效，避免下一轮继续在坏句柄上空转
+            try:
+                if self.stream:
+                    self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+            return b"", True
 
     def close(self):
         try:
@@ -201,8 +271,43 @@ def log_listen(on):
 
 
 def capture_thread():
+    """采集循环，**带设备自愈**（2026-10-05 加）。
+
+    ## 为什么要自愈
+    用户反馈「电脑端音频暂停再继续就失效，休眠醒来也失效，表现为已连接但没声」。
+    根因：WASAPI loopback 的端点会随播放状态/电源状态变化而失效，而这里原来
+    只是个 `except: return b''` 的裸循环 —— 设备一挂就**永久静音到重启程序**。
+
+    典型触发（都是「有概率」的）：
+      - 播放器暂停/继续 → 音频端点重建，旧 stream 句柄作废
+      - 笔记本休眠/唤醒 → 默认输出设备变更
+      - 插拔耳机/外接显示器 → 默认设备索引变了
+      - 音频服务被别的程序短暂独占
+
+    ## 判定「失效」而不是「静音」
+    静音时 WASAPI 照样按 20ms 一片返回**长度正常的全 0 PCM**，那是有数据的；
+    只有 `read()` 报 dead（异常 / 返回空）才是设备层面出了问题。
+      - 连续 dead ≥ `_DEAD_RUN` 次 → 判定失效，重开设备
+      - 重开失败 → **指数退避**（1/2/4/8…秒，上限 30s），避免疯狂重试拖死这台 8G 的机器
+    """
+    global capture
+    if capture is None:
+        return
     while running:
-        data = capture.read()
+        data, dead = capture.read()
+
+        if dead:
+            capture._empty_run += 1
+            # 只在连续多次读不到时才动手，滤掉偶发的一次抖动
+            if capture._empty_run >= _DEAD_RUN:
+                # 退避：离上次重开不够久就再等等，别把 CPU 烧在重试上
+                cool = min(30.0, 1.0 * (2 ** min(capture._fail_count, 5)))
+                if time.time() - capture._reopen_cool >= cool:
+                    capture.reopen("连续 %d 次读不到音频" % capture._empty_run)
+            time.sleep(0.05)
+            continue
+
+        capture._empty_run = 0
         if not data:
             time.sleep(0.01)
             continue
@@ -727,6 +832,11 @@ async def main():
     global capture, _loop
     _loop = asyncio.get_event_loop()
     capture = Capture()
+    # 启动期就采集不到也要说出来（以前只有「读的时候」才有机会打日志，
+    # 结果是「手机一直连着但没声」时日志里一片空白，根本看不出断在哪一环）
+    if capture.stream is None:
+        _log("[audio_web_player] ⚠️ 启动时未能打开音频采集，将持续重试"
+             "（手机会显示已连接但没声音）")
     threading.Thread(target=capture_thread, daemon=True).start()
     asyncio.ensure_future(pump())
     threading.Thread(target=media_thread, daemon=True).start()
