@@ -211,6 +211,11 @@ _note_last_ts = 0.0
 _session_stopped = False
 SESSION_IDLE_SEC = 5.0      # 超过这么久没有数据，视为上次会话已结束，下次可再自动开窗
 
+# 最近一次上报的投屏模式：0=音视频 1=仅音频 2=仅画面（/start /mode /audio_start 时更新）。
+# 「手机屏幕」窗口的键盘转发按它决定要不要启用 —— 仅音频模式下没有画面，
+# 手机端通常也没有可聚焦的输入场景，转发按键没有意义（2026-10-05 加）。
+_mirror_mode = "0"
+
 
 def _open_live_window(force=False):
     """弹出独立的"手机屏幕"窗口。
@@ -929,7 +934,9 @@ def _open_audio_segment_locked():
 @app.route("/start", methods=["POST"])
 def api_start():
     """手机主动触发录制开始（也可以不发，首帧到达会自动开始）"""
+    global _mirror_mode
     _ensure_threads()
+    _mirror_mode = str(request.args.get("mode", "0"))
     _note_client(request.remote_addr, explicit_start=True)
     _start_recording(request.remote_addr)
     return jsonify({"status": "started", "recording_id": _recording_id})
@@ -969,6 +976,8 @@ def api_mode():
     不再让电脑端一直显示上一次停止时的画面。
     """
     mode = str(request.args.get("mode", "0"))
+    global _mirror_mode
+    _mirror_mode = mode
     if mode in ("1", "audio_only"):
         _set_live_placeholder()
     # 不管哪种模式都算"投屏已开始"：仅音频模式没有画面帧，
@@ -1002,6 +1011,8 @@ def api_audio_start():
     ch = int(request.args.get("ch", 2))
     bits = int(request.args.get("bits", 16))
     mode = str(request.args.get("mode", "0"))     # 0=音视频 1=仅音频 2=仅画面
+    global _mirror_mode
+    _mirror_mode = mode
     # 【默认不落盘】只有 PC 端点了「● 开始录制」（_recording 为 True）时才开文件写 PCM；
     # 否则手机推上来的音频只用于实时试听（/audio_stream），不写进 OUTPUT_DIR，
     # 也就不会产生 audio_*.wav/mp3。PC 中途点录制时，由 /record/start 里的
@@ -1332,6 +1343,9 @@ def api_status():
             "measured_fps": _measured_fps,
             "elapsed": round(time.monotonic() - _rec_start, 1) if _recording else 0,
             "active_client": _active_client,
+            # 最近一次上报的投屏模式（0=音视频 1=仅音频 2=仅画面），
+            # 「手机屏幕」窗口据此决定是否启用键盘转发
+            "mirror_mode": _mirror_mode,
             # "有手机正在推流"（画面或音频任一到达即为真）。仅音频模式没有帧，
             # 桌面页以前只看 active_client，导致仅音频既不弹窗也显示"投屏手机 无"。
             "session": _active_client is not None,

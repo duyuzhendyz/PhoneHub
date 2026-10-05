@@ -302,8 +302,10 @@ class PhoneHubAccessibilityService : AccessibilityService() {
                 if (focused != null && focused.isEditable) {
                     LogUtil.inpI("找到可编辑焦点: ${focused.className}")
                     val oldText = focused.text?.toString() ?: ""
-                    LogUtil.inpD("旧文本长度: ${oldText.length}, 新文本: ${oldText + k}")
-                    val newText = oldText + k
+                    // ⚠️ 用原始 key 而不是 lowercase 过的 k：否则电脑发 "A" 会写成 "a"，
+                    // 大写字母全部静默丢失（2026-10-05 修）。
+                    val newText = oldText + key
+                    LogUtil.inpD("旧文本长度: ${oldText.length}, 追加: '$key'")
                     val args = Bundle().apply {
                         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
                     }
@@ -320,6 +322,30 @@ class PhoneHubAccessibilityService : AccessibilityService() {
                     } else {
                         LogUtil.inpW("未找到 '$char' 对应的键码")
                     }
+                }
+            } else if (key.length > 1 && !isFunctionKeyName(k)) {
+                // 整段文本（电脑端「发送文本」）：一次 SET_TEXT 追加进去。
+                // 以前多字符会掉进下面的 F1-F12 分支被当「无法识别的输入」丢弃，
+                // 什么都不发生 —— 电脑端文本框整段发送就靠这个分支（2026-10-05 加）。
+                // 中文/英文/混合都走这里；SET_TEXT 是无输入法直写，中文不会被 IME 拦截。
+                LogUtil.inpD("整段文本输入（${key.length} 字符）")
+                val root = rootInActiveWindow
+                val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (focused != null && focused.isEditable) {
+                    val oldText = focused.text?.toString() ?: ""
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, oldText + key)
+                    }
+                    // 把光标挪到追加后的末尾，符合「打字」的直觉
+                    val cursorArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, (oldText + key).length)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, (oldText + key).length)
+                    }
+                    val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    if (ok) focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, cursorArgs)
+                    LogUtil.inpI("整段 SET_TEXT 结果: $ok")
+                } else {
+                    LogUtil.inpW("整段文本输入失败：无可编辑焦点（先点一下手机上的输入框再发）")
                 }
             } else {
                 // 尝试解析功能键 F1-F12
@@ -347,6 +373,13 @@ class PhoneHubAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             LogUtil.inpE("performKeyInput 异常", e)
         }
+    }
+
+    /** 是否是功能键名字（f1-f12），用于区分「多字符文本」和「功能键」 */
+    private fun isFunctionKeyName(k: String): Boolean {
+        if (k.length < 2 || !k.startsWith("f")) return false
+        val n = k.substring(1).toIntOrNull() ?: return false
+        return n in 1..12
     }
 
     private fun sendKeyEvent(keyCode: Int) {

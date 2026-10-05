@@ -4295,7 +4295,11 @@ class MainActivity : AppCompatActivity() {
         // 服务回传的状态/帧率（参考工程是 LocalBroadcastManager 广播，这里换成 StateFlow）
         lifecycleScope.launch {
             PhoneHubMirrorService.resultFlow.collect { msg ->
-                if (msg.isNotEmpty()) mirStatus.text = msg
+                // ⚠️ 必须走 setMirrorStatus 而不是直接写 text：
+                // setMirrorStatus 会按服务的真实运行状态**顺带校准开关按钮文案**。
+                // 原来只写 text，导致「点停止投屏 → 服务异步停完 → sendResult 到这里
+                // → 只刷了状态行，按钮还卡在『停止投屏』」，要再点一下「断开所有」才恢复。
+                if (msg.isNotEmpty()) setMirrorStatus(msg)
             }
         }
         lifecycleScope.launch {

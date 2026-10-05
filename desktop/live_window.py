@@ -388,6 +388,60 @@ class LiveWindow:
         self.root.bind("t", lambda e: self.toggle_topmost())
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
+        # ── 实体键盘转发（2026-10-05 加）──────────────────────────────
+        # tkinter 的 bind('<Key>') **只在窗口有焦点时**才收到事件 —— 天然满足
+        # 「焦点在投屏窗口才生效，平常死后台」，不需要任何全局钩子包/常驻进程。
+        # 是否真正转发由 _kb_enabled 控制（_poll_status 按 /status 的
+        # session + mirror_mode 更新：投屏中 且 模式为 音视频/仅画面 才开）。
+        # 开启时 f/t/Escape 三个单键快捷键让位给打字（否则没法正常输入），
+        # 按钮仍可切换全屏/置顶；关闭时快捷键恢复。
+        self._kb_enabled = False
+        self._kb_keymap = {
+            "Return": "enter", "BackSpace": "backspace", "Tab": "tab",
+            "Escape": "esc", "space": "space",
+            "Up": "up", "Down": "down", "Left": "left", "Right": "right",
+            "Home": "home", "End": "end", "Delete": "delete",
+        }
+        for i in range(1, 13):
+            self._kb_keymap["F%d" % i] = "f%d" % i
+        self.root.bind("<Key>", self._on_key)
+        # bind all：让窗口失去焦点前、焦点在子控件上时也能收到（画面 Canvas 不抢焦点，
+        # 但保险起见用 all 绑定，事件里再判 self.root.focus_get() 之外的情况照常处理）
+
+    # ── 实体键盘转发 ──────────────────────────────────────────────
+    def _set_kb_enabled(self, on):
+        if on == self._kb_enabled:
+            return
+        self._kb_enabled = on
+        if on:
+            # 快捷键让位：f/t 不再切全屏/置顶，Escape 不再关窗口
+            self.root.unbind("f")
+            self.root.unbind("t")
+            self.root.unbind("<Escape>")
+        else:
+            self.root.bind("f", lambda e: self.toggle_fullscreen())
+            self.root.bind("t", lambda e: self.toggle_topmost())
+            self.root.bind("<Escape>", lambda e: self.close())
+        self._update_bar()
+
+    def _on_key(self, ev):
+        """窗口有焦点时的按键 → 转发给手机（走桌面端主服务 58627）。
+
+        普通字符（含大小写）原样发 key 字段，手机端 ACTION_SET_TEXT 直写焦点框；
+        特殊键按 _kb_keymap 映射成手机端 performKeyInput 认的名字。
+        """
+        if not self._kb_enabled:
+            return None
+        key = None
+        if ev.char and ev.char.isprintable():
+            key = ev.char
+        else:
+            key = self._kb_keymap.get(ev.keysym)
+        if not key:
+            return None
+        self._main_cmd("key", {"key": key, "mods": []})
+        return "break"      # 拦住，避免再触发 f/t/Escape 等其它绑定
+
         self.bar = tk.Label(
             self.root, text="正在连接...", bg=BG_BAR, fg=FG_DIM,
             anchor="w", padx=10, pady=4, font=("Consolas", 9))
@@ -483,6 +537,13 @@ class LiveWindow:
             d = requests.get(BASE + "/status", timeout=3, headers=AUTH_HDR).json()
             self.ctrl_ready = bool((d.get("live") or {}).get("ctrl"))
             self.rec_state = bool(d.get("recording"))
+            self._mirror_mode = str(d.get("mirror_mode", "0"))
+            session = bool(d.get("session"))
+            # 键盘转发启用条件（用户要求）：投屏进行中 且 模式为 音视频(0)/仅画面(2)。
+            # 仅音频(1)没有画面、通常没有输入场景，不启用。tkinter 的 <Key> 绑定
+            # 只在窗口有焦点时收到事件，所以「焦点在投屏窗口」也天然满足 ——
+            # 不满足这两条时这里就是死的，不装钩子、不抢键盘、零常驻开销。
+            self._set_kb_enabled(session and self._mirror_mode in ("0", "2"))
         except Exception:
             pass
 
@@ -915,6 +976,7 @@ class LiveWindow:
         text = "  ".join(parts + [status])
         if self.rec_state and not self.ctrl_ready and self.frame_size[0]:
             text += "  ｜反向控制未就绪(手机开无障碍)"
+        text += "  [键盘:%s]" % ("开" if self._kb_enabled else "关")
         if time.time() < self._toast[1]:          # 临时提示优先显示
             text = self._toast[0]
         self.bar.configure(text=text, fg=color)
