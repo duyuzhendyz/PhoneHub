@@ -40,8 +40,51 @@ android {
         abortOnError = false
     }
 
-    buildTypes {
-        release {
+    // ---- 单元测试（方案 B：不装模拟器，纯 JVM 跑）----
+    // 这台机器是 i5-4210U / 8G，**没有硬件虚拟化**，官方 AVD 起不来。
+    // 所以测试全部走 Robolectric（纯 JVM）+ 资源校验，不需要任何虚拟化支持。
+    testOptions {
+        unitTests {
+            // Robolectric 要读真实 res（主题/颜色/布局），必须开
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+            all {
+                // 8G 机器内存紧，单独给测试进程限量，避免跟 gradle daemon 抢内存
+                it.maxHeapSize = "1024m"
+                it.jvmArgs("-XX:HeapBaseMinAddress=5g", "-Dfile.encoding=UTF-8")
+            }
+        }
+    }
+
+    /**
+     * 让 `testDebugUnitTest` 真正跟踪那些**被测试直接读取的源文件**。
+     *
+     * ## 为什么必须加这个
+     * PublicXmlTest / ThemeColorTest 是**直接读 `src/main/res/...` 源文件**做校验的，
+     * 不经过 classpath。Gradle 判断任务是否要重跑，看的是它**声明的输入**（编译产物、
+     * 依赖的 jar…）—— 直接 read 源文件这件事它**看不见**，于是：
+     *
+     *     改坏 public.xml → gradle 认为 testDebugUnitTest 是 UP-TO-DATE → 测试根本不跑
+     *     → 报告时间戳还是上一次的 → 一片绿，**故障直接漏过去**
+     *
+     * 我就是被这个坑了一次：注入 id 重复故障后跑出来 BUILD SUCCESSFUL，
+     * 查时间戳才发现测试压根没执行。
+     *
+     * `inputs.files(...)` 把这些文件声明成任务输入，gradle 就会按它们的
+     * 内容哈希判断是否需要重跑。
+     */
+    tasks.withType<Test>().configureEach {
+        inputs.files(
+            "src/main/res/values/public.xml",
+            "src/main/res/values/styles.xml",
+            "src/main/res/values-night/styles.xml",
+            "src/main/AndroidManifest.xml"
+        ).withPropertyName("themeAndIdSourceFiles")
+        // 这些是校验对象，输出变了没有意义；关掉 up-to-date 的输出快照省时间
+        outputs.upToDateWhen { false }
+    }
+
+    buildTypes {        release {
             // 开启 R8 混淆（proguard-rules.pro 已 keep 整个 com.phonehub 包，
             // 防止反射/Manifest 组件引用被移除）
             // 注意：禁用资源收缩以避免 Material 库自动生成向量资源被误删
@@ -130,4 +173,14 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     // 电脑声音媒体通知：MediaStyle 显示封面大图（音乐播放器样式）
     implementation("androidx.media:media:1.7.0")
+
+    // ---- 测试依赖（方案 B）----
+    // ⚠️ 版本别乱升：Robolectric 4.12+ 对 AGP/compileSdk 有额外要求，
+    // 本项目是 AGP 8.5.2 + compileSdk 36 + JDK 17，4.11.1 是验证过的搭配。
+    // ⚠️ 这些依赖默认**不在**离线缓存里（~/.gradle 里没有 junit/robolectric），
+    //    所以第一次必须联网跑一次把它们拉下来，之后才能恢复 --offline。
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.11.1")
+    testImplementation("androidx.test:core:1.5.0")
+    testImplementation("androidx.test.ext:junit:1.1.5")
 }
