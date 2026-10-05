@@ -405,42 +405,6 @@ class LiveWindow:
         for i in range(1, 13):
             self._kb_keymap["F%d" % i] = "f%d" % i
         self.root.bind("<Key>", self._on_key)
-        # bind all：让窗口失去焦点前、焦点在子控件上时也能收到（画面 Canvas 不抢焦点，
-        # 但保险起见用 all 绑定，事件里再判 self.root.focus_get() 之外的情况照常处理）
-
-    # ── 实体键盘转发 ──────────────────────────────────────────────
-    def _set_kb_enabled(self, on):
-        if on == self._kb_enabled:
-            return
-        self._kb_enabled = on
-        if on:
-            # 快捷键让位：f/t 不再切全屏/置顶，Escape 不再关窗口
-            self.root.unbind("f")
-            self.root.unbind("t")
-            self.root.unbind("<Escape>")
-        else:
-            self.root.bind("f", lambda e: self.toggle_fullscreen())
-            self.root.bind("t", lambda e: self.toggle_topmost())
-            self.root.bind("<Escape>", lambda e: self.close())
-        self._update_bar()
-
-    def _on_key(self, ev):
-        """窗口有焦点时的按键 → 转发给手机（走桌面端主服务 58627）。
-
-        普通字符（含大小写）原样发 key 字段，手机端 ACTION_SET_TEXT 直写焦点框；
-        特殊键按 _kb_keymap 映射成手机端 performKeyInput 认的名字。
-        """
-        if not self._kb_enabled:
-            return None
-        key = None
-        if ev.char and ev.char.isprintable():
-            key = ev.char
-        else:
-            key = self._kb_keymap.get(ev.keysym)
-        if not key:
-            return None
-        self._main_cmd("key", {"key": key, "mods": []})
-        return "break"      # 拦住，避免再触发 f/t/Escape 等其它绑定
 
         self.bar = tk.Label(
             self.root, text="正在连接...", bg=BG_BAR, fg=FG_DIM,
@@ -531,6 +495,46 @@ class LiveWindow:
         self.rec_state = False
         self._last_status_poll = 0.0
         self._press = None          # (x, y, t) 鼠标按下状态，用于判定点击 vs 拖动
+
+    # ── 实体键盘转发（2026-10-05 加）──────────────────────────────
+    def _set_kb_enabled(self, on):
+        """开关键盘转发。开启时 f/t/Escape 单键快捷键让位给打字（按钮仍可切换）。
+
+        ⚠️ 这两个方法必须在 __init__ **之外**：上一版把它们插进了 __init__ 中间，
+        把 __init__ 的后半段（bar/Canvas/按钮/reader 线程）切到了 _on_key 的
+        return 之后，成了永远执行不到的死代码 → 窗口只剩空壳、黑屏、啥也没有
+        （2026-10-05 用户实报"窗口还是啥也没有"，就是它）。
+        """
+        if on == self._kb_enabled:
+            return
+        self._kb_enabled = on
+        if on:
+            # 快捷键让位：f/t 不再切全屏/置顶，Escape 不再关窗口
+            self.root.unbind("f")
+            self.root.unbind("t")
+            self.root.unbind("<Escape>")
+        else:
+            self.root.bind("f", lambda e: self.toggle_fullscreen())
+            self.root.bind("t", lambda e: self.toggle_topmost())
+            self.root.bind("<Escape>", lambda e: self.close())
+
+    def _on_key(self, ev):
+        """窗口有焦点时的按键 → 转发给手机（走桌面端主服务 58627）。
+
+        普通字符（含大小写）原样发 key 字段，手机端 ACTION_SET_TEXT 直写焦点框；
+        特殊键按 _kb_keymap 映射成手机端 performKeyInput 认的名字。
+        """
+        if not self._kb_enabled:
+            return None
+        key = None
+        if ev.char and ev.char.isprintable():
+            key = ev.char
+        else:
+            key = self._kb_keymap.get(ev.keysym)
+        if not key:
+            return None
+        self._main_cmd("key", {"key": key, "mods": []})
+        return "break"      # 拦住，避免再触发 f/t/Escape 等其它绑定
 
     def _poll_status(self):
         try:

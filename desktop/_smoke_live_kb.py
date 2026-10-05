@@ -129,3 +129,28 @@ if fails:
         print('  - ' + f)
     sys.exit(1)
 print('ALL PASS')
+
+print('\n=== 6) 实例化真窗口：__init__ 必须建全 UI（回归：__init__ 被腰斩事故）===')
+# 2026-10-05 事故：把 _set_kb_enabled/_on_key 插进 __init__ 中间，把 __init__ 后半段
+# （bar/Canvas/按钮/状态变量）切到了 _on_key 的 return 之后成死代码 → 窗口空壳黑屏。
+# AST 查"方法存在"抓不住这种错，必须真实例化。
+import live_window as _lw
+_w = _lw.LiveWindow()
+try:
+    for _name, _cond in [
+        ('状态栏 bar',     hasattr(_w, 'bar') and _w.bar.winfo_exists()),
+        ('画面 Canvas',    hasattr(_w, 'screen') and _w.screen.winfo_exists()),
+        ('声音按钮',       hasattr(_w, 'audio_btn') and _w.audio_btn.winfo_exists()),
+        ('录制按钮',       hasattr(_w, 'rec_btn') and _w.rec_btn.winfo_exists()),
+        ('键盘转发初始关', _w._kb_enabled is False),
+    ]:
+        check(_cond, '真窗口: ' + _name)
+    _w._set_kb_enabled(True)
+    check(_w._kb_enabled, '真窗口: _set_kb_enabled(True) 生效')
+    _w._set_kb_enabled(False)
+    check(not _w._kb_enabled, '真窗口: _set_kb_enabled(False) 恢复')
+finally:
+    try:
+        _w.root.destroy()
+    except Exception:
+        pass
