@@ -187,6 +187,22 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!-- PhoneHub 输入法：电脑键盘打字的通用入口。
+             无障碍 SET_TEXT 对微信（X5 WebView）等自绘输入框无效，
+             而输入法 commitText 是 Android 所有输入框的唯一通用入口。 -->
+        <service
+            android:name=".PhoneHubIME"
+            android:exported="true"
+            android:label="PhoneHub 输入法"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/ime_method" />
+        </service>
+
         <!-- FileProvider 用于 APK 安装 -->
         <provider
             android:name="androidx.core.content.FileProvider"

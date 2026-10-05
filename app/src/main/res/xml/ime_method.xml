@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PhoneHub 输入法声明：不用系统弹出的软键盘（isView 不需要 subtype 也能跑，
+     但声明 subtype 让系统设置里显示更友好）。settingsActivity 留空 —— 没有可配项。 -->
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="com.phonehub.MainActivity"
+    android:supportsSwitchingToNextInputMethod="true" />

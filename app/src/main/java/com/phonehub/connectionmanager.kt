@@ -1815,7 +1815,23 @@ object ConnectionManager {
             "key" -> {
                 val key = data["key"]?.jsonPrimitive?.contentOrNull ?: return
                 val mods = data["mods"]?.jsonArray?.map { it.jsonPrimitive.contentOrNull ?: "" } ?: emptyList()
-                PhoneHubAccessibilityService.instance?.performKeyInput(key, mods)
+                // 优先走 PhoneHub 输入法（commitText）：微信（X5 WebView）/浏览器等
+                // 自绘输入框对无障碍 SET_TEXT 不生效，输入法是所有输入框的通用入口
+                // （2026-10-05 用户实测：备忘录能进、微信进不去）。
+                // ⚠️ 分支顺序：先判特殊键名（否则 "enter" 会被 commitText 当字面文字打进框），
+                // 再把其余一切（普通字符/整段文本/中文）交 commitText；
+                // IME 未绑定（用户没切换输入法）就回退无障碍老路。
+                val k = key.lowercase()
+                val fNum = if (k.length == 2 && k[0] == 'f') k.substring(1).toIntOrNull() else null
+                val handledViaIme = when {
+                    fNum != null && fNum in 1..12 -> PhoneHubIME.commitFunctionKey(fNum)
+                    PhoneHubIME.commitKey(key) -> true
+                    PhoneHubIME.commitText(key) -> true
+                    else -> false
+                }
+                if (!handledViaIme) {
+                    PhoneHubAccessibilityService.instance?.performKeyInput(key, mods)
+                }
             }
             "camera_start" -> {
                 // S8a: 请求开始摄像头推流（手机自动开始推送画面给电脑）
