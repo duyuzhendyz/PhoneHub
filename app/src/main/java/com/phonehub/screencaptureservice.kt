@@ -131,14 +131,22 @@ class ScreenCaptureService : Service() {
     @Synchronized
     private fun ensureForeground(): Boolean {
         return try {
-            createNotificationChannel()
-            val notification = buildNotification("屏幕截图和投屏服务运行中")
+            // ⚠️ 常驻通知整合：改用 SharedNotificationHelper 的唯一常驻通知（ID 1001），
+            // 不再自出一条"屏幕截图和投屏服务运行中"（2026-10-05 用户要求常驻不分条）。
+            // 同一 ID 下与保活/轨迹/投屏共用一条；投屏状态文案由 PhoneHubMirrorService
+            // 维护，这里只确保自己的前台契约 + 写入截屏状态。
+            val mgr = getSystemService(NotificationManager::class.java)
+            SharedNotificationHelper.ensurePersistChannel(mgr)
+            SharedNotificationHelper.setMirror(this, "屏幕截图和投屏服务运行中", forcePost = false)
+            val notification = SharedNotificationHelper.buildPersist(this)
             // 三参数重载和 mediaProjection 服务类型均从 API 29 才提供。
             // API 26-28 只能使用两参数重载，不能用魔法数字调用不存在的方法。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                startForeground(
+                    SharedNotificationHelper.PERSIST_NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                startForeground(SharedNotificationHelper.PERSIST_NOTIFICATION_ID, notification)
             }
             if (!foregroundStarted) LogUtil.scrI("重申前台状态成功 (API ${Build.VERSION.SDK_INT})")
             foregroundStarted = true
@@ -156,6 +164,9 @@ class ScreenCaptureService : Service() {
         isRunning = false
         foregroundStarted = false
         stopProjection()
+        // 常驻通知清截屏/投屏状态（投影没了投屏必然停止；若 mirror 服务仍在前台，
+        // 它随后的 startForeground 会带回自己的状态文案）
+        SharedNotificationHelper.setMirror(this, null, forcePost = false)
         super.onDestroy()
         LogUtil.scrI("ScreenCaptureService 销毁")
     }
@@ -277,10 +288,6 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    private fun buildNotification(text: String): Notification {
-        return SharedNotificationHelper.buildNotification(
-            this, CHANNEL_ID, text,
-            androidx.core.app.NotificationCompat.PRIORITY_LOW
-        )
-    }
+    // buildNotification 已删：常驻通知统一走 SharedNotificationHelper.buildPersist
+    //（前台通知整合进全 app 唯一的 ID=1001 常驻通知，2026-10-05）
 }

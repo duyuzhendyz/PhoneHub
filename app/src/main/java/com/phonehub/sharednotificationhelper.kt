@@ -48,7 +48,7 @@ object SharedNotificationHelper {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             val pi = PendingIntent.getActivity(
-                context, 0, mainIntent,
+                context, 77, mainIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             builder.setContentIntent(pi)
@@ -70,6 +70,14 @@ object SharedNotificationHelper {
     @Volatile private var trackTitle: String? = null
     @Volatile private var trackText: String? = null
 
+    /**
+     * 投屏/截屏服务状态文案；为空表示都没有在跑。
+     * 「PhoneHub 投屏运行中」「屏幕截图和投屏服务运行中」这两条常驻通知
+     * 已并进本条（2026-10-05 用户要求常驻只留一条），由
+     * PhoneHubMirrorService / ScreenCaptureService 启停时写入。
+     */
+    @Volatile private var mirrorText: String? = null
+
     /** 创建常驻通知渠道（两个服务都会调，重复调用无害） */
     fun ensurePersistChannel(mgr: NotificationManager) {
         createChannel(
@@ -90,6 +98,15 @@ object SharedNotificationHelper {
         if (forcePost) postPersist(context)
     }
 
+    /**
+     * 更新投屏/截屏状态并刷新常驻通知。
+     * @param text 形如"正在向 1 台电脑发送画面帧: 192.168.3.9"；传 null 表示投屏/截屏都已停止
+     */
+    fun setMirror(context: Context, text: String?, forcePost: Boolean = true) {
+        mirrorText = text
+        if (forcePost) postPersist(context)
+    }
+
     /** 把常驻通知重新发一遍（改了文案必须调，否则界面上还是旧内容） */
     fun postPersist(context: Context) {
         try {
@@ -101,28 +118,34 @@ object SharedNotificationHelper {
     }
 
     /**
-     * 构建合并后的常驻通知：
-     *  · 没在记轨迹 → 纯保活文案；
-     *  · 在记轨迹   → 标题变成轨迹状态，正文保留"保持与电脑的连接"再拼上进度。
+     * 构建合并后的常驻通知（保活 + 轨迹 + 投屏/截屏，一条装下所有常驻状态）：
+     *  · 都没在跑   → 纯保活文案；
+     *  · 在记轨迹   → 标题用轨迹状态；
+     *  · 在投屏/截屏 → 正文拼上投屏状态。
      */
     fun buildPersist(context: Context): Notification {
         val tTitle = trackTitle
         val tText = trackText
-        if (tTitle == null || tTitle.isBlank()) {
-            // 没在记轨迹：纯保活文案
-            return buildNotification(
-                context, PERSIST_CHANNEL_ID,
-                "保持与电脑的连接 · 投屏 / 文件 / 远程控制随时可用",
-                androidx.core.app.NotificationCompat.PRIORITY_MIN,
-                "PhoneHub 后台运行中"
-            )
+        val mText = mirrorText
+        // 标题优先级：轨迹 > 投屏/截屏 > 纯保活
+        val title = when {
+            !tTitle.isNullOrBlank() -> tTitle
+            !mText.isNullOrBlank() -> "PhoneHub 投屏运行中"
+            else -> "PhoneHub 后台运行中"
         }
-        // 在记轨迹：标题用轨迹状态，正文保留"保持与电脑的连接"再拼进度
+        // 正文：保活底文案 + 各状态段（用 " · " 拼接）
+        val parts = mutableListOf<String>()
+        if (tTitle == null || tTitle.isBlank()) {
+            parts.add("保持与电脑的连接 · 投屏 / 文件 / 远程控制随时可用")
+        } else if (!tText.isNullOrBlank()) {
+            parts.add(tText)
+        }
+        if (!mText.isNullOrBlank()) parts.add(mText)
+        val body = if (parts.isEmpty()) "保持与电脑的连接" else parts.joinToString(" · ")
         return buildNotification(
-            context, PERSIST_CHANNEL_ID,
-            if (tText.isNullOrBlank()) "保持与电脑的连接" else "保持与电脑的连接 · $tText",
+            context, PERSIST_CHANNEL_ID, body,
             androidx.core.app.NotificationCompat.PRIORITY_MIN,
-            tTitle
+            title
         )
     }
 }

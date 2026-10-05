@@ -409,15 +409,30 @@ class PhoneHubMirrorService : Service() {
     }
 
     private fun startForegroundCompat() {
+        // ⚠️ 常驻通知整合：不再自建"PhoneHub 投屏运行中"一条（ID 9001 旧路已废），
+        // 与保活/轨迹共用 SharedNotificationHelper 的**同一条**常驻通知（ID 1001）——
+        // 多个前台服务 startForeground 用同一个 ID，通知栏才只有一条
+        //（2026-10-05 用户要求：常驻不分条）。
+        SharedNotificationHelper.ensurePersistChannel(
+            getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+        SharedNotificationHelper.setMirror(this, mirrorStatusText(), forcePost = false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceCompat.startForeground(
-                this, NOTIFICATION_ID, buildNotification(),
+                this, SharedNotificationHelper.PERSIST_NOTIFICATION_ID,
+                SharedNotificationHelper.buildPersist(this),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             )
         } else {
-            startForeground(NOTIFICATION_ID, buildNotification())
+            startForeground(
+                SharedNotificationHelper.PERSIST_NOTIFICATION_ID,
+                SharedNotificationHelper.buildPersist(this))
         }
     }
+
+    /** 常驻通知里的投屏状态文案 */
+    private fun mirrorStatusText(): String =
+        if (senders.isEmpty()) "投屏已就绪（未连接电脑）"
+        else "正在向 ${senders.size} 台电脑发送画面帧: ${senders.joinToString("、") { it.ip }}"
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 不管什么指令都先履行前台服务契约，否则 Android 8+ 会抛
@@ -491,6 +506,8 @@ class PhoneHubMirrorService : Service() {
             senders.add(PcSender(pcIp, pcPort))
         }
         Log.i(TAG, "目标 PC: $senders")
+        // senders 就位后刷新常驻通知文案（"正在向 N 台电脑发送画面帧: …"）
+        SharedNotificationHelper.setMirror(this, mirrorStatusText())
 
         Log.i(TAG, "当前设置: 画质级别=${PhoneHubMirrorService.getQualityLevel(this)} (JPEG质量=$currentJpegQuality, 分辨率宽度=${PhoneHubMirrorService.getCurrentResolutionWidth(this)}), 音频级别=${PhoneHubMirrorService.getAudioLevel(this)} (采样率=$currentAudioSampleRate, 块大小=${currentAudioChunkMs}ms)")
 
@@ -1470,6 +1487,7 @@ class PhoneHubMirrorService : Service() {
         stopRotationWatch()
         releaseCapture()
         stopUploaders()
+        SharedNotificationHelper.setMirror(this, null)   // 常驻通知里清掉投屏状态
         @Suppress("DEPRECATION")
         stopForeground(true)
         stopSelf()
@@ -1487,6 +1505,7 @@ class PhoneHubMirrorService : Service() {
         notifyPcStop()
         releaseCapture()
         stopUploaders()
+        SharedNotificationHelper.setMirror(this, null)   // 常驻通知里清掉投屏状态
         @Suppress("DEPRECATION")
         stopForeground(true)
         stopSelf()
@@ -1532,23 +1551,8 @@ class PhoneHubMirrorService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
-        val pi = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("PhoneHub 投屏运行中")
-            .setContentText(
-                if (senders.isEmpty()) "等待开始..."
-                else "正在向 ${senders.size} 台电脑发送画面帧: ${senders.joinToString("、")}"
-            )
-            .setSmallIcon(android.R.drawable.ic_menu_gallery)
-            .setContentIntent(pi)
-            .setOngoing(true)
-            .build()
-    }
+    // buildNotification 已删：常驻通知统一走 SharedNotificationHelper.buildPersist
+    //（"PhoneHub 投屏运行中"并进全 app 唯一的 ID=1001 常驻通知，2026-10-05）
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -1559,6 +1563,7 @@ class PhoneHubMirrorService : Service() {
         if (okCount > 0) {
             notifyPcStop()
         }
+        SharedNotificationHelper.setMirror(this, null)   // 常驻通知清投屏状态
         if (instance === this) instance = null
         super.onDestroy()
     }

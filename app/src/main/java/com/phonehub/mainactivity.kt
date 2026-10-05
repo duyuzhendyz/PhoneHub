@@ -7583,6 +7583,13 @@ class MainActivity : AppCompatActivity() {
             switchTab(1)
             intent.removeExtra("show_file_transfer")
         }
+        // 通用跳页：通知 extra open_tab=<页索引> → 点击通知直达对应界面
+        //（页索引见 FuncInfo 表：1=文件传输 8=投屏 10=通知 11=文件管理…）
+        val tab = intent?.getIntExtra("open_tab", -1) ?: -1
+        if (tab >= 0 && intent != null) {
+            switchTab(tab)
+            intent.removeExtra("open_tab")
+        }
     }
 
     @Suppress("DEPRECATION")

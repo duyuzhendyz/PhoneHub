@@ -2127,10 +2127,10 @@ object ConnectionManager {
             // 点击通知主体 → 打开 MainActivity 并跳到文件传输页
             val openIntent = Intent(ctx, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("show_file_transfer", true)
+                putExtra("open_tab", 1)  // 点击直达文件传输页
             }
             val openPi = PendingIntent.getActivity(
-                ctx, 0, openIntent,
+                ctx, 1001, openIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
 
@@ -2193,9 +2193,9 @@ object ConnectionManager {
             // 点击通知主体 → 打开 MainActivity 并跳到文件传输页
             val openIntent = Intent(ctx, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("show_file_transfer", true)
+                putExtra("open_tab", 1)  // 点击直达文件传输页
             }
-            val openPi = PendingIntent.getActivity(ctx, 0, openIntent,
+            val openPi = PendingIntent.getActivity(ctx, 1002, openIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
             // "覆盖原有文件"按钮
@@ -2374,10 +2374,10 @@ object ConnectionManager {
             // 点击主体仍可打开文件传输页
             val openIntent = Intent(ctx, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("show_file_transfer", true)
+                putExtra("open_tab", 1)  // 点击直达文件传输页
             }
             val openPi = PendingIntent.getActivity(
-                ctx, 0, openIntent,
+                ctx, 1003, openIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             builder.setContentIntent(openPi)
@@ -2399,10 +2399,10 @@ object ConnectionManager {
             val mgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val openIntent = Intent(ctx, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("show_file_transfer", true)
+                putExtra("open_tab", 1)  // 点击直达文件传输页
             }
             val openPi = PendingIntent.getActivity(
-                ctx, 0, openIntent,
+                ctx, 1004, openIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val notification = NotificationCompat.Builder(ctx, FILE_TRANSFER_CHANNEL_ID)
