@@ -494,6 +494,9 @@ object ConnectionManager {
     )
     @Volatile
     private var resumeInfo: ResumeInfo? = null
+
+    /** 本次发送的源（文件路径或 content Uri）；file_accept 时记录，上传完成写进传输历史 */
+    @Volatile private var lastSendSource: String = ""
     @Volatile
     private var currentConn: HttpURLConnection? = null
 
@@ -1562,6 +1565,10 @@ object ConnectionManager {
                 Log.i(TAG, "收到 file_accept: fileId=$fileId, resolvedName=$resolvedName")
                 val pending = pendingSend
                 if (pending != null && pending.fileId == fileId) {
+                    // 记下发送源（文件路径或 content Uri）：上传完成发射 CompletedTransfer 时
+                    // resumeInfo 只在续传场景非空，普通发送从这里补 —— 否则传输历史里
+                    // 发送记录 localPath 恒为空，缩略图/长按重传全废（2026-10-05 修）
+                    lastSendSource = pending.file?.absolutePath ?: pending.uri?.toString() ?: ""
                     pending.deferred.complete(true)
                 } else {
                     Log.w(TAG, "file_accept: 没有匹配的 pendingSend (fileId=$fileId)")
@@ -3207,11 +3214,14 @@ object ConnectionManager {
                     Log.i(TAG, "uploadStreamInternal: 上传完成, respCode=$respCode")
                     _transferCompleted.value = true
                     // 本地路径：文件发送给文件路径，分享/SAF 发送给 content:// Uri
-                    // （缩略图生成两种都支持，见 MainActivity.makeHistoryThumb）
+                    // （缩略图生成两种都支持，见 MainActivity.makeHistoryThumb）。
+                    // resumeInfo 只在续传场景非空；普通发送用 file_accept 时记下的 lastSendSource
                     _completedTransfer.tryEmit(CompletedTransfer(
                         displayName, true,
-                        resumeInfo?.file?.absolutePath ?: resumeInfo?.uri?.toString() ?: ""
+                        resumeInfo?.file?.absolutePath ?: resumeInfo?.uri?.toString()
+                            ?: lastSendSource
                     ))
+                    lastSendSource = ""
                     _fileTransferProgress.value = null
                 } else {
                     Log.e(TAG, "uploadStreamInternal: 上传失败 respCode=$respCode")

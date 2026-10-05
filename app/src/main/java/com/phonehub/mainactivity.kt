@@ -2517,13 +2517,13 @@ class MainActivity : AppCompatActivity() {
             val src = if (isContent) null else File(localPath)
             if (src != null && !src.exists()) return ""
 
-            val isImage = if (isContent) {
-                (contentResolver.getType(uri!!) ?: "").startsWith("image/")
-            } else {
-                localPath.substringAfterLast('.', "").lowercase() in
-                    listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
-            }
-            if (!isImage) return ""
+            val mime = if (isContent) contentResolver.getType(uri!!) ?: "" else ""
+            val ext = localPath.substringAfterLast('.', "").lowercase()
+            val isImage = if (isContent) mime.startsWith("image/") else
+                ext in listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+            val isVideo = if (isContent) mime.startsWith("video/") else
+                ext in listOf("mp4", "mov", "mkv", "webm", "avi", "3gp", "m4v", "ts", "flv")
+            if (!isImage && !isVideo) return ""
 
             fun openStream(): java.io.InputStream? = try {
                 if (isContent) contentResolver.openInputStream(uri!!)
@@ -2538,20 +2538,51 @@ class MainActivity : AppCompatActivity() {
             val dst = File(dir, "${key.hashCode()}.jpg")
             if (dst.exists()) return dst.name
 
-            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            openStream()?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ""
-            var s = 1
-            while (bounds.outWidth / (s * 2) >= 96 && bounds.outHeight / (s * 2) >= 96) s *= 2
-            val bmp = openStream()?.use {
-                android.graphics.BitmapFactory.decodeStream(
-                    it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = s }
-                )
-            } ?: return ""
-            java.io.FileOutputStream(dst).use {
-                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, it)
+            // 取得一帧位图：图片=解码降采样；视频=MediaMetadataRetriever 抽第一帧
+            //（用户实测录屏视频在历史里没缩略图 —— 原先注释"视频抽帧成本高暂不做"，
+            //  实际每个视频只抽一次且落盘缓存，成本可接受，2026-10-05 加）
+            val bmp: android.graphics.Bitmap = if (isVideo) {
+                val r = android.media.MediaMetadataRetriever()
+                try {
+                    if (isContent) r.setDataSource(this, uri!!)
+                    else r.setDataSource(src!!.absolutePath)
+                    r.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: return ""
+                } catch (_: Exception) {
+                    return ""
+                } finally {
+                    try { r.release() } catch (_: Exception) {}
+                }
+            } else {
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                openStream()?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ""
+                var s = 1
+                while (bounds.outWidth / (s * 2) >= 96 && bounds.outHeight / (s * 2) >= 96) s *= 2
+                openStream()?.use {
+                    android.graphics.BitmapFactory.decodeStream(
+                        it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = s }
+                    )
+                } ?: return ""
             }
-            bmp.recycle()
+
+            // 视频抽帧出来是全尺寸，统一降到最长边 256 再落盘（缩略图够用，省空间）
+            val finalBmp = run {
+                val maxSide = maxOf(bmp.width, bmp.height)
+                if (maxSide <= 256) bmp
+                else {
+                    val scale = 256f / maxSide
+                    val small = android.graphics.Bitmap.createScaledBitmap(
+                        bmp, (bmp.width * scale).toInt().coerceAtLeast(1),
+                        (bmp.height * scale).toInt().coerceAtLeast(1), true)
+                    if (small !== bmp) bmp.recycle()
+                    small
+                }
+            }
+            java.io.FileOutputStream(dst).use {
+                finalBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, it)
+            }
+            finalBmp.recycle()
             dst.name
         } catch (_: Exception) {
             ""
