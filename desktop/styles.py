@@ -7,6 +7,7 @@
     page_title_style 等文本样式函数
 """
 import ctypes
+import ctypes.wintypes
 import os
 
 from ui import palette
@@ -43,6 +44,8 @@ def set_theme(theme):
                         c.update()
                     # 再强制同步重绘一次，避免个别平台/驱动下只排队不刷新
                     w.repaint()
+                    # 系统标题栏不吃 QSS，必须逐个窗口重设 DWM 暗色属性
+                    apply_dark_title_bar(w)
                 except Exception:
                     pass
     except Exception:
@@ -54,7 +57,7 @@ def _c():
     return palette.current()
 
 
-# ─── Windows 标题栏：跟随主题（浅色主题必须是浅色标题栏）─────────────────
+# ─── Windows 标题栏 / 窗口边框：跟随主题 ──────────────────────────────
 def _get_hwnd(widget):
     try:
         return int(widget.winId())
@@ -62,19 +65,73 @@ def _get_hwnd(widget):
         return None
 
 
+def _dwm_set(hwnd, attr, value):
+    """DwmSetWindowAttribute 包装。返回 True 表示系统认了这个属性。"""
+    try:
+        hr = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, attr, ctypes.byref(ctypes.c_int(value)), ctypes.sizeof(ctypes.c_int))
+        return hr == 0
+    except Exception:
+        return False
+
+
+def _force_repaint_frame(hwnd):
+    """只改属性标题栏不会立刻重绘，缩 1px 再还原逼系统重画非客户区。"""
+    try:
+        user32 = ctypes.windll.user32
+        rect = ctypes.wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            w, h = rect.right - rect.left, rect.bottom - rect.top
+            SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0002, 0x0004, 0x0010
+            flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+            user32.SetWindowPos(hwnd, 0, 0, 0, w, h - 1, flags)
+            user32.SetWindowPos(hwnd, 0, 0, 0, w, h, flags)
+    except Exception:
+        pass
+
+
 def apply_dark_title_bar(widget):
-    """按当前主题设置标题栏明暗（函数名保留，供旧代码继续调用）。"""
+    """按当前主题设置标题栏明暗 + 窗口边框色（函数名保留，供旧代码继续调用）。
+
+    ⚠️ 这里的明暗**不能**再写 `get_theme() == 'dark'`：主题键是 `ttk-dark` 等 10 套，
+    那个判断恒为假 → 深色主题下标题栏始终是白底黑字。统一走 `palette.is_dark()`
+    （按窗口底色亮度算），新增深色主题自动生效。
+    """
     hwnd = _get_hwnd(widget)
     if hwnd is None:
         return
-    is_dark = 1 if get_theme() == "dark" else 0
-    for attr in (20, 19):          # DWMWA_USE_IMMERSIVE_DARK_MODE（新/旧编号）
-        try:
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, attr, ctypes.byref(ctypes.c_int(is_dark)), ctypes.sizeof(ctypes.c_int))
-            return
-        except Exception:
-            continue
+    dark = palette.is_dark()
+
+    # ① 非客户区明暗：DWMWA_USE_IMMERSIVE_DARK_MODE。20 = 1809+，19 = 1803。
+    #    旧写法「成功就 break」在这里不成立 —— DwmSetWindowAttribute 对不存在的属性
+    #    也可能返回 0，所以两个都发一遍，谁生效算谁。
+    for attr in (20, 19):
+        _dwm_set(hwnd, attr, 1 if dark else 0)
+
+    # ② 窗口边框：DWM 默认画系统强调色（Win10 蓝 / Win11 跟随设置），
+    #    跟应用配色完全对不上。要跟主题一致就得显式给 DWMWA_BORDER_COLOR；
+    #    浅色时给 DWMWA_COLOR_DEFAULT 交回系统默认。
+    #    34 = Win10 2004+，33 = 更早。
+    border = _dwm_border_color()
+    if border is not None:
+        for attr in (34, 33):
+            _dwm_set(hwnd, attr, border)
+
+    _force_repaint_frame(hwnd)
+
+
+def _dwm_border_color():
+    """把主题边框色转成 DWM 用的 COLORREF（BGR + 0x00RRGGBB）。深色给边框色，浅色交回默认。"""
+    DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
+    try:
+        c = palette.current()
+        if not palette.is_dark(c):
+            return DWMWA_COLOR_DEFAULT
+        h = c['frame_border'].lstrip('#')
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return (b << 16) | (g << 8) | r
+    except Exception:
+        return None
 
 
 # ─── 弹窗：全局 QSS 已经管了，这里返回空串，避免用旧配色把样式覆盖回去 ───

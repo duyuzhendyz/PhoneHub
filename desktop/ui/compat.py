@@ -43,7 +43,7 @@ class _QConfig:
 
     @property
     def theme(self):
-        return Theme.DARK if palette.current_name() == 'dark' else Theme.LIGHT
+        return Theme.DARK if palette.is_dark() else Theme.LIGHT
 
     @theme.setter
     def theme(self, value):
@@ -65,7 +65,8 @@ def setThemeColor(color, save=True):
 
 
 def isDarkTheme():
-    return palette.current_name() == 'dark'
+    # 按调色板亮度判断，不是比主题键名 —— 见 palette.is_dark() 的说明。
+    return palette.is_dark()
 
 
 # ============================== 窗口壳 / 栈容器 ==============================

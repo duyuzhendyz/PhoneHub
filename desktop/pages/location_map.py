@@ -16,8 +16,15 @@ from styles import _c, get_theme
 # 地图服务地址（桌面端 connection_manager 已拉起 livemap_server，监听本机 5678）
 MAP_URL = "http://127.0.0.1:5678/"
 
-_HINT_STYLE = "color: #9e9e9e; font-size: 12px;"
+# 提示文字颜色**不要写死**（原来写死 #9e9e9e，切到 nord/github 等深色主题后
+# 这个灰在深底上偏亮且不随主题走）。统一由 _hint_style() 按当前调色板生成，
+# 并在 refresh_theme() 里重刷。
 _LOAD_TIMEOUT_MS = 12000
+
+
+def _hint_style() -> str:
+    """顶部提示文字样式：颜色取主题的 text_dim，跟着主题走。"""
+    return "color: %s; font-size: 12px;" % _c()["text_secondary"]
 
 
 def _page_bg() -> str:
@@ -28,10 +35,11 @@ def _page_bg() -> str:
     并且先塞一张同色底的占位页，保证从头到尾都不会出现白屏。
     """
     try:
-        theme = str(get_theme()).lower()
+        from ui import palette
+        dark = palette.is_dark()
     except Exception:
-        theme = "dark"
-    return "#ffffff" if "light" in theme else "#0f1113"   # 与 map.html 的 --bg 一致
+        dark = True
+    return "#0f1113" if dark else "#ffffff"   # 与 map.html 的 --bg 一致
 
 
 def _themed_html(text: str) -> str:
@@ -87,7 +95,7 @@ class LocationMapPage(QWidget):
         tl.addStretch(1)
 
         self._hint = BodyLabel("进入页面后自动加载地图…")
-        self._hint.setStyleSheet(_HINT_STYLE)
+        self._hint.setStyleSheet(_hint_style())
         tl.addWidget(self._hint)
 
         self._open_btn = PushButton("在浏览器中打开")
@@ -106,14 +114,14 @@ class LocationMapPage(QWidget):
         # 免得 QtWebEngine 的初始化拖慢程序启动。
 
     def refresh_theme(self):
-        """主题切换后重设顶部条底色（原先是写死的深灰）。"""
+        """主题切换后重设顶部条底色与内嵌网页画布底色（原先是写死的深灰）。"""
         try:
-            light = "light" in str(get_theme()).lower()
             self._top.setStyleSheet(
                 "background-color: %s; border-bottom: 1px solid %s;"
                 % (_c()["window"], _c()["frame_border"]))
             self._title.setStyleSheet(
                 "color: %s; font-size: 15px; font-weight: 600;" % _c()["text"])
+            self._hint.setStyleSheet(_hint_style())
             self._web.page().setBackgroundColor(QColor(_page_bg()))
         except Exception:
             pass

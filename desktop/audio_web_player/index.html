@@ -135,14 +135,21 @@ function connect() {
   if (!useWs) { startHttpPull(); return; }
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   setStatus("连接中…");
+  let socket;
   try {
-    ws = new WebSocket(audioWsUrl());
-  } catch (e) { onSocketDown("连接失败"); return; }
-  ws.binaryType = "arraybuffer";
-  ws.onopen = () => { reconnectDelay = 1000; lastMsgAt = Date.now(); setStatus("已连接"); };
-  ws.onmessage = onMsg;
-  ws.onclose = () => onSocketDown("已断开");
-  ws.onerror = () => onSocketDown("连接错误");
+    socket = new WebSocket(audioWsUrl());
+    ws = socket;
+  } catch (e) { scheduleReconnect(); setStatus("连接失败，正在重连…"); return; }
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => {
+    if (ws !== socket) return;
+    reconnectDelay = 1000; lastMsgAt = Date.now(); setStatus("已连接");
+  };
+  socket.onmessage = (ev) => { if (ws === socket) onMsg(ev); };
+  // 旧 socket 的 close/error 可能晚于新连接到达；只允许当前 socket 触发重连，
+  // 否则旧回调会把新连接也关掉，造成每隔几秒反复新建 WS。
+  socket.onclose = () => onSocketDown(socket, "已断开");
+  socket.onerror = () => onSocketDown(socket, "连接错误");
 }
 
 function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
@@ -267,9 +274,15 @@ async function pollChunk() {
   }
 }
 
-function onSocketDown(msg) {
+function onSocketDown(socket, msg) {
+  // 不是当前连接的回调：只把那个旧 socket 关掉，绝不重连、绝不碰 ws。
+  if (socket !== ws) {
+    try { socket.close(); } catch (e) {}
+    return;
+  }
   setStatus(msg + "，正在重连…");
-  if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+  ws = null;
+  try { socket.close(); } catch (e) {}
   scheduleReconnect();
 }
 
@@ -347,6 +360,7 @@ async function onMsg(ev) {
   if (typeof ev.data === "string") {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (msg.type === "heartbeat") return;   // 静音保活，只刷新 lastMsgAt
     if (msg.type === "media_info") { updateMedia(msg); return; }
     if (msg.type === "media_status") { updateMedia({ status: msg.status }); return; }
     applyConfig(msg);      // 配置帧
@@ -393,7 +407,7 @@ setInterval(() => {
   if (ws && ws.readyState === 1) {
     setStatus(!running ? "已停止收听（点按钮恢复）"
                                      : (playing ? "正在收听电脑声音" : "已连接（电脑端暂无声音）"));
-    if (now - lastMsgAt > 8000) onSocketDown("连接超时");
+    if (now - lastMsgAt > 8000) onSocketDown(ws, "连接超时");
   } else if (!reconnectTimer && (!ws || ws.readyState === 3)) {
     scheduleReconnect();
   }

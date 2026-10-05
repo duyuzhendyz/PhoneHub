@@ -203,6 +203,22 @@ def color(key):
     return current()[key]
 
 
+def is_dark(pal=None):
+    """当前（或给定）调色板是不是深色 —— **唯一的明暗判定入口**。
+
+    ⚠️ 以前各处判断明暗是写 `current_name() == 'dark'` / `== 'dark'`，但主题键早就
+    换成了 `ttk-dark`（外加 win11/macos/github/vscode/nord… 共 10 套），**永远不等于
+    'dark'** → 标题栏的 DWM 暗色属性永远设不上、深色主题下标题栏仍是白底黑字。
+    这里改成按窗口底色的亮度判断（`_luma <= 140`，与 `_overrides()` 里算 light 的阈值一致），
+    新增任何深色主题都自动生效，不需要再补一处 `== 'ttk-dark'`。
+    """
+    c = pal or current()
+    try:
+        return _luma(c['window']) <= 140
+    except Exception:
+        return False
+
+
 def set_palette(name, save=True):
     """切换主题并落盘。name 可以是任意主题键，也兼容旧的 'light'/'dark'。"""
     global _palette_name, _cached_qss

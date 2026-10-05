@@ -22,8 +22,21 @@
 - **gradle 必须从 `F:\PhoneHub` 跑**（`C:\PhoneHub` 是 junction，报 `assembleDebug not found`）。Kotlin daemon 被杀 → 加 `-Pkotlin.compiler.execution.strategy=in-process`（必须 `-P`）；编译失败别连着 install。
 - **改了 `public.xml`（增删 id）必须 `gradle clean assembleDebug`**（增量编译缓存 R 类 → `NoSuchFieldError`）。
 - 沙箱 shell 开头：`export PATH="/c/Users/Administrator/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin:/c/Windows/System32:/c/Windows:$PATH"`
+- ⚠️⚠️ **Python 只有一个：`F:/Program Files/python38/python.exe`（PyQt5 装在这）。**
+  **裸 `python` 一律是 WorkBuddy 自带的 3.13，没装 PyQt5 → 跑 GUI 自验必然
+  `ModuleNotFoundError: No module named 'PyQt5'`。**（PATH 里 python38 排在第 5 位，永远解析不到它。）
+  2026-10-05 我拿裸 `python` 跑失败后，自己换成 `py -3` 就当结论汇报，被你当场揪出环境不对
+  —— **验证必须用项目真实环境，不许「换个能跑的解释器」凑数**。
+  ⚠️ 但注意：**`py -3` 指向的就是同一个 python38**（`py -0` 只有 3.8 + Astral 3.12），
+  所以 `py -3` 与绝对路径是**同一个解释器**、结果完全一致 —— 别再把它当成「另一个环境」。
+  **最省心写法：`"F:/Program Files/python38/python.exe" xxx.py`**（带全路径，不受 PATH 影响）。
+  `desktop/ui/_smoke_titlebar.py` 开头已加**版本闸门**：非 3.8 直接 exit 2 并提示正确命令。
 - **Python 用系统 3.8**：`F:/Program Files/python38/python.exe`，`py_compile` 查语法。ffmpeg 在 `desktop/ffmpeg/bin/ffmpeg.exe`。`desktop/settings.json` 只有 `secret_token`（默认 `541881452418845`），两端一致。
 - **桌面端改动必须重启程序才生效**。外网 `curl` 必须 `--ssl-no-revoke`；内嵌网页兼容 **Chromium 83**（`inset:0` 87+ / `flex gap` 84+ 失效）。
+- ⚠️ **桌面端明暗判定只有一个入口：`ui/palette.py` 的 `is_dark(pal=None)`**（按 `window` 底色亮度 `_luma <= 140`）。
+  **绝对不要再写 `current_name() == 'dark'` 或 `'light' in get_theme()`** —— 主题键是 `ttk-light`/`ttk-dark`
+  外加 win11/macos/m3/shadcn/github/vscode/nord/linear/aero 共 10 套，那些判断对 `ttk-dark` 都**恒为假**，
+  曾导致深色主题下标题栏一直是白底黑字（2026-10-05 修）。自验跑 `desktop/ui/_smoke_titlebar.py`（离屏，DWM 真调用）。
 - junction 坑：`open()` / `adb.exe` 不跟随 `C:\PhoneHub`，用 `F:/`。
 
 ## 四、真机 / 端口

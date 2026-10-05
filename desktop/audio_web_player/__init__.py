@@ -525,7 +525,13 @@ async def ws_handler(websocket, path=None):
     _log(f"[audio_web_player] 客户端接入（path={path} 来自 {_peer} 当前 {len(subscribers)}）")
     try:
         while True:
-            data = await q.get()
+            try:
+                data = await asyncio.wait_for(q.get(), timeout=3.0)
+            except asyncio.TimeoutError:
+                # 电脑静音/采集端暂时无块时也发心跳：否则手机端 8s 看门狗会把
+                # 正常空闲连接误判为断线，每 10s 新建一个 WS，旧连接还留在 subscribers。
+                await websocket.send('{"type":"heartbeat"}')
+                continue
             await websocket.send(data)        # 二进制 PCM
     except websockets.ConnectionClosed:
         pass
