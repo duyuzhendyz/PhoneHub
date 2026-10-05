@@ -25,6 +25,7 @@ import re
 import sys
 import threading
 import time
+import subprocess
 
 import tkinter as tk
 
@@ -406,10 +407,19 @@ class LiveWindow:
             self._kb_keymap["F%d" % i] = "f%d" % i
         self.root.bind("<Key>", self._on_key)
 
+        # 标题栏行：状态文字（左）+ 📌 置顶开关（右，点击切换，永久置顶/取消）
+        # tkinter 用系统标题栏没法往上面加按钮，所以放在紧贴标题栏下面的状态条里
+        bar_row = tk.Frame(self.root, bg=BG_BAR)
+        bar_row.pack(side="top", fill="x")
         self.bar = tk.Label(
-            self.root, text="正在连接...", bg=BG_BAR, fg=FG_DIM,
+            bar_row, text="正在连接...", bg=BG_BAR, fg=FG_DIM,
             anchor="w", padx=10, pady=4, font=("Consolas", 9))
-        self.bar.pack(side="top", fill="x")
+        self.bar.pack(side="left", fill="x", expand=True)
+        self.pin_btn = tk.Label(
+            bar_row, text="📌 置顶", bg=BG_BAR, fg=FG_DIM, cursor="hand2",
+            padx=10, pady=4, font=("Microsoft YaHei UI", 9))
+        self.pin_btn.pack(side="right", fill="y")
+        self.pin_btn.bind("<Button-1>", lambda e: self.toggle_topmost())
 
         # 底部两行：上行=试听开关 + 录制开关；下行=两点滑动
         self.audio = AudioMonitor(BASE, lambda t: self.root.after(0, self._audio_state, t))
@@ -736,6 +746,15 @@ class LiveWindow:
             _b.pack(side="top", fill="x", padx=10, pady=2)
             self._quick_buttons[_cmd] = _b
 
+        # 切换手机输入法到 PhoneHub 输入法（电脑打字用）：先试 adb 静默切换，
+        # 不通则让手机弹系统选择器（用户点一下）。见 switch_phone_ime。
+        self.ime_btn = tk.Button(
+            win, text="⌨ 切换输入法（电脑打字）", command=self.switch_phone_ime,
+            bg="#2196f3", fg="white", activebackground="#1976d2",
+            activeforeground="white", relief="flat",
+            font=("Microsoft YaHei UI", 9), pady=3)
+        self.ime_btn.pack(side="top", fill="x", padx=10, pady=(6, 2))
+
         self._place_control_window()
 
     def _place_control_window(self):
@@ -832,8 +851,57 @@ class LiveWindow:
         self.root.geometry("%dx%d+%d+%d" % (w, h, max(sw - w - 40, 0), max((sh - h) // 2, 0)))
 
     def toggle_topmost(self):
+        """📌 置顶开关：点击永久置顶，再次点击取消（t 快捷键同走这里）。"""
         cur = bool(self.root.attributes("-topmost"))
-        self.root.attributes("-topmost", not cur)
+        new = not cur
+        self.root.attributes("-topmost", new)
+        if new:
+            self.pin_btn.configure(fg=FG_OK, text="📌 已置顶")
+        else:
+            self.pin_btn.configure(fg=FG_DIM, text="📌 置顶")
+        if new:
+            self._show_toast("窗口已置顶", 1.5)
+
+    def switch_phone_ime(self):
+        """尝试把手机的输入法切到 PhoneHub 输入法（打字用）。
+
+        两级策略：
+        1. 电脑端 adb 直发 ime enable/set —— 全自动，但要求 adb 能连上手机
+           （无线调试开着；WiFi 投屏时通常也能连）；
+        2. adb 不通 → 发 ime_switch 指令让手机端弹系统输入法选择器，
+           用户点一下「PhoneHub 输入法」即可（半自动，任何通道都有效）。
+        """
+        def _try():
+            adb = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "android-sdk", "platform-tools", "adb.exe")
+            ok = False
+            if os.path.exists(adb):
+                try:
+                    # 已有连接的设备就直接用；没有再尝试无线连接
+                    out = subprocess.run(
+                        [adb, "devices"], capture_output=True, text=True, timeout=5).stdout
+                    if "device" not in out.replace("offline", "").replace("unauthorized", ""):
+                        subprocess.run([adb, "connect", "192.168.3.60:5555"],
+                                       capture_output=True, text=True, timeout=6)
+                    ime = "com.phonehub/.PhoneHubIME"
+                    r1 = subprocess.run([adb, "shell", "ime", "enable", ime],
+                                        capture_output=True, text=True, timeout=6)
+                    r2 = subprocess.run([adb, "shell", "ime", "set", ime],
+                                        capture_output=True, text=True, timeout=6)
+                    ok = (r1.returncode == 0 and r2.returncode == 0
+                          and "Error" not in (r2.stdout + r2.stderr))
+                except Exception:
+                    ok = False
+            if ok:
+                self.root.after(0, lambda: self._show_toast("已切换手机输入法（adb）", 2.5))
+                return
+            # adb 不通 → 让手机自己弹选择器
+            if self._main_cmd("ime_switch"):
+                self.root.after(0, lambda: self._show_toast("adb 不可用，已在手机弹出选择器，请点「PhoneHub 输入法」", 4.0))
+            else:
+                self.root.after(0, lambda: self._show_toast("发送失败（桌面端未运行？）", 2.5))
+        threading.Thread(target=_try, daemon=True).start()
 
     def toggle_fullscreen(self):
         self.root.attributes("-fullscreen", not bool(self.root.attributes("-fullscreen")))

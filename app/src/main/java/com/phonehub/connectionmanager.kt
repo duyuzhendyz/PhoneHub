@@ -26,6 +26,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.view.inputmethod.InputMethodManager
 import android.content.pm.ServiceInfo
 import android.os.PowerManager
 import android.os.StatFs
@@ -1809,6 +1810,18 @@ object ConnectionManager {
             "wake" -> {
                 // 唤起：黑屏/熄屏时点亮到锁屏界面（等于按一下电源键），不解锁
                 PhoneHubAccessibilityService.instance?.performWake()
+            }
+            "ime_switch" -> {
+                // 电脑端 adb 静默切换输入法失败时的兜底：弹出系统输入法选择器，
+                // 用户点一下「PhoneHub 输入法」即可。showInputMethodPicker 需要主线程。
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        val imm = context?.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.showInputMethodPicker()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "弹出输入法选择器失败", e)
+                    }
+                }
             }
             "screenshot" -> triggerScreenshot()
             "get_volume" -> sendCurrentVolume()
