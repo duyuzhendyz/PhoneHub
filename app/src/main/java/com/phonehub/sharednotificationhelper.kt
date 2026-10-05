@@ -43,6 +43,9 @@ object SharedNotificationHelper {
             .setSilent(true)
             .setPriority(priority)
             .setCategory(androidx.core.app.NotificationCompat.CATEGORY_SERVICE)
+        // 系统自带的展开样式：状态栏里默认收起为一行，下拉（或双指下拉）展开全文。
+        // 常驻通知合并多状态后一行放不下 —— 用 BigTextStyle 而不是自造按钮。
+        builder.setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(text))
         if (withContentIntent) {
             val mainIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
