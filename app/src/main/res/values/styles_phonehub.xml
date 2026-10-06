@@ -31,6 +31,40 @@
         <item name="strokeColor">?attr/colorOutlineVariant</item>
     </style>
 
+    <!--
+      紧凑变体：给「一屏里要塞好几个按钮」的页面用（投屏页最典型）。
+      默认样式 minHeight 48dp，整页按钮排下来会非常臃肿；
+      这里降到 40dp 并把 M3 默认的上下 inset 清零，让 layout_height 说了算。
+      只压高度，配色/圆角沿用各自父样式，保证与其它页视觉一致。
+    -->
+    <style name="Widget.PhoneHub.Button.Compact">
+        <item name="android:minHeight">40dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="cornerRadius">12dp</item>
+    </style>
+
+    <!--
+      文字按钮：无底色、无描边，只有前景色。用于次要/低频操作。
+      「每个按钮一块色块」正是页面臃肿的主要来源 —— 三个低频操作并排时尤其明显。
+      inset 清零 + minHeight 归零，高度完全由布局决定。
+    -->
+    <style name="Widget.PhoneHub.Button.Text" parent="@style/Widget.Material3.Button.TextButton">
+        <item name="android:minHeight">0dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:insetLeft">0dp</item>
+        <item name="android:insetRight">0dp</item>
+        <item name="cornerRadius">10dp</item>
+        <item name="backgroundTint">@android:color/transparent</item>
+        <item name="android:textColor">?attr/colorPrimary</item>
+        <item name="iconTint">?attr/colorPrimary</item>
+        <item name="android:paddingLeft">6dp</item>
+        <item name="android:paddingRight">6dp</item>
+        <item name="android:letterSpacing">0.0</item>
+    </style>
+
     <style name="Widget.PhoneHub.Card" parent="@style/Widget.Material3.CardView.Filled">
         <item name="cardCornerRadius">24dp</item>
         <item name="cardElevation">0dp</item>

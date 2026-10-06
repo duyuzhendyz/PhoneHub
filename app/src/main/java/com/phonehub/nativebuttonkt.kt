@@ -9,10 +9,25 @@ private const val BUTTON_ROLE_PRIMARY = 1
 private const val BUTTON_ROLE_SECONDARY = 2
 private const val BUTTON_ROLE_CUSTOM = 3
 private const val BUTTON_ROLE_PALETTE = 4
+private const val BUTTON_ROLE_FLAT = 5
 
 /** 主按钮用当前主题色，普通操作按钮用中性容器色；保存角色用于主题切换后原位刷新。 */
 fun Button.applyDarkTheme(primary: Boolean = false) {
     setTag(R.id.ph_button_theme_role, if (primary) BUTTON_ROLE_PRIMARY else BUTTON_ROLE_SECONDARY)
+    refreshPhoneHubButtonTheme()
+}
+
+/**
+ * 文字按钮：**无底色、无描边**，只有强调色前景。
+ *
+ * 用于次要/低频操作。一个页面里按钮一多，每个都顶一块实心色块会非常臃肿
+ * （投屏页最典型：十几个按钮排下来像一堵墙）。改成「只有主操作实心，其余纯文字」后
+ * 视觉层次清楚、页面也轻。
+ *
+ * 和 applyDarkTheme 一样存角色 tag —— 这样设置页改主题色时它也会跟着刷新。
+ */
+fun Button.applyFlatStyle() {
+    setTag(R.id.ph_button_theme_role, BUTTON_ROLE_FLAT)
     refreshPhoneHubButtonTheme()
 }
 
@@ -30,6 +45,17 @@ fun Button.refreshPhoneHubButtonTheme() {
             themedColor(context, com.google.android.material.R.attr.colorSurfaceContainerHigh, 0xFF292D34.toInt()),
             themedColor(context, com.google.android.material.R.attr.colorOnSurface, 0xFFE2E2E9.toInt())
         )
+        // 文字按钮：底色透明 + 强调色文字。⚠️ 不能走 setPhoneHubColors ——
+        // 那个函数会给非黑前景补一圈 strokeWidth=1 的描边，文字按钮不需要描边。
+        BUTTON_ROLE_FLAT -> {
+            backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            val fg = themedColor(context, com.google.android.material.R.attr.colorPrimary, AppBackground.accent)
+            setTextColor(fg)
+            if (this is com.google.android.material.button.MaterialButton) {
+                strokeWidth = 0
+                iconTint = ColorStateList.valueOf(fg)
+            }
+        }
         BUTTON_ROLE_CUSTOM, BUTTON_ROLE_PALETTE -> Unit
         else -> Unit
     }

@@ -4468,15 +4468,18 @@ class MainActivity : AppCompatActivity() {
         v.findViewById<Button>(R.id.mirBtnConnect)?.setOnClickListener {
             connectMirrorPc(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull() ?: 5423)
         }
-        // 投屏页按钮统一走 applyDarkTheme（亮蓝底 + 黑字），
+        // 投屏页按钮配色统一走这里（角色 tag + 运行时刷新），
         // 否则它们会保持 MaterialButton 自绘样式，跟其它页面完全不是一个颜色。
-        v.findViewById<Button>(R.id.mirBtnConnect)?.applyDarkTheme(primary = true)
+        // ⚠️ 这里会**覆盖 XML 里的 style**，所以视觉分层以本段为准：
+        //    实心 = 唯一主操作「启动投屏」；其余全用文字按钮（无底色），
+        //    整页十几个实心色块叠起来太臃肿。
+        v.findViewById<Button>(R.id.mirBtnConnect)?.applyFlatStyle()
         v.findViewById<Button>(R.id.mirBtnStart)?.applyDarkTheme(primary = true)
-        v.findViewById<Button>(R.id.mirBtnAccessibility)?.applyDarkTheme()
-        v.findViewById<Button>(R.id.mirBtnClearCache)?.applyDarkTheme()
-        v.findViewById<Button>(R.id.mirBtnDisconnectAll)?.applyDarkTheme()
+        v.findViewById<Button>(R.id.mirBtnAccessibility)?.applyFlatStyle()
+        v.findViewById<Button>(R.id.mirBtnClearCache)?.applyFlatStyle()
+        v.findViewById<Button>(R.id.mirBtnDisconnectAll)?.applyFlatStyle()
         v.findViewById<Button>(R.id.btnFullscreen)?.applyDarkTheme()
-        v.findViewById<Button>(R.id.btnStopPcStream)?.applyDarkTheme()
+        v.findViewById<Button>(R.id.btnStopPcStream)?.applyFlatStyle()
         // 一个按钮当开关用（原来是"开始投屏/停止投屏"两个并排按钮）
         mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
         // 进页面先按实际状态校准一次文案（投屏可能还在跑，或刚从电脑端发起）
