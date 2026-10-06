@@ -73,6 +73,10 @@
 ## 四、真机 / 端口
 - 真机荣耀 9X Android10：`adb` 在 `android-sdk/platform-tools`，**daemon 每次 Bash 被回收** → connect 与后续同一条命令。**EMUI 吞 Logcat** → 只看落盘：手机 `PHlog.txt`、桌面 `~/PhoneHub/log_desktop.txt`。
 - 端口：**58627** 主(Flask) / **5423** 投屏 / **4598-4599** 电脑声音网页 / **5678** LiveMap / **1845** web_pcscreen。
+- **投屏目标地址只有一个来源：按当前连接方式自动推导**（`ConnectionManager.getPcHostForMirror()`）——
+  WiFi=局域网 IP、隧道=隧道根（服务拼 `<隧道根>/<端口>`）、ADB=`getCachedIp()` 缓存的局域网 IP。
+  **手机端不再有手填 IP/端口**（2026-10-06 删）；`PhoneHubMirrorService` 也只认 intent 传入的地址
+  （原来会被已保存的电脑列表盖掉，多 PC 扇出早已 CUT）。**别再加回手填地址或第二个"停止投屏"按钮。**
 - **隧道下每个服务端口都要「两处适配」**：①电脑端 handler 兼容 `/<端口>` 前缀；②手机端地址按当前通道推导（PAW → `<隧道根>/<端口>`、ADB → `127.0.0.1:<端口>`、WiFi → `<电脑IP>:<端口>`），别写死局域网 IP。
 - **Cloudflare 两端禁止自动获取公网地址，只能用户手填**。
 
