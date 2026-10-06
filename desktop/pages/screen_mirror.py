@@ -51,6 +51,24 @@ def _mirror_token():
 MIRROR_AUTH = {"Authorization": "Bearer " + _mirror_token()}
 
 
+def _flat(btn):
+    """把一个按钮降级成「文字按钮」：无底色、无描边，只留强调色前景（QSS 里的 `#flat`）。
+
+    本页按钮一度有十几个、全是实心色块，一屏叠下来非常臃肿。改成三级层次：
+        实心 = 本页唯一主操作（启动手机投屏）
+        文字 = 其余全部（服务开关、录制、窗口、遥控、推流）
+    只在 hover 时加下划线，既轻又仍然看得出可点。
+
+    ⚠️ 这里**不设高度**：本页按钮都放在 `FlowLayout` 里，而它 `_do_layout()` 直接按
+    `item.sizeHint()` 定位 —— 高度只认 sizeHint。而 QSS 的 `min-height` 会在 polish 时
+    覆写 `setMinimumHeight/setFixedHeight`（实测设 27 仍渲染 21），所以高度实际由
+    `ui/palette.py` 里 `QPushButton#flat` 的 padding 决定，改那里才有效。
+    """
+    btn.setObjectName("flat")
+    btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+    return btn
+
+
 class ScreenMirrorPage(QWidget):
     """投屏与反向控制：承载 cs_apps/Screen_mirroring 的 PC 端程序"""
 
@@ -117,15 +135,14 @@ class ScreenMirrorPage(QWidget):
         svc_layout.addWidget(self.svc_stat_label)
 
         svc_btn_flow = FlowLayout()
-        svc_btn_flow.setSpacing(10)
+        svc_btn_flow.setSpacing(6)
         # 一个按钮当开关用：默认"启动投屏服务"，运行中显示"停止投屏服务"
         # （原来是"启动/停止"两个按钮并排显示，状态看着乱）
-        self.btn_svc = PrimaryPushButton("启动投屏服务")
-        self.btn_live_window = PushButton("打开手机屏幕窗口")
-        self.btn_live_web = PushButton("浏览器打开 /live")
+        # 首次进本页会自动启动 5423，所以这里属于低频兜底操作 → 文字按钮。
+        self.btn_svc = _flat(PushButton("启动投屏服务"))
+        self.btn_live_window = _flat(PushButton("打开手机屏幕窗口"))
+        self.btn_live_web = _flat(PushButton("浏览器打开 /live"))
         for b in (self.btn_svc, self.btn_live_window, self.btn_live_web):
-            b.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            b.setMinimumHeight(33)
             svc_btn_flow.addWidget(b)
         svc_layout.addLayout(svc_btn_flow)
         layout.addWidget(svc_frame)
@@ -139,14 +156,16 @@ class ScreenMirrorPage(QWidget):
         run_layout.addWidget(SubtitleLabel("本次投屏"))
 
         run_btn_flow = FlowLayout()
-        run_btn_flow.setSpacing(10)
+        run_btn_flow.setSpacing(6)
+        # 本页唯一的主操作：保持实心强调色
         self.phone_to_pc_btn = PrimaryPushButton("启动手机投屏")
-        self.rec_btn = PushButton("● 开始录制")
-        self.btn_open_output = PushButton("打开录制目录")
+        self.rec_btn = _flat(PushButton("● 开始录制"))
+        self.btn_open_output = _flat(PushButton("打开录制目录"))
         for b in (self.phone_to_pc_btn, self.rec_btn, self.btn_open_output):
             b.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            b.setMinimumHeight(33)
-            run_btn_flow.addWidget(b)
+        run_btn_flow.addWidget(self.phone_to_pc_btn)
+        run_btn_flow.addWidget(self.rec_btn)
+        run_btn_flow.addWidget(self.btn_open_output)
         run_layout.addLayout(run_btn_flow)
 
         self.rec_status_label = BodyLabel("录制：未开始（默认不录制，点「开始录制」或窗口上的录制键）")
@@ -172,7 +191,7 @@ class ScreenMirrorPage(QWidget):
         self.vol_value_label = BodyLabel("7")
         self.vol_value_label.setFixedWidth(30)
         vol_row.addWidget(self.vol_value_label)
-        self.vol_mute_btn = PushButton("静音")
+        self.vol_mute_btn = _flat(PushButton("静音"))
         vol_row.addWidget(self.vol_mute_btn)
         self.mute_indicator = BodyLabel("未静音")
         self.mute_indicator.setObjectName("muteIndicator")
@@ -181,21 +200,19 @@ class ScreenMirrorPage(QWidget):
         control_layout.addLayout(vol_row)
 
         btn_flow = FlowLayout()
-        btn_flow.setSpacing(10)
-        self.btn_lock = PushButton("锁屏")
-        self.btn_back = PushButton("返回")
-        self.btn_home = PushButton("主屏")
-        self.btn_recents = PushButton("最近任务")
-        self.btn_notif_panel = PushButton("通知栏")
-        self.btn_control_center = PushButton("控制中心")
-        self.btn_phone_screenshot = PushButton("手机截图")
+        btn_flow.setSpacing(4)
+        self.btn_lock = _flat(PushButton("锁屏"))
+        self.btn_back = _flat(PushButton("返回"))
+        self.btn_home = _flat(PushButton("主屏"))
+        self.btn_recents = _flat(PushButton("最近任务"))
+        self.btn_notif_panel = _flat(PushButton("通知栏"))
+        self.btn_control_center = _flat(PushButton("控制中心"))
+        self.btn_phone_screenshot = _flat(PushButton("手机截图"))
         # 唤起：手机黑屏/锁屏时点亮到锁屏界面（等于按一下电源键），不是解锁
-        self.btn_wake = PushButton("唤起")
+        self.btn_wake = _flat(PushButton("唤起"))
         for b in (self.btn_lock, self.btn_back, self.btn_home, self.btn_recents,
                   self.btn_notif_panel, self.btn_control_center, self.btn_phone_screenshot,
                   self.btn_wake):
-            b.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            b.setMinimumHeight(33)
             btn_flow.addWidget(b)
         control_layout.addLayout(btn_flow)
         layout.addWidget(control_frame)
@@ -211,9 +228,10 @@ class ScreenMirrorPage(QWidget):
         self.pc_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         pc_row.addWidget(self.pc_label)
         pc_layout.addLayout(pc_row)
-        self.pc_stream_btn = PushButton("关闭电脑画面推流")
-        self.pc_stream_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # 文字按钮别拉满整行：那样 hover 下划线会横贯一整行，看着很怪
+        self.pc_stream_btn = _flat(PushButton("关闭电脑画面推流"))
         pc_row.addWidget(self.pc_stream_btn)
+        pc_row.addStretch()
         # 明确的推流状态文本：不用再去猜电脑端到底有没有在推流
         self.pc_stream_state_label = BodyLabel("电脑画面推流：未开启")
         self.pc_stream_state_label.setWordWrap(True)
@@ -221,10 +239,10 @@ class ScreenMirrorPage(QWidget):
         layout.addWidget(pc_frame)
 
         self.hint_label = BodyLabel(
-            "投屏链路：手机端「投屏」页点「开始投屏」（或本页点「手机投屏到电脑」）→ 手机把画面/内部声音推到本机 5423。\n"
-            "画面与反向控制都在「手机屏幕」窗口里：左键点击/拖拽，长按=返回，右键=两点滑动，方向键微调坐标偏移。\n"
-            "本页首次打开会自动启动 5423 服务；也可用浏览器看 http://127.0.0.1:5423/live 。"
+            "链路：点「启动手机投屏」（或手机端「投屏」页点「启动投屏」）→ 手机把画面与内部声音推到本机 5423。\n"
+            "画面与反向控制都在「手机屏幕」窗口里：左键点击/拖拽，长按=返回，右键=两点滑动，方向键微调偏移。"
         )
+        self.hint_label.setObjectName("dim")
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
         layout.addStretch()

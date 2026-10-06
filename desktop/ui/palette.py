@@ -463,8 +463,9 @@ QPushButton:checked {
 }
 QPushButton#danger { background: %(danger)s; color: %(danger_text)s; border-color: %(danger)s; }
 QPushButton#danger:hover { background: %(danger_hover)s; }
-QPushButton#flat { background: transparent; border: none; color: %(select)s; padding: 2px 4px; }
+QPushButton#flat { background: transparent; border: none; color: %(select)s; padding: 4px 7px; }
 QPushButton#flat:hover { text-decoration: underline; }
+QPushButton#flat:disabled { color: %(text_disabled)s; }
 QToolButton {
     background: transparent; border: 1px solid transparent;
     border-radius: %(r_sm)dpx; padding: 2px 4px;
