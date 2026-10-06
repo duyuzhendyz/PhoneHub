@@ -106,3 +106,9 @@ outputs/
 _phone_code_backup_20261001/
 _ui_backup_20261001/
 _apkx/  
+
+# 演示视频产物（mp4 25MB + 截图素材，本地重新渲染即可；脚本本身仍入库）
+demo_build/*.mp4
+demo_build/shots/
+demo_build/assets/
+demo_build/.edgeprofile/

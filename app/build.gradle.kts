@@ -74,6 +74,13 @@ android {
      * 内容哈希判断是否需要重跑。
      */
     tasks.withType<Test>().configureEach {
+        // DemoShotTest 不是回归测试，是**演示素材生成器**：它启动真实 Activity 并渲染
+        // 12 个页面成 PNG（给演示视频/文档配图用）。在这台 i5-4210U 上要跑好几分钟，
+        // 不该拖慢日常测试，所以默认排除。
+        // 需要重新生成素材时，把下面这行注释掉，再跑：
+        //   gradle :app:testDebugUnitTest --tests "com.phonehub.DemoShotTest"
+        filter { excludeTestsMatching("*DemoShotTest*") }
+
         inputs.files(
             "src/main/res/values/public.xml",
             "src/main/res/values/styles.xml",
@@ -175,12 +182,15 @@ dependencies {
     implementation("androidx.media:media:1.7.0")
 
     // ---- 测试依赖（方案 B）----
-    // ⚠️ 版本别乱升：Robolectric 4.12+ 对 AGP/compileSdk 有额外要求，
-    // 本项目是 AGP 8.5.2 + compileSdk 36 + JDK 17，4.11.1 是验证过的搭配。
-    // ⚠️ 这些依赖默认**不在**离线缓存里（~/.gradle 里没有 junit/robolectric），
-    //    所以第一次必须联网跑一次把它们拉下来，之后才能恢复 --offline。
+    // ⚠️ 4.16 是为了 **Windows 上的 NATIVE 图形模式** 升上来的：
+    //    4.11.1 带的 nativeruntime-dist-compat 只打包 linux/mac 的 native 库，
+    //    在 Windows 上开 @GraphicsMode(NATIVE) 会抛
+    //      "resource native/windows/x86_64/robolectric-nativeruntime.dll not found"；
+    //    单独覆盖该库到 1.0.19（有 windows dll）会因为 JNI 版本不匹配让测试进程
+    //    直接崩（exit 0xC0000409），必须整体升级 Robolectric。
+    // ⚠️ 这些依赖默认**不在**离线缓存里，第一次必须联网拉取，之后才能 --offline。
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.robolectric:robolectric:4.11.1")
+    testImplementation("org.robolectric:robolectric:4.16")
     testImplementation("androidx.test:core:1.5.0")
     testImplementation("androidx.test.ext:junit:1.1.5")
 }

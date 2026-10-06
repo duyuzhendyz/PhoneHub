@@ -1,0 +1,628 @@
+{
+ "01_dashboard": [
+  {
+   "text": "推送剪贴板",
+   "cls": "PushButton",
+   "x": 205,
+   "y": 517,
+   "w": 104,
+   "h": 23
+  },
+  {
+   "text": "发送文字",
+   "cls": "PushButton",
+   "x": 317,
+   "y": 517,
+   "w": 92,
+   "h": 23
+  },
+  {
+   "text": "打开接收文件夹",
+   "cls": "PrimaryPushButton",
+   "x": 417,
+   "y": 517,
+   "w": 128,
+   "h": 23
+  }
+ ],
+ "02_file_transfer": [
+  {
+   "text": "选择文件发送",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 73,
+   "w": 96,
+   "h": 23
+  },
+  {
+   "text": "暂停",
+   "cls": "PushButton",
+   "x": 315,
+   "y": 73,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "取消传输",
+   "cls": "PushButton",
+   "x": 373,
+   "y": 73,
+   "w": 73,
+   "h": 23
+  },
+  {
+   "text": "打开接收文件夹",
+   "cls": "PushButton",
+   "x": 456,
+   "y": 73,
+   "w": 108,
+   "h": 23
+  }
+ ],
+ "03_clipboard": [
+  {
+   "text": "立即同步剪贴板",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 74,
+   "w": 108,
+   "h": 23
+  },
+  {
+   "text": "推送收藏到手机",
+   "cls": "PushButton",
+   "x": 327,
+   "y": 74,
+   "w": 108,
+   "h": 23
+  },
+  {
+   "text": "清空历史",
+   "cls": "PushButton",
+   "x": 445,
+   "y": 74,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "搜索剪贴板历史...",
+   "cls": "LineEdit",
+   "x": 527,
+   "y": 73,
+   "w": 300,
+   "h": 25
+  },
+  {
+   "text": "复制到剪贴板",
+   "cls": "PushButton",
+   "x": 209,
+   "y": 488,
+   "w": 96,
+   "h": 23
+  },
+  {
+   "text": "★ 收藏当前",
+   "cls": "PushButton",
+   "x": 315,
+   "y": 488,
+   "w": 86,
+   "h": 23
+  },
+  {
+   "text": "仅显示收藏",
+   "cls": "CheckBox",
+   "x": 209,
+   "y": 595,
+   "w": 81,
+   "h": 17
+  }
+ ],
+ "04_text_share": [
+  {
+   "text": "留空则用时间戳命名",
+   "cls": "LineEdit",
+   "x": 290,
+   "y": 75,
+   "w": 1269,
+   "h": 25
+  },
+  {
+   "text": "发送文字",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 339,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "清空输入",
+   "cls": "PushButton",
+   "x": 291,
+   "y": 339,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "复制内容",
+   "cls": "PushButton",
+   "x": 209,
+   "y": 641,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "保存",
+   "cls": "PrimaryPushButton",
+   "x": 291,
+   "y": 641,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "搜索历史...",
+   "cls": "LineEdit",
+   "x": 1239,
+   "y": 710,
+   "w": 320,
+   "h": 25
+  }
+ ],
+ "05_screen_mirror": [
+  {
+   "text": "停止投屏服务",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 174,
+   "w": 96,
+   "h": 23
+  },
+  {
+   "text": "打开手机屏幕窗口",
+   "cls": "PushButton",
+   "x": 311,
+   "y": 174,
+   "w": 120,
+   "h": 23
+  },
+  {
+   "text": "浏览器打开 /live",
+   "cls": "PushButton",
+   "x": 437,
+   "y": 174,
+   "w": 112,
+   "h": 23
+  },
+  {
+   "text": "启动手机投屏",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 264,
+   "w": 96,
+   "h": 23
+  },
+  {
+   "text": "● 开始录制",
+   "cls": "PushButton",
+   "x": 311,
+   "y": 264,
+   "w": 84,
+   "h": 23
+  },
+  {
+   "text": "打开录制目录",
+   "cls": "PushButton",
+   "x": 401,
+   "y": 264,
+   "w": 96,
+   "h": 23
+  },
+  {
+   "text": "静音",
+   "cls": "PushButton",
+   "x": 487,
+   "y": 379,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "锁屏",
+   "cls": "PushButton",
+   "x": 209,
+   "y": 410,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "返回",
+   "cls": "PushButton",
+   "x": 263,
+   "y": 410,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "主屏",
+   "cls": "PushButton",
+   "x": 317,
+   "y": 410,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "最近任务",
+   "cls": "PushButton",
+   "x": 371,
+   "y": 410,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "通知栏",
+   "cls": "PushButton",
+   "x": 449,
+   "y": 410,
+   "w": 60,
+   "h": 23
+  },
+  {
+   "text": "控制中心",
+   "cls": "PushButton",
+   "x": 515,
+   "y": 410,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "手机截图",
+   "cls": "PushButton",
+   "x": 593,
+   "y": 410,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "唤起",
+   "cls": "PushButton",
+   "x": 671,
+   "y": 410,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "启动电脑画面推流",
+   "cls": "PushButton",
+   "x": 284,
+   "y": 473,
+   "w": 1275,
+   "h": 23
+  }
+ ],
+ "06_camera": [
+  {
+   "text": "启动电脑摄像头",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 101,
+   "w": 108,
+   "h": 23
+  },
+  {
+   "text": "查看手机摄像头",
+   "cls": "PushButton",
+   "x": 329,
+   "y": 101,
+   "w": 108,
+   "h": 23
+  },
+  {
+   "text": "切换手机镜头",
+   "cls": "PushButton",
+   "x": 449,
+   "y": 101,
+   "w": 96,
+   "h": 23
+  }
+ ],
+ "07_notifications": [
+  {
+   "text": "刷新活动通知",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 67,
+   "w": 96,
+   "h": 23
+  },
+  {
+   "text": "黑名单设置",
+   "cls": "PushButton",
+   "x": 315,
+   "y": 67,
+   "w": 84,
+   "h": 23
+  },
+  {
+   "text": "清空历史",
+   "cls": "PushButton",
+   "x": 409,
+   "y": 67,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "搜索通知...",
+   "cls": "LineEdit",
+   "x": 1239,
+   "y": 66,
+   "w": 320,
+   "h": 25
+  }
+ ],
+ "08_location_map": [
+  {
+   "text": "在浏览器中打开",
+   "cls": "PushButton",
+   "x": 1476,
+   "y": 8,
+   "w": 108,
+   "h": 30
+  }
+ ],
+ "09_file_manager": [
+  {
+   "text": "上级",
+   "cls": "PushButton",
+   "x": 202,
+   "y": 104,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "/storage/emulated/0/",
+   "cls": "LineEdit",
+   "x": 256,
+   "y": 103,
+   "w": 1202,
+   "h": 25
+  },
+  {
+   "text": "前往",
+   "cls": "PrimaryPushButton",
+   "x": 1464,
+   "y": 104,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "刷新",
+   "cls": "PushButton",
+   "x": 1518,
+   "y": 104,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "新建文件夹",
+   "cls": "PushButton",
+   "x": 202,
+   "y": 164,
+   "w": 84,
+   "h": 23
+  },
+  {
+   "text": "上传文件",
+   "cls": "PrimaryPushButton",
+   "x": 292,
+   "y": 164,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "下载选中",
+   "cls": "PushButton",
+   "x": 370,
+   "y": 164,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "删除选中",
+   "cls": "PushButton",
+   "x": 448,
+   "y": 164,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "重命名",
+   "cls": "PushButton",
+   "x": 526,
+   "y": 164,
+   "w": 60,
+   "h": 23
+  }
+ ],
+ "10_apk_install": [
+  {
+   "text": "取消",
+   "cls": "PushButton",
+   "x": 202,
+   "y": 234,
+   "w": 48,
+   "h": 23
+  }
+ ],
+ "11_app_manager": [
+  {
+   "text": "加载应用列表",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 107,
+   "w": 96,
+   "h": 23
+  },
+  {
+   "text": "卸载(含备份)",
+   "cls": "PushButton",
+   "x": 315,
+   "y": 107,
+   "w": 92,
+   "h": 23
+  },
+  {
+   "text": "清除数据",
+   "cls": "PushButton",
+   "x": 417,
+   "y": 107,
+   "w": 72,
+   "h": 23
+  },
+  {
+   "text": "导出APK",
+   "cls": "PushButton",
+   "x": 499,
+   "y": 107,
+   "w": 71,
+   "h": 23
+  },
+  {
+   "text": "搜索应用名/包名...",
+   "cls": "LineEdit",
+   "x": 1259,
+   "y": 106,
+   "w": 300,
+   "h": 25
+  }
+ ],
+ "12_push_web": [
+  {
+   "text": "处理 (URL→Edge打开 / 文字→搜索)",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 207,
+   "w": 226,
+   "h": 23
+  },
+  {
+   "text": "复制",
+   "cls": "PushButton",
+   "x": 445,
+   "y": 207,
+   "w": 48,
+   "h": 23
+  },
+  {
+   "text": "输入URL或文字...",
+   "cls": "LineEdit",
+   "x": 209,
+   "y": 305,
+   "w": 1350,
+   "h": 25
+  },
+  {
+   "text": "推送到手机",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 340,
+   "w": 84,
+   "h": 23
+  }
+ ],
+ "13_settings": [
+  {
+   "text": "ttk 深色（本机实测）",
+   "cls": "ComboBox",
+   "x": 267,
+   "y": 170,
+   "w": 260,
+   "h": 25
+  },
+  {
+   "text": "58627",
+   "cls": "LineEdit",
+   "x": 272,
+   "y": 301,
+   "w": 636,
+   "h": 25
+  },
+  {
+   "text": "541881452418845",
+   "cls": "LineEdit",
+   "x": 272,
+   "y": 338,
+   "w": 636,
+   "h": 25
+  },
+  {
+   "text": "开机自动启动",
+   "cls": "CheckBox",
+   "x": 209,
+   "y": 375,
+   "w": 1335,
+   "h": 17
+  },
+  {
+   "text": "保存连接设置",
+   "cls": "PrimaryPushButton",
+   "x": 209,
+   "y": 404,
+   "w": 1335,
+   "h": 23
+  },
+  {
+   "text": "https://xxx.trycloudflare.com",
+   "cls": "LineEdit",
+   "x": 270,
+   "y": 597,
+   "w": 1274,
+   "h": 25
+  },
+  {
+   "text": "复制公网地址",
+   "cls": "PushButton",
+   "x": 209,
+   "y": 659,
+   "w": 1335,
+   "h": 23
+  },
+  {
+   "text": "永不休眠 (发送到手机)",
+   "cls": "CheckBox",
+   "x": 209,
+   "y": 759,
+   "w": 1335,
+   "h": 17
+  },
+  {
+   "text": "自动同步剪贴板",
+   "cls": "CheckBox",
+   "x": 209,
+   "y": 882,
+   "w": 1335,
+   "h": 17
+  },
+  {
+   "text": "500",
+   "cls": "LineEdit",
+   "x": 296,
+   "y": 911,
+   "w": 120,
+   "h": 25
+  },
+  {
+   "text": "选择文件夹",
+   "cls": "PushButton",
+   "x": 209,
+   "y": 1042,
+   "w": 1335,
+   "h": 23
+  },
+  {
+   "text": "接收完成后打开文件夹",
+   "cls": "CheckBox",
+   "x": 209,
+   "y": 1077,
+   "w": 1335,
+   "h": 17
+  }
+ ]
+}
