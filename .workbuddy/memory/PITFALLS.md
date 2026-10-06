@@ -332,3 +332,37 @@ print(r.tk.call('font', 'actual', 'TkDefaultFont'))   # → Microsoft YaHei UI 9
   好处：① 只吞这一次；② 将来要换掉这个依赖只改这一个文件。
 - ⚠️ 记得 `grep` 一遍**函数内的局部 import**（这次就在 `main_window.py` 里发现一处
   `from qfluentwidgets import InfoBar` 藏在函数体里，差点漏掉）。
+
+## S. 投屏反控：绿圈落点偏移 & 切换输入法的权限边界（2026-10-06）
+
+### S1. ⚠️ 悬浮窗标记的坐标系 ≠ 屏幕坐标系
+`showTapMarker`（`phonemirrorservice.kt`）用
+`TYPE_APPLICATION_OVERLAY` + `gravity=TOP|START` + `lp.x/lp.y` 画绿圈。
+
+**默认情况下这种悬浮窗被系统栏内缩**（状态栏/导航栏），所以 `(0,0)` 不是屏幕左上角 ——
+绿圈会比真实注入点**低一个状态栏的高度**（1080 宽机型上约 70~80 px，正好是"有点偏移"）。
+
+修法：给 LayoutParams 加
+`FLAG_LAYOUT_IN_SCREEN or FLAG_LAYOUT_NO_LIMITS`。
+
+**排查这类问题的关键判断**：`dispatchGesture` 走的是 `getRealMetrics()` 的真实屏幕坐标，
+和悬浮窗坐标系是两套。所以先分清「是点错了」还是「只是标记画错了」：
+- 看**实际有没有点中目标控件** → 判断注入点对不对
+- 看**绿圈** → 只能判断悬浮窗坐标系对不对
+
+⚠️ 别用窗口的方向键校准（`off_x/off_y`）去凑 —— 它同时加到「绿圈」和「注入点」上
+（两者共用同一组坐标），**永远无法把绿圈和注入点对齐**。它只能修真实的系统性偏移。
+
+### S2. ⚠️ 切换输入法需要 `WRITE_SECURE_SETTINGS`
+普通应用**改不了**手机当前输入法（`InputMethodManager.setInputMethod` 会被权限挡掉）。
+能做的只有两条：
+1. **adb**：`ime enable <id>` + `ime set <id>`（电脑端做，全自动）；
+2. **系统选择器**：`showInputMethodPicker()`，用户自己点。
+
+**例外（有用）**：`InputMethodService.switchToNextInputMethod(false)` ——
+**当前活动输入法自己**有权切走。所以 PhoneHub 输入法在生效时能切回默认
+（`PhoneHubIME.switchBack()`），不需要 adb。
+
+→ 于是"来回切"的设计是：adb 可用就全自动（先 `settings get secure
+default_input_method` 判断当前是哪个再决定切哪边）；adb 不通时只能
+「切回」这一半自动、"切过去"那半弹选择器。
