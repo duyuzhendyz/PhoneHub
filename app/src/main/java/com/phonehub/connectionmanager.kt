@@ -1819,9 +1819,13 @@ object ConnectionManager {
                 PhoneHubAccessibilityService.instance?.performWake()
             }
             "ime_switch" -> {
-                // 电脑端 adb 静默切换输入法失败时的兜底：弹出系统输入法选择器，
-                // 用户点一下「PhoneHub 输入法」即可。showInputMethodPicker 需要主线程。
+                // 电脑端「切换输入法」按钮的**兜底路径**（adb 不可用时才走这里）。
+                // 能做的有限，因为切换输入法需要 WRITE_SECURE_SETTINGS，普通应用没有：
+                //   · 当前就是 PhoneHub 输入法 → 它作为活动输入法有权限切走，直接切回默认；
+                //   · 否则切不过去 → 弹系统输入法选择器，用户点一下。
+                // （adb 可用时电脑端会自己 `ime set`，走的是全自动那条路。）
                 Handler(Looper.getMainLooper()).post {
+                    if (PhoneHubIME.switchBack()) return@post
                     try {
                         val imm = context?.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                         imm?.showInputMethodPicker()

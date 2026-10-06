@@ -41,6 +41,9 @@ except Exception:
 HERE = os.path.dirname(os.path.abspath(__file__))
 CALIB_PATH = os.path.join(HERE, "calib.json")   # 注入偏移校准（相对工程，可移植）
 
+# PhoneHub 输入法的组件名（adb `ime` 命令用这个 id）
+PHONE_IME_ID = "com.phonehub/.PhoneHubIME"
+
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(
     os.environ.get("PHONEHUB_MIRROR_PORT", "5423"))
 BASE = "http://127.0.0.1:%d" % PORT
@@ -466,6 +469,9 @@ class LiveWindow:
         self._toast = ("", 0.0)    # (文本, 到期时间)：临时提示，避免被状态栏刷新冲掉
 
         # 注入偏移校准：绿圈落点不对时用方向键微调（手机像素），Home 归零
+        # ⚠️ 它同时加到「绿圈位置」和「实际注入点」上（两者用的是同一组坐标），
+        # 所以只能修**真实的系统性偏移**；如果只是绿圈看着偏、点的位置其实是对的，
+        # 那是悬浮窗坐标系的问题（已修：加了 FLAG_LAYOUT_IN_SCREEN），别用这里去凑。
         self.off_x = 0
         self.off_y = 0
         try:
@@ -746,10 +752,9 @@ class LiveWindow:
             _b.pack(side="top", fill="x", padx=10, pady=2)
             self._quick_buttons[_cmd] = _b
 
-        # 切换手机输入法到 PhoneHub 输入法（电脑打字用）：先试 adb 静默切换，
-        # 不通则让手机弹系统选择器（用户点一下）。见 switch_phone_ime。
+        # 切换手机输入法：**来回切** —— 再点一次切回默认输入法（见 switch_phone_ime）。
         self.ime_btn = tk.Button(
-            win, text="⌨ 切换输入法（电脑打字）", command=self.switch_phone_ime,
+            win, text="⌨ 切换输入法（默认 ⇄ PhoneHub）", command=self.switch_phone_ime,
             bg="#2196f3", fg="white", activebackground="#1976d2",
             activeforeground="white", relief="flat",
             font=("Microsoft YaHei UI", 9), pady=3)
@@ -863,19 +868,22 @@ class LiveWindow:
             self._show_toast("窗口已置顶", 1.5)
 
     def switch_phone_ime(self):
-        """尝试把手机的输入法切到 PhoneHub 输入法（打字用）。
+        """切换手机输入法 —— **来回切**：当前是 PhoneHub 输入法就切回默认，否则切过去。
 
         两级策略：
-        1. 电脑端 adb 直发 ime enable/set —— 全自动，但要求 adb 能连上手机
-           （无线调试开着；WiFi 投屏时通常也能连）；
-        2. adb 不通 → 发 ime_switch 指令让手机端弹系统输入法选择器，
-           用户点一下「PhoneHub 输入法」即可（半自动，任何通道都有效）。
+        1. **adb 可用 → 全自动**。先 `settings get secure default_input_method` 看当前是哪个，
+           再决定 `ime set` 切过去还是切回来；PhoneHub 输入法没启用过就先 `ime enable`。
+        2. **adb 不通 → 半自动**。发 `ime_switch` 让手机弹系统输入法选择器，用户点一下。
+
+        ⚠️ 为什么"来回切"必须在电脑端做：**切换输入法要 WRITE_SECURE_SETTINGS**，
+        普通应用拿不到（`InputMethodManager.setInputMethod` 会被权限挡掉），
+        只有系统选择器或 adb 能改。所以 adb 是唯一能一键来回切的路子 ——
+        手机端那条路只能弹选择器，用户自己挑。
         """
         def _try():
             adb = os.path.join(
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                 "android-sdk", "platform-tools", "adb.exe")
-            ok = False
             if os.path.exists(adb):
                 try:
                     # 已有连接的设备就直接用；没有再尝试无线连接
@@ -884,21 +892,37 @@ class LiveWindow:
                     if "device" not in out.replace("offline", "").replace("unauthorized", ""):
                         subprocess.run([adb, "connect", "192.168.3.60:5555"],
                                        capture_output=True, text=True, timeout=6)
-                    ime = "com.phonehub/.PhoneHubIME"
-                    r1 = subprocess.run([adb, "shell", "ime", "enable", ime],
-                                        capture_output=True, text=True, timeout=6)
-                    r2 = subprocess.run([adb, "shell", "ime", "set", ime],
-                                        capture_output=True, text=True, timeout=6)
-                    ok = (r1.returncode == 0 and r2.returncode == 0
-                          and "Error" not in (r2.stdout + r2.stderr))
+
+                    def _sh(*args):
+                        r = subprocess.run([adb, "shell"] + list(args),
+                                           capture_output=True, text=True, timeout=6)
+                        return (r.stdout or "").strip()
+
+                    cur = _sh("settings", "get", "secure", "default_input_method")
+                    if cur == PHONE_IME_ID:
+                        # 当前就是 PhoneHub 输入法 → 切回别的已启用输入法
+                        others = [x.strip() for x in _sh("ime", "list", "-s").splitlines()
+                                  if x.strip() and x.strip() != PHONE_IME_ID]
+                        if not others:
+                            self.root.after(0, lambda: self._show_toast(
+                                "手机上没有别的输入法可切回", 3.0))
+                            return
+                        _sh("ime", "set", others[0])
+                        self.root.after(0, lambda n=others[0]: self._show_toast(
+                            "已切回默认输入法（%s）" % n, 2.5))
+                        return
+                    # 当前不是 → 切到 PhoneHub 输入法（没启用过就先启用）
+                    _sh("ime", "enable", PHONE_IME_ID)
+                    _sh("ime", "set", PHONE_IME_ID)
+                    self.root.after(0, lambda: self._show_toast(
+                        "已切到 PhoneHub 输入法（电脑打字）", 2.5))
+                    return
                 except Exception:
-                    ok = False
-            if ok:
-                self.root.after(0, lambda: self._show_toast("已切换手机输入法（adb）", 2.5))
-                return
+                    pass      # adb 这条路不通，落到下面的选择器兜底
             # adb 不通 → 让手机自己弹选择器
             if self._main_cmd("ime_switch"):
-                self.root.after(0, lambda: self._show_toast("adb 不可用，已在手机弹出选择器，请点「PhoneHub 输入法」", 4.0))
+                self.root.after(0, lambda: self._show_toast(
+                    "adb 不可用，已在手机弹出选择器，请点「PhoneHub 输入法」", 4.0))
             else:
                 self.root.after(0, lambda: self._show_toast("发送失败（桌面端未运行？）", 2.5))
         threading.Thread(target=_try, daemon=True).start()

@@ -57,6 +57,26 @@ class PhoneHubIME : InputMethodService() {
         )
 
         /**
+         * 切回另一个输入法（电脑端「切换输入法」按钮的兜底路径用）。
+         *
+         * 关键点：**切换输入法本来需要 WRITE_SECURE_SETTINGS**，普通应用拿不到，
+         * 所以手机端没法随便切。但 PhoneHubIME 作为**当前活动输入法**是有这个权限的
+         * （switchToNextInputMethod 就是给 IME 自己用的）——
+         * 于是"从 PhoneHub 输入法切回默认"这条路在手机端也能走通，不必依赖 adb。
+         *
+         * @return true = 已经切走；false = 当前不是 PhoneHubIME（调用方应改为弹系统选择器）
+         */
+        fun switchBack(): Boolean {
+            val svc = instance ?: return false
+            return try {
+                svc.switchToNextInputMethod(false)
+            } catch (e: Exception) {
+                Log.w(TAG, "switchToNextInputMethod 失败", e)
+                false
+            }
+        }
+
+        /**
          * 电脑发来一段文字 → commitText 提交进当前输入框。
          * @return true = 已通过输入法提交；false = IME 未绑定（调用方回退无障碍路径）
          */

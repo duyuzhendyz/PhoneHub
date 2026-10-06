@@ -1386,6 +1386,14 @@ class PhoneHubMirrorService : Service() {
                     android.graphics.PixelFormat.TRANSLUCENT
                 )
                 lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                // ⚠️ 必须加这两个 flag，否则 (x, y) 的原点不是屏幕左上角：
+                // TYPE_APPLICATION_OVERLAY 默认被系统栏内缩（状态栏/导航栏），
+                // 于是绿圈会比真实注入点**低一个状态栏的高度** —— 看起来就是"点击位置有偏移"，
+                // 但实际 dispatchGesture 用的是真实屏幕坐标、点的位置是对的。
+                // 加上之后绿圈和注入点才在同一个坐标系里，能直接对照。
+                lp.flags = lp.flags or
+                    android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                 lp.x = (x - size / 2).toInt().coerceAtLeast(0)
                 lp.y = (y - size / 2).toInt().coerceAtLeast(0)
                 wm.addView(v, lp)
