@@ -163,10 +163,12 @@ PhoneHub/
 │   ├── web_pcscreen.py           # 独立网页程序：电脑画面推给手机浏览器(1845)
 │   ├── wasapi_loopback.py        # 电脑声音采集（WASAPI 回环）
 │   ├── styles.py                 # 主题入口：set_theme() / _c() 取色 / Windows 深色标题栏
-│   ├── ui/                       # 主题层：原生 Qt 控件 + 全局 QSS（11 套主题）
+│   ├── ui/                       # 主题层：原生 Qt 控件 + 全局 QSS（软件只提供 2 套主题）
 │   │   ├── palette.py            # 调色板注册表 + is_dark()（明暗判定唯一入口）
-│   │   ├── designs.py            # 9 套现代风格配色数据
+│   │   ├── designs.py            # 9 套现代风格配色数据（仅供 ui_showcase 预览，不进软件）
 │   │   └── ...                   # window_shell / widgets / transitions / icons
+│   ├── ui_showcase.py            # 独立工具：9 套现代风格并排预览（非软件功能）
+│   ├── theme_demo.py             # 独立工具：ttk 浅色/深色对照预览
 │   ├── pages/                    # 13 个导航页面（+ remote_control / receive_popup）
 │   │   ├── dashboard.py          # 仪表盘
 │   │   ├── file_transfer.py      # 文件传输
@@ -247,8 +249,10 @@ PhoneHub/
   **本机没有硬件虚拟化（无 VT-x），官方 AVD / 雷电 / 夜神等模拟器都起不来**，测试只能走纯 JVM。
 - 代码注释和 UI 字符串使用中文
 - 桌面端数据持久化使用 JSON 文件，存储在 `~/PhoneHub/data/`
-- 桌面端主题层在 `desktop/ui/`，共 **11 套**（`ttk-light`/`ttk-dark` + `win11`/`macos`/`m3`/`shadcn`/`github`/`vscode`/`nord`/`linear`/`aero`）。
+- 桌面端主题层在 `desktop/ui/`，软件里**只有 2 套**：`ttk-light`（本机实测浅色）/ `ttk-dark`（同形状换配色）。
   ⚠️ 判断当前是深色还是浅色**只能调 `ui/palette.py` 的 `is_dark()`**，别去比对主题名。
+- 另有 9 套现代风格（win11/macos/m3/shadcn/github/vscode/nord/linear/aero）的配色数据留在
+  `desktop/ui/designs.py`，**已从软件主题里摘掉**，只供 `desktop/ui_showcase.py` 并排预览参考。
 - Python 代码遵循 `snake_case` 命名，Kotlin 代码遵循 `PascalCase`/`camelCase` 命名
 
 开发规范见 [AGENTS.md](AGENTS.md)，历史改动见 [HISTORY.md](HISTORY.md)，

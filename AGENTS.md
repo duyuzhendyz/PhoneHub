@@ -99,7 +99,7 @@ No linting or formatting tools are configured (no `.editorconfig`, `ruff`, `blac
 - **Comments/docstrings:** Written in Chinese (中文). Follow this convention. Module-level docstrings use the `"""..."""` format.
 - **Encoding:** UTF-8 throughout. Entry point uses `.pyw` extension (windowless), but `main.py` is the actual runner.
 - **Data persistence:** JSON files in `~/PhoneHub/data/` (settings, theme).
-- **UI styling:** Colors via `_c()` from `styles.py` (which reads `ui/palette.py`). There are **11 themes** — `ttk-light`, `ttk-dark`, plus `win11`, `macos`, `m3`, `shadcn`, `github`, `vscode`, `nord`, `linear`, `aero` (data in `ui/designs.py`); switch with `styles.set_theme(name)`.
+- **UI styling:** Colors via `_c()` from `styles.py` (which reads `ui/palette.py`). The app ships **2 themes** — `ttk-light` and `ttk-dark` (real-machine ttk measurements); switch with `styles.set_theme(name)` or `palette.set_palette(name)`. The other 9 modern styles live in `ui/designs.py` but are **no longer registered in `palette.THEMES`** — they are exposed only as `palette.SHOWCASE` for the standalone `ui_showcase.py` preview tool, and never appear in the settings dropdown.
 - **⚠️ Light/dark detection has exactly one entry point:** `ui.palette.is_dark(pal=None)` (compares the `window` background luma against 140). **Never write `current_name() == 'dark'` or `'light' in get_theme()`** — the real keys are `ttk-light`/`ttk-dark`, so those checks are silently always false and cause white-on-dark title bars. Offscreen self-check: `desktop/ui/_smoke_titlebar.py`.
 
 ### Kotlin Android (`app/src/main/java/com/phonehub/`)
@@ -140,8 +140,10 @@ API endpoints: `/api/poll`, file upload/download, clipboard sync, remote command
 | `main_window.py` | `MainWindow(PhoneHubWindow)` — navigation, **13 pages**, status bar |
 | `connection_manager.py` | Flask server (58627), channel mgmt, file/clipboard/screen operations, `log()` utility |
 | `styles.py` | `set_theme()` / `get_theme()`, color constants `_c()`, Windows dark title bar |
-| `ui/palette.py` | Theme registry (11 themes) + `is_dark()` — the **only** light/dark check |
-| `ui/designs.py` | Color data for the 9 modern styles |
+| `ui/palette.py` | Theme registry (**2 themes**) + `is_dark()` — the **only** light/dark check. Also exposes `SHOWCASE` / `SHOWCASE_LABELS` / `SHOWCASE_ORDER` for the preview tool |
+| `ui/designs.py` | Color data for the 9 modern styles — **preview only**, not in `THEMES` |
+| `ui_showcase.py` | Standalone tool: shows the 9 modern styles side by side (not a product feature) |
+| `theme_demo.py` | Standalone tool: ttk light vs dark side by side |
 | `ui/compat.py` | Native-Qt replacements exported under qfluentwidgets' names |
 | `ui/window_shell.py` | `PhoneHubWindow` — replaces qfluentwidgets' `FluentWindow`, uses the native title bar |
 | `web_pcscreen.py` | Standalone web app: streams the PC screen to the phone browser (1845) |
