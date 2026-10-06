@@ -7,7 +7,10 @@
   · `desktop/live_window.py`   「手机屏幕」窗口（tkinter）：画面、声音、录制开关、
     两点滑动、方向键校准都在它里面（与参考工程一致，服务开始录制时自动拉起）
 
-本页只负责四件事：启停这个服务、打开窗口/`/live` 网页、显示 `/status`、控制录制。
+本页只负责三件事：**自动**保证这个服务在跑、打开「手机屏幕」窗口、显示 `/status` 与录制控制。
+（2026-10-06 精简：删掉了「启动/停止投屏服务」——服务本来就会自动拉起，单给它一个开关
+  等于多一个和「停止手机投屏」看着一样的"停止"；「浏览器打开 /live」也并进了窗口按钮，
+  窗口起不来时自动退回浏览器。）
 其余保留原有与投屏引擎无关的能力：手机遥控（锁屏/返回/主屏/最近/通知栏/控制中心）、
 音量与静音、手机截图、「推流电脑画面到手机」。
 （「电脑声音传到手机」已移到手机端媒体控制里自行开关，本页不再提供该按钮。）
@@ -74,7 +77,6 @@ class ScreenMirrorPage(QWidget):
 
     # 后台线程 → UI 线程
     _svc_result = pyqtSignal(bool, str)      # 启动服务结果
-    _svc_stop_result = pyqtSignal(str)       # 停止服务结果
     _status_result = pyqtSignal(dict)        # /status 结果（空 dict 表示没拿到）
     _record_result = pyqtSignal(bool, str)   # (是否成功, 说明)
 
@@ -136,14 +138,13 @@ class ScreenMirrorPage(QWidget):
 
         svc_btn_flow = FlowLayout()
         svc_btn_flow.setSpacing(6)
-        # 一个按钮当开关用：默认"启动投屏服务"，运行中显示"停止投屏服务"
-        # （原来是"启动/停止"两个按钮并排显示，状态看着乱）
-        # 首次进本页会自动启动 5423，所以这里属于低频兜底操作 → 文字按钮。
-        self.btn_svc = _flat(PushButton("启动投屏服务"))
+        # ⚠️ 这里原来还有「启动/停止投屏服务」和「浏览器打开 /live」两个按钮，2026-10-06 精简掉了：
+        #   · 服务：5423 是进页面/发起投屏时自动拉起的（_ensure_service），
+        #     单给它一个开关等于多一个和「停止手机投屏」看着一样的"停止"。
+        #   · /live：和「打开手机屏幕窗口」是同一件事的两个入口，
+        #     已合并 —— 窗口打不开时 _open_live_window() 会自动退回浏览器。
         self.btn_live_window = _flat(PushButton("打开手机屏幕窗口"))
-        self.btn_live_web = _flat(PushButton("浏览器打开 /live"))
-        for b in (self.btn_svc, self.btn_live_window, self.btn_live_web):
-            svc_btn_flow.addWidget(b)
+        svc_btn_flow.addWidget(self.btn_live_window)
         svc_layout.addLayout(svc_btn_flow)
         layout.addWidget(svc_frame)
 
@@ -250,9 +251,7 @@ class ScreenMirrorPage(QWidget):
     # ==================== 信号 ====================
 
     def _connect_signals(self):
-        self.btn_svc.clicked.connect(self._toggle_service)
         self.btn_live_window.clicked.connect(self._open_live_window)
-        self.btn_live_web.clicked.connect(self._open_live_web)
         self.phone_to_pc_btn.clicked.connect(self._toggle_phone_mirror)
         self.rec_btn.clicked.connect(self._toggle_record)
         self.btn_open_output.clicked.connect(self._open_output_dir)
@@ -290,7 +289,6 @@ class ScreenMirrorPage(QWidget):
 
         # 后台线程回调
         self._svc_result.connect(self._on_svc_result)
-        self._svc_stop_result.connect(self._on_svc_stopped)
         self._status_result.connect(self._on_status)
         self._record_result.connect(self._on_record_result)
 
@@ -316,21 +314,6 @@ class ScreenMirrorPage(QWidget):
     def _port(self):
         return getattr(self._svc_module, "PORT", DEFAULT_MIRROR_PORT)
 
-    def _toggle_service(self):
-        """投屏服务开关：没起就起，起着就停（文案永远跟着实际状态走）。"""
-        if self._svc_ok:
-            self._stop_service()
-        else:
-            self._ensure_service()
-        self._refresh_svc_button()
-
-    def _refresh_svc_button(self):
-        """开关按钮文案 = 下一步动作（默认"启动…"，运行中"停止…"）。"""
-        try:
-            self.btn_svc.setText("停止投屏服务" if self._svc_ok else "启动投屏服务")
-        except Exception:
-            pass
-
     def _sync_toggle_labels(self):
         """把开关型按钮的文案同步成**实际状态**。
 
@@ -338,7 +321,6 @@ class ScreenMirrorPage(QWidget):
         手机端也能发起"电脑画面推流"。只靠点击时改文案会与实际脱节
         （手机开了推流，电脑这边还写着"启动…"）。所以每秒刷状态时一起校准。
         """
-        self._refresh_svc_button()
         try:
             self.pc_stream_btn.setText(
                 "关闭电脑画面推流" if self.manager._pc_stream_running else "启动电脑画面推流")
@@ -393,54 +375,35 @@ class ScreenMirrorPage(QWidget):
             InfoBar.error("投屏服务启动失败",
                           f"{msg}\n若 5423 被占用，可在启动前设置环境变量 PHONEHUB_MIRROR_PORT 换端口。",
                           parent=self, duration=6000, position=InfoBarPosition.TOP)
-        self._refresh_svc_button()
-
-    def _stop_service(self):
-        if self._svc_module is None:
-            self._svc_ok = False
-            self.svc_state_label.setText("服务状态：未启动")
-            self._refresh_svc_button()
-            return
-
-        def work():
-            try:
-                self._svc_module.stop_server()
-                msg = "已停止"
-            except Exception as e:
-                msg = f"停止出错: {e}"
-            self._svc_stop_result.emit(msg)
-
-        self.svc_state_label.setText("服务状态：停止中…")
-        threading.Thread(target=work, daemon=True, name="mirror-svc-stop").start()
-
-    def _on_svc_stopped(self, msg):
-        self._svc_ok = False
-        self._recording = False
-        self.rec_btn.setText("● 开始录制")
-        self.svc_state_label.setText(f"服务状态：未启动（{msg}）")
-        self.svc_stat_label.setText("等待画面…")
-        self._refresh_svc_button()
 
     def _open_live_window(self):
-        """打开参考工程那个「手机屏幕」窗口（tkinter，独立进程）"""
+        """打开参考工程那个「手机屏幕」窗口（tkinter，独立进程）。
+
+        2026-10-06：合并了原来的「浏览器打开 /live」按钮 —— 窗口起不来就自动退回浏览器，
+        界面上只留一个"看画面"的入口。
+        """
+        # 服务没起就顺手拉起来（原来这里只是提示"先点启动投屏服务"，而那个按钮已经删了）
+        if self._svc_module is None or not self._svc_ok:
+            self._ensure_service()
+            InfoBar.info("投屏服务启动中", "稍等一秒再点一次「打开手机屏幕窗口」。",
+                         parent=self, duration=3000, position=InfoBarPosition.TOP)
+            return
         try:
-            if self._svc_module is None:
-                InfoBar.warning("服务未启动", "先点「启动投屏服务」，再打开窗口。",
-                                parent=self, duration=3000, position=InfoBarPosition.TOP)
-                return
             self._svc_module.open_live_window()
             self._live_window_opened = True
             self._live_suppressed = False      # 手动打开 = 解除"用户关过窗"抑制
         except Exception as e:
-            dark_msg_box(self, QMessageBox.Warning, "打开失败", f"打开手机屏幕窗口出错: {e}")
-
-    def _open_live_web(self):
-        try:
-            # 带上令牌：5423 已加鉴权。首次用它打开会种下同源 Cookie，
-            # 之后页面内部的 /stream、/audio_stream、/output 子请求自动带凭据。
-            webbrowser.open(f"http://127.0.0.1:{self._port}/live?token={_mirror_token()}")
-        except Exception as e:
-            dark_msg_box(self, QMessageBox.Warning, "打开失败", f"打开浏览器失败: {e}")
+            # 窗口起不来（缺 tkinter / 进程异常）→ 退回浏览器 /live
+            try:
+                # 带上令牌：5423 已加鉴权。首次用它打开会种下同源 Cookie，
+                # 之后页面内部的 /stream、/audio_stream、/output 子请求自动带凭据。
+                webbrowser.open(f"http://127.0.0.1:{self._port}/live?token={_mirror_token()}")
+                InfoBar.warning("已改用浏览器打开",
+                                f"手机屏幕窗口打开失败（{e}），已改用浏览器 /live。",
+                                parent=self, duration=5000, position=InfoBarPosition.TOP)
+            except Exception as e2:
+                dark_msg_box(self, QMessageBox.Warning, "打开失败",
+                             f"手机屏幕窗口和浏览器都没能打开:\n{e}\n{e2}")
 
     def _open_output_dir(self):
         out_dir = getattr(self._svc_module, "OUTPUT_DIR", "")
