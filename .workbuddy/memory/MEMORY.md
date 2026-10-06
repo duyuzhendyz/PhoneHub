@@ -72,6 +72,11 @@
 
 ## 四、真机 / 端口
 - 真机荣耀 9X Android10：`adb` 在 `android-sdk/platform-tools`，**daemon 每次 Bash 被回收** → connect 与后续同一条命令。**EMUI 吞 Logcat** → 只看落盘：手机 `PHlog.txt`、桌面 `~/PhoneHub/log_desktop.txt`。
+- ⚠️ **`adb pull` 手机上的绝对路径会被 Git Bash 改写**（`/data/app/...` → `C:/Users/.../data/app/...`，报
+  `failed to stat remote object`）。必须 `export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*"`。
+- **装机流程**：`assembleDebug`（≈3 分钟增量；**改了 public.xml 才需要 clean**）→ `adb connect 192.168.3.60:5555`
+  + `adb install -r -d` 同一条命令 → **别只信 `Success`**，`adb pull` 回来 `diff -q` 比字节（本机 `md5sum` 会 SIGTERM，用 `stat -c%s` + `diff -q`）。
+  ⚠️ `app-debug.apk` 可能是几天前的旧包，装机前先看时间戳。
 - 端口：**58627** 主(Flask) / **5423** 投屏 / **4598-4599** 电脑声音网页 / **5678** LiveMap / **1845** web_pcscreen。
 - **投屏目标地址只有一个来源：按当前连接方式自动推导**（`ConnectionManager.getPcHostForMirror()`）——
   WiFi=局域网 IP、隧道=隧道根（服务拼 `<隧道根>/<端口>`）、ADB=`getCachedIp()` 缓存的局域网 IP。
