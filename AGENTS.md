@@ -4,9 +4,14 @@
 
 PhoneHub is a phone-PC management suite with two components:
 - **Android App** (`app/`): Kotlin source in `app/src/main/java/com/phonehub/`. Package `com.phonehub`. AGP 8.5.2, compile/target SDK 36, min SDK 24, JDK 17.
-- **Desktop App** (`desktop/`): Python 3.8+ with PyQt5 + qfluentwidgets GUI and a Flask HTTP backend (port 58627) for phone-PC communication.
+- **Desktop App** (`desktop/`): Python 3.8+ with PyQt5. Widgets are **native Qt** (the theme layer lives in
+  `desktop/ui/`: global QSS + `ui/compat.py` shims the qfluentwidgets names onto native widgets).
+  Flask + waitress HTTP backend on port **58627**. qfluentwidgets is still a runtime dep, but only for its
+  `FluentIcon` icon engine.
 
 The project bundles its own JDK 17 (`jdk17/`), Android SDK (`android-sdk/`), and Gradle 8.9 (`gradle-dist/`). No external toolchain needed.
+
+History of changes: `HISTORY.md`. Working notes and pitfalls: `.workbuddy/memory/`.
 
 ---
 
@@ -17,8 +22,8 @@ The project bundles its own JDK 17 (`jdk17/`), Android SDK (`android-sdk/`), and
 ```batch
 :: Full build (uses bundled gradle + JDK, offline mode)
 run_gradlew.bat
-:: or equivalently:
-call "c:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" assembleDebug --no-daemon --console=plain --offline
+:: or equivalently (use the F: path — see the note below):
+call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" assembleDebug --no-daemon --console=plain --offline
 
 :: Build output: app\build\outputs\apk\debug\app-debug.apk
 
@@ -27,6 +32,15 @@ start.bat
 ```
 
 **Note:** `gradlew.bat` is a wrapper stub. Always use `run_gradlew.bat` or the bundled Gradle directly. Standard AGP compile/kotlin tasks are available. APK is signed with `jarsigner` using `phonehub.keystore` (password: `phonehub123`).
+
+**⚠️ Run Gradle from `F:\PhoneHub`, not `C:\PhoneHub`.** `C:\PhoneHub` is a directory junction to
+`F:\PhoneHub`; building through the C: path makes the incremental cache's root path mismatch and fails with
+`Task 'assembleDebug' not found`.
+
+**⚠️ If you add/remove an id in `public.xml`, you MUST `clean assembleDebug`.** Incremental compilation caches
+the `R` class, so without a clean the app crashes at runtime with `NoSuchFieldError`. New ids must be appended
+after the *actual* last id and keep both alphabetical and numeric ordering continuous — see the memory notes
+in `.workbuddy/memory/` before touching that file.
 
 ### Desktop App (Python)
 
@@ -38,11 +52,33 @@ pip install -r desktop\requirements.txt
 python desktop\main.py
 ```
 
+**⚠️ On this machine PyQt5 is installed only in `F:/Program Files/python38/python.exe`.** A bare `python`
+resolves to a different interpreter (3.13) that has no PyQt5, so GUI self-checks fail with
+`ModuleNotFoundError: No module named 'PyQt5'`. Always use the absolute path. Also note the desktop app must be
+**restarted** for code changes to take effect, and its embedded web views target **Chromium 83** — avoid
+`inset:0` (87+) and `flex gap` (84+).
+
 ### Tests
 
-There are NO tests in this project. No test framework is configured. If you add tests:
-- Python: Use `pytest` — run all tests with `pytest desktop/tests/`, a single test with `pytest desktop/tests/test_file.py::test_function`
-- Android: Not applicable (no standard test harness configured)
+**Android** — 15 pure-JVM unit tests (JUnit 4.13.2 + Robolectric 4.16) in `app/src/test/java/com/phonehub/`:
+`PublicXmlTest` (8), `ThemeColorTest` (5), `SmokeTest` (2). They cover the `public.xml` fixed-ID table
+and dark-theme color values. `DemoShotTest` renders real screens to PNG for docs/videos — it is **not** a
+regression test and is excluded by `filter { excludeTestsMatching("*DemoShotTest*") }` in `app/build.gradle.kts`.
+
+```batch
+call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" :app:testDebugUnitTest --offline -Pkotlin.compiler.execution.strategy=in-process
+:: report: app\build\reports\tests\testDebugUnitTest\index.html
+```
+
+- Run this **instead of** `clean assembleDebug` when you only changed resources/themes (~2 min vs ~30 min).
+- ⚠️ The **first** run must be online (junit/robolectric are not in the offline cache); after that `--offline` works.
+- ⚠️ **This machine has no hardware virtualization** (i5-4210U, no VT-x) — official AVD, LDPlayer and NoxPlayer
+  all fail to start. Do not try to install an emulator; test through pure JVM only.
+- ⚠️ If a test **reads source files directly** (e.g. parsing `public.xml`), Gradle cannot see that dependency and
+  will wrongly report `UP-TO-DATE` while the test never runs. `build.gradle.kts` declares them via
+  `tasks.withType<Test>().configureEach { inputs.files(...) }` — **add any new such test to that list.**
+
+**Python** — no tests are configured. If you add them, use `pytest`: `pytest desktop/tests/`.
 
 ### Linting / Formatting
 
@@ -54,16 +90,17 @@ No linting or formatting tools are configured (no `.editorconfig`, `ruff`, `blac
 
 ### Python Desktop (`desktop/`)
 
-- **Framework:** PyQt5 + qfluentwidgets (FluentWindow, CardWidget, etc.). Flask HTTP backend for phone communication.
+- **Framework:** PyQt5 with **native Qt widgets**. Import widgets from `ui.compat`, **not** `qfluentwidgets` — `ui/compat.py` re-exports the same names (`PushButton`, `BodyLabel`, `InfoBar`, `FluentIcon`, …) backed by native Qt, so page code is unchanged. Flask + waitress HTTP backend for phone communication.
 - **Naming:** `snake_case` for functions/methods/variables, `PascalCase` for classes, `UPPER_SNAKE_CASE` for constants.
-- **Imports:** Standard library first, then third-party (PyQt5, flask, requests, psutil, PIL, etc.), then local modules (`styles`, `connection_manager`, `pages.*`). No enforced import sorter. Group imports with blank lines between sections.
+- **Imports:** Standard library first, then third-party (PyQt5, flask, requests, psutil, PIL, etc.), then local modules (`styles`, `connection_manager`, `ui.*`, `pages.*`). No enforced import sorter. Group imports with blank lines between sections.
 - **Threading:** Use `threading.Thread(daemon=True)` for background tasks. Use PyQt5 `pyqtSignal` + `QObject` for cross-thread UI updates.
 - **Error handling:** Prefer specific exception catches (e.g., `except FileNotFoundError:`). Bare `except Exception:` blocks exist in legacy code — avoid adding new ones.
 - **Logging:** Use the project's `log()` function from `connection_manager.py`. For new modules, use the `logging` module with the `"phonehub"` logger.
 - **Comments/docstrings:** Written in Chinese (中文). Follow this convention. Module-level docstrings use the `"""..."""` format.
 - **Encoding:** UTF-8 throughout. Entry point uses `.pyw` extension (windowless), but `main.py` is the actual runner.
 - **Data persistence:** JSON files in `~/PhoneHub/data/` (settings, theme).
-- **UI styling:** Colors via `_c()` from `styles.py`. Themes: dark/light managed by qfluentwidgets `qconfig.theme`.
+- **UI styling:** Colors via `_c()` from `styles.py` (which reads `ui/palette.py`). There are **11 themes** — `ttk-light`, `ttk-dark`, plus `win11`, `macos`, `m3`, `shadcn`, `github`, `vscode`, `nord`, `linear`, `aero` (data in `ui/designs.py`); switch with `styles.set_theme(name)`.
+- **⚠️ Light/dark detection has exactly one entry point:** `ui.palette.is_dark(pal=None)` (compares the `window` background luma against 140). **Never write `current_name() == 'dark'` or `'light' in get_theme()`** — the real keys are `ttk-light`/`ttk-dark`, so those checks are silently always false and cause white-on-dark title bars. Offscreen self-check: `desktop/ui/_smoke_titlebar.py`.
 
 ### Kotlin Android (`app/src/main/java/com/phonehub/`)
 
@@ -84,10 +121,14 @@ No linting or formatting tools are configured (no `.editorconfig`, `ruff`, `blac
 
 ### Communication Protocol
 
-Phone connects to PC via HTTP (Flask server). Connection channels by priority:
-1. **ADB** (USB) — highest priority, uses `adb forward`
-2. **WiFi** (direct LAN connection)
-3. **None** (disconnected)
+Phone connects to PC via HTTP (Flask server). Channels are an enum with explicit priorities —
+`ChannelType(val priority: Int) { NONE(0), ADB(30), WIFI(20), PAW(10) }` in `connectionmanager.kt`:
+1. **ADB** (USB, priority 30) — highest, uses `adb forward`
+2. **WiFi** (direct LAN, priority 20)
+3. **PAW** (Cloudflare tunnel, priority 10) — remote access; the key is `paw`, not `tunnel`
+4. **NONE** (disconnected)
+
+Connection falls back down this list: ADB fails → WiFi → PAW.
 
 API endpoints: `/api/poll`, file upload/download, clipboard sync, remote command execution, screen capture stream.
 
@@ -96,13 +137,19 @@ API endpoints: `/api/poll`, file upload/download, clipboard sync, remote command
 | File | Purpose |
 |------|---------|
 | `main.py` | Entry point, system tray, QApplication setup |
-| `main_window.py` | `MainWindow(FluentWindow)` — navigation, pages, status bar |
-| `connection_manager.py` | Flask server, channel mgmt, file/clipboard/screen operations, `log()` utility |
-| `styles.py` | Theme management (dark/light), color constants `_c()`, Windows dark title bar |
+| `main_window.py` | `MainWindow(PhoneHubWindow)` — navigation, **13 pages**, status bar |
+| `connection_manager.py` | Flask server (58627), channel mgmt, file/clipboard/screen operations, `log()` utility |
+| `styles.py` | `set_theme()` / `get_theme()`, color constants `_c()`, Windows dark title bar |
+| `ui/palette.py` | Theme registry (11 themes) + `is_dark()` — the **only** light/dark check |
+| `ui/designs.py` | Color data for the 9 modern styles |
+| `ui/compat.py` | Native-Qt replacements exported under qfluentwidgets' names |
+| `ui/window_shell.py` | `PhoneHubWindow` — replaces qfluentwidgets' `FluentWindow`, uses the native title bar |
+| `web_pcscreen.py` | Standalone web app: streams the PC screen to the phone browser (1845) |
+| `livemap/` · `audio_web_player/` | Standalone web apps: live route map (5678), PC audio player (4598/4599) |
 | `pages/screen_mirror.py` | 投屏与反向控制页面：5423 投屏服务的控制台（启停服务/打开「手机屏幕」窗口/轮询 `/status`/录制开关）+ 手机遥控与「推流电脑画面到手机」 |
 | `mirror_server.py` | **照搬自 `cs_apps/Screen_mirroring/pc/server.py`**：监听 5423，收手机 JPEG/PCM、录制 mp4+mp3、反控命令下行、`/live` 网页；桌面 app 用 `start_server_thread()`/`stop_server()` 启停 |
 | `live_window.py` | **照搬自参考工程**：tkinter「手机屏幕」窗口（画面/声音/录制/两点滑动/方向键校准），由上面那个服务拉起 |
-| `pages/*.py` | 14 feature page widgets (dashboard, file_transfer, screen_mirror, etc.) |
+| `pages/*.py` | **13 navigation pages** (dashboard, file_transfer, clipboard_sync, text_share, screen_mirror, camera, notifications, location_map, file_manager, apk_install, app_manager, push_web, settings) plus two non-nav modules: `remote_control.py`, `receive_popup.py` |
 
 ---
 
@@ -151,10 +198,18 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
 ## Common Pitfalls
 
 1. **Use bundled toolchains.** Always reference `jdk17/`, `android-sdk/`, `gradle-dist/` paths directly — do not rely on system-installed JDK/SDK.
-2. **`requirements.txt` is outdated.** It lists PySide6 but the code uses PyQt5 + qfluentwidgets. Do not add PySide6 imports.
+2. **`desktop/requirements.txt` pins are deliberate — do not upgrade them.** Its header lists 5 hard constraints
+   (werkzeug `==2.2.3`, winsdk `==1.0.0b10`, opencv `4.11.0.86` with numpy `1.24.4`, and the real PyPI
+   distribution name `PyQt-Fluent-Widgets`, not `qfluentwidgets`). Bumping any of them breaks the install or the app.
+   Do not add PySide6 imports — the GUI is PyQt5. On this machine PyQt5 lives in
+   `F:/Program Files/python38/python.exe`, so a bare `python` may resolve to a different interpreter without it.
 3. **端口**：桌面 app 自有的手机通道是 **58627**（`connection_manager.py`，硬编码）；**手机→电脑投屏是 5423**
    （`mirror_server.py`，端口与协议照搬 `cs_apps/Screen_mirroring`，可用 `PHONEHUB_MIRROR_PORT` 覆盖）；
-   另有 `web_pcscreen.py` 的 1845（电脑→浏览器）。三者互不相干，别把投屏流量接到 58627 上。
+   另有 `web_pcscreen.py` 的 1845（电脑→浏览器）、`livemap/` 的 5678（路线图网页）、
+   `audio_web_player/` 的 4598/4599（电脑声音网页）。互不相干，别把投屏流量接到 58627 上。
+   **走 Cloudflare 隧道时每个服务端口都要「两处适配」**：① 电脑端 handler 兼容 `/<端口>` 前缀；
+   ② 手机端地址按当前通道推导（隧道 → `<隧道根>/<端口>`、ADB → `127.0.0.1:<端口>`、WiFi → `<电脑IP>:<端口>`），
+   不要写死局域网 IP。**隧道两端禁止自动获取公网地址，只能用户手填。**
 4. **Secret token** is in `connection_manager.py` (default: `"541881452418845"`), loaded from `settings.json` if present.
 5. **Version control**: this repo is a git repository — remote `https://github.com/duyuzhendyz/PhoneHub.git`,
    branch `master`. Pushing over HTTPS requires a GitHub PAT (the locally cached credential expires).
@@ -168,9 +223,13 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
 
 ### New Desktop Page
 
-1. Create `desktop/pages/your_page.py` with a class inheriting from a qfluentwidgets widget.
-2. Import and register in `main_window.py`: add to navigation with `self.navigationInterface.addItem()` and `self.addSubInterface()`.
-3. Follow existing page patterns (see `pages/dashboard.py` or `pages/settings.py`).
+1. Create `desktop/pages/your_page.py` — a `QWidget` subclass, importing widgets from `ui.compat`.
+2. Import it in `main_window.py`, instantiate it in `_create_pages()`, then add one entry to the
+   `nav_items` list: `(page_instance, FIF.<ICON>, "中文标题")` (add `NavigationItemPosition.BOTTOM` for a
+   bottom-bar entry, like 设置). `addSubInterface()` wires the sidebar button and the stacked widget.
+3. Follow existing page patterns — `pages/dashboard.py` (data-driven cards) or `pages/settings.py` (forms).
+4. ⚠️ Colors must come from `_c()`; never hardcode hex values, or the page will break on the other 10 themes.
+   Anything theme-dependent (including inline HTML in `QWebEngineView`) must be re-rendered on theme change.
 
 ### New Android Feature
 

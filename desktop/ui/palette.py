@@ -108,7 +108,8 @@ _cached_qss = {}
 
 # ============================== 可选主题 ==============================
 # 'ttk-light' / 'ttk-dark' = 前面实测复刻的本机 ttk 外观（默认）
-# 其余 8 套 = ui/designs.py 里的现代风格（与 desktop/ui_showcase.py 的演示窗口同一份数据）
+# 其余 9 套 = ui/designs.py 里的现代风格（与 desktop/ui_showcase.py 的演示窗口同一份数据）
+# 合计 11 套；运行时可这样核对：python -c "import sys;sys.path.insert(0,'desktop');from ui.palette import THEMES;print(len(THEMES))"
 from .designs import STYLES as _DESIGNS      # noqa: E402
 
 
