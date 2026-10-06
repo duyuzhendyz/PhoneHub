@@ -216,33 +216,6 @@ class PhoneHubMirrorService : Service() {
             mirrorMode = m   // @Volatile，采集/音频循环每帧每块都会读到
         }
 
-        // ── 多 PC 目标列表（"ip:port" 集合，随连接保存）──
-        fun getSavedPcEndpoints(context: Context): List<Pair<String, Int>> {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            return (prefs.getStringSet("pc_endpoints", emptySet()) ?: emptySet()).mapNotNull { e ->
-                val i = e.lastIndexOf(':')
-                if (i <= 0) null else try {
-                    Pair(e.substring(0, i), e.substring(i + 1).toInt())
-                } catch (_: Exception) {
-                    null
-                }
-            }
-        }
-
-        fun addSavedPcEndpoint(context: Context, ip: String, port: Int) {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val set = (prefs.getStringSet("pc_endpoints", emptySet()) ?: emptySet()).toMutableSet()
-            set.add("$ip:$port")
-            prefs.edit().putStringSet("pc_endpoints", set).apply()
-        }
-
-        fun clearSavedPcEndpoints(context: Context) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().remove("pc_endpoints").apply()
-        }
-
-        fun savedPcCount(context: Context): Int = getSavedPcEndpoints(context).size
-
         /** 获取当前画质的JPEG质量 */
         fun getCurrentJpegQuality(context: Context): Int {
             val level = getQualityLevel(context)
@@ -493,18 +466,15 @@ class PhoneHubMirrorService : Service() {
         currentAudioChunkMs = PhoneHubMirrorService.getCurrentAudioChunkMs(this)
         mirrorMode = PhoneHubMirrorService.getMirrorMode(this)
 
-        // 目标 PC 列表：连接过的所有电脑（多台同时推流）；为空则回退 intent 单地址
+        // 目标 PC：**就用 intent 传进来的那一个地址**。
+        //
+        // 2026-10-06：这里原来会优先用「已保存的电脑列表」（多 PC 同时推流），
+        // 但主工程已定案 1:1（多 PC 扇出 CUT），而且那份列表一旦有旧数据，
+        // 就会**盖掉**手机端按当前连接方式自动推导出来的地址 ——
+        // 表现为「明明连着 WiFi，画面却推去一个早就失效的旧 IP」。
+        // 现在地址只有一个来源：连接通道推导 → startMirrorFlow → intent。
         senders.clear()
-        val eps = PhoneHubMirrorService.getSavedPcEndpoints(this)
-        if (pcIp.startsWith("http://") || pcIp.startsWith("https://")) {
-            // Cloudflare 隧道：地址带协议和路径，塞不进 "ip:port" 集合，直接作为单目标
-            //（PcSender.base 会拼成 <隧道根>/<端口>）
-            senders.add(PcSender(pcIp, pcPort))
-        } else if (eps.isNotEmpty()) {
-            for ((ip, port) in eps) senders.add(PcSender(ip, port))
-        } else {
-            senders.add(PcSender(pcIp, pcPort))
-        }
+        senders.add(PcSender(pcIp, pcPort))
         Log.i(TAG, "目标 PC: $senders")
         // senders 就位后刷新常驻通知文案（"正在向 N 台电脑发送画面帧: …"）
         SharedNotificationHelper.setMirror(this, mirrorStatusText())

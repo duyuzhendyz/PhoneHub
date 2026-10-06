@@ -5599,12 +5599,17 @@ object ConnectionManager {
      */
     fun getPcHostForMirror(): String? {
         return when (_currentChannel.value) {
-            // ADB 的 127.0.0.1 只是 adb forward 出来的本机 HTTP 通道，投屏的 /upload 走不通
-            ChannelType.ADB -> null
+            // ADB 的 127.0.0.1 只是 adb forward 出来的本机 HTTP 通道，投屏的 /upload 走不通。
+            // 投屏要的是真实局域网地址 → 退回「上次直连成功时缓存的局域网 IP」
+            // （缓存只在直连成功时写入，见 connect() 里 cacheIp 的调用点）。
+            // 2026-10-06：原来这里直接返回 null，导致 ADB 通道下投屏页只能退回硬编码 IP；
+            // 改成用缓存兜底后，投屏地址在三种通道下都能自动推导。
+            ChannelType.ADB -> getCachedIp()?.takeIf { it.isNotBlank() }
             // Cloudflare 隧道：返回隧道根，投屏服务会拼成 <隧道根>/<端口> 上传
             // （电脑那侧是本地端口代理，需要 cloudflared 里加一条 <隧道根>/5423 → 本机 5423）
             ChannelType.PAW -> pawRoot().takeIf { it.isNotBlank() }
-            else -> pcIp?.takeIf { it.isNotBlank() }
+            // WiFi 直连：pcIp 就是真实局域网 IP；断线后仍可用缓存兜底
+            else -> (pcIp ?: getCachedIp())?.takeIf { it.isNotBlank() }
         }
     }
 

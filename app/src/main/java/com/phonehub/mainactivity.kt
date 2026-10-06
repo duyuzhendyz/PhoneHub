@@ -511,10 +511,23 @@ class MainActivity : AppCompatActivity() {
         return if (svc != null) svc.isMirrorRunning() else mirrorRunning
     }
 
-    /** 目标电脑 IP 默认值：优先用主工程已知的电脑地址，其次参考工程的默认值 */
+    /**
+     * 投屏目标地址：**按当前连接方式自动推导**，不再让用户手填
+     * （2026-10-06 按需求删掉了「电脑IP / 端口 / 连接」那一排控件）。
+     *
+     *   WiFi 直连   → 局域网 IP
+     *   Cloudflare  → 隧道根，投屏服务会拼成 <隧道根>/<端口>
+     *   ADB         → 上次直连成功时缓存的局域网 IP（adb forward 的 127.0.0.1 上传不了帧）
+     *
+     * 推导不出就返回空串，由 startMirrorFlow 明确提示"先连一次电脑"，
+     * 而不是像以前那样退回一个硬编码的 192.168.3.9 让人以为配好了。
+     */
     private fun defaultMirrorIp(): String {
-        val fromConn = try { ConnectionManager.getPcHostForMirror() } catch (_: Exception) { null }
-        return if (!fromConn.isNullOrBlank()) fromConn else "192.168.3.9"
+        return try {
+            ConnectionManager.getPcHostForMirror()?.trim().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     /** 手机端点「开始投屏」和电脑端下发 mirror_start 都汇到这里 */
@@ -531,9 +544,42 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val useIp = if (ip.isNullOrBlank()) defaultMirrorIp() else ip
+        if (useIp.isBlank()) {
+            // 以前这里会退回硬编码的 192.168.3.9，看着"配好了"其实根本连不上。
+            // 现在直接说清楚：地址是自动推导的，推不出来就是因为还没连过电脑。
+            Toast.makeText(
+                this,
+                "还没连上电脑：请先到「连接」页连一次（投屏要用局域网 IP 或隧道地址）",
+                Toast.LENGTH_LONG
+            ).show()
+            setMirrorStatus("未连接电脑 · 无法投屏")
+            return
+        }
         val usePort = port ?: 5423
         mirrorPendingIp = useIp
         mirrorPendingPort = usePort
+        // 华为/荣耀：没豁免电池优化时先申请，否则后台投屏会被冻结（表现为周期性卡 ~1s）。
+        // 2026-10-06：这段原来挂在「连接」按钮里，那排控件删掉后挪到这里 ——
+        // 投屏是本页唯一的入口动作，兜底逻辑跟着它走才不会丢。
+        // 只会在没豁免时弹一次，允许后再点一下「启动投屏」即可。
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                try {
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:$packageName")
+                        )
+                    )
+                    setMirrorStatus("请在弹窗中点「允许」，然后重新点「启动投屏」")
+                    return
+                } catch (_: Exception) {
+                    // 个别 ROM 没有这个入口，直接投
+                }
+            }
+        } catch (_: Exception) {
+        }
         // Android 13+ 前台服务通知需要通知权限（没有就退化成没有通知，不阻塞投屏）
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS)
@@ -4441,12 +4487,8 @@ class MainActivity : AppCompatActivity() {
         // ===== 手机 → 电脑投屏（参考工程那套引擎，端口 5423）=====
         val mirStatus = v.findViewById<TextView>(R.id.mirStatus)
         val mirFps = v.findViewById<TextView>(R.id.mirFps)
-        val ipEdit = v.findViewById<android.widget.EditText>(R.id.mirPcIp)
-        val portEdit = v.findViewById<android.widget.EditText>(R.id.mirPort)
         mirrorUiStatus = mirStatus
         mirrorUiFps = mirFps
-        ipEdit.setText(defaultMirrorIp())
-        portEdit.setText("5423")
         setupMirrorSpinners(v)
 
         // 服务回传的状态/帧率（参考工程是 LocalBroadcastManager 广播，这里换成 StateFlow）
@@ -4465,19 +4507,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        v.findViewById<Button>(R.id.mirBtnConnect)?.setOnClickListener {
-            connectMirrorPc(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull() ?: 5423)
-        }
         // 投屏页按钮配色统一走这里（角色 tag + 运行时刷新），
         // 否则它们会保持 MaterialButton 自绘样式，跟其它页面完全不是一个颜色。
         // ⚠️ 这里会**覆盖 XML 里的 style**，所以视觉分层以本段为准：
-        //    实心 = 唯一主操作「启动投屏」；其余全用文字按钮（无底色），
-        //    整页十几个实心色块叠起来太臃肿。
-        v.findViewById<Button>(R.id.mirBtnConnect)?.applyFlatStyle()
+        //    实心 = 唯一主操作「启动投屏」；其余全用文字按钮（无底色）。
         v.findViewById<Button>(R.id.mirBtnStart)?.applyDarkTheme(primary = true)
         v.findViewById<Button>(R.id.mirBtnAccessibility)?.applyFlatStyle()
         v.findViewById<Button>(R.id.mirBtnClearCache)?.applyFlatStyle()
-        v.findViewById<Button>(R.id.mirBtnDisconnectAll)?.applyFlatStyle()
         v.findViewById<Button>(R.id.btnFullscreen)?.applyDarkTheme()
         v.findViewById<Button>(R.id.btnStopPcStream)?.applyFlatStyle()
         // 一个按钮当开关用（原来是"开始投屏/停止投屏"两个并排按钮）
@@ -4492,7 +4528,10 @@ class MainActivity : AppCompatActivity() {
                 stopMirrorFlow()
             } else {
                 mirrorUiBtn?.text = "停止投屏"
-                startMirrorFlow(ipEdit.text.toString().trim(), portEdit.text.toString().toIntOrNull())
+                // 地址传 null → startMirrorFlow 内部按**当前连接方式**自动推导
+                // （WiFi=局域网IP / 隧道=隧道根 / ADB=缓存的局域网IP）。
+                // 原来这里读的是手填的 IP/端口输入框，2026-10-06 按需求删掉了。
+                startMirrorFlow(null, null)
             }
         }
         v.findViewById<Button>(R.id.mirBtnClearCache)?.setOnClickListener {
@@ -4506,10 +4545,6 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "找到「PhoneHub」并开启，反向控制才能注入点击", Toast.LENGTH_LONG).show()
             } catch (_: Exception) {
             }
-        }
-        v.findViewById<Button>(R.id.mirBtnDisconnectAll)?.setOnClickListener {
-            PhoneHubMirrorService.clearSavedPcEndpoints(this)
-            setMirrorStatus("已清空电脑列表（下次投屏前请重新连接）")
         }
 
         // Find UI components
@@ -7879,76 +7914,4 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 「连接」按钮：探一下电脑上的投屏服务（参考工程同款，支持连多台，投屏时同时推流） */
-    private fun connectMirrorPc(ip: String, port: Int) {
-        if (ip.isBlank()) {
-            Toast.makeText(this, "请输入电脑 IP 地址或 Cloudflare 隧道地址", Toast.LENGTH_SHORT).show()
-            return
-        }
-        // 华为/荣耀：没豁免电池优化时先申请，否则后台投屏会被冻结（表现为周期性卡 ~1s）
-        try {
-            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                try {
-                    startActivity(
-                        Intent(
-                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            android.net.Uri.parse("package:$packageName")
-                        )
-                    )
-                    setMirrorStatus("请在弹窗中点「允许」，然后重新点「连接」")
-                    return
-                } catch (_: Exception) {
-                    // 个别 ROM 没有这个入口，直接连
-                }
-            }
-        } catch (_: Exception) {
-        }
-
-        setMirrorStatus("正在连接 $ip:$port ...")
-        Thread {
-            val err = probeMirrorServer(ip, port)
-            runOnUiThread {
-                if (err == null) {
-                    val isNew = !PhoneHubMirrorService.getSavedPcEndpoints(this)
-                        .any { it.first == ip && it.second == port }
-                    PhoneHubMirrorService.addSavedPcEndpoint(this, ip, port)
-                    val n = PhoneHubMirrorService.savedPcCount(this)
-                    val multi = if (n > 1) "（共 $n 台，投屏时同时推流）" else ""
-                    val mfr = Build.MANUFACTURER ?: ""
-                    val hint = if (mfr.contains("HUAWEI", true) || mfr.contains("HONOR", true))
-                        " ｜建议:手机管家→应用启动管理→本应用→手动管理(开关全开)" else ""
-                    val added = if (isNew) "已添加" else "已在列表"
-                    setMirrorStatus("已连接 $ip:$port ✓ $added$multi 可以点「开始投屏」$hint")
-                } else {
-                    setMirrorStatus("连接失败: $err")
-                    Toast.makeText(this, "连接失败", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }.start()
-    }
-
-    /** 探活：GET http://ip:port/status；返回 null 表示通，否则是错误描述
-     *
-     * 注意：5423 投屏服务已加鉴权（与主服务同一个 token），这里必须带上
-     * Authorization 头，否则永远返回 401（表现为「连接失败: HTTP 401」）。
-     */
-    private fun probeMirrorServer(ip: String, port: Int): String? {
-        return try {
-            // ip 也可能是 Cloudflare 隧道根（https://xxx.trycloudflare.com）：
-            // 电脑那侧是本地端口代理，探活地址同样是 <隧道根>/<端口>/status。
-            val url = if (ip.startsWith("http://") || ip.startsWith("https://"))
-                "${ip.trimEnd('/')}/$port/status" else "http://$ip:$port/status"
-            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
-            conn.requestMethod = "GET"
-            conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
-            val code = conn.responseCode
-            conn.disconnect()
-            if (code == 200) null else "HTTP $code"
-        } catch (e: Exception) {
-            "${e.javaClass.simpleName}: ${e.message}"
-        }
-    }
 }
