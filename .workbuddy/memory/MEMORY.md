@@ -21,6 +21,18 @@
 ## 三、构建 / 运行环境
 - **gradle 必须从 `F:\PhoneHub` 跑**（`C:\PhoneHub` 是 junction，报 `assembleDebug not found`）。Kotlin daemon 被杀 → 加 `-Pkotlin.compiler.execution.strategy=in-process`（必须 `-P`）；编译失败别连着 install。
 - **改了 `public.xml`（增删 id）必须 `gradle clean assembleDebug`**（增量编译缓存 R 类 → `NoSuchFieldError`）。
+  💡 但**校验**不用 clean —— 跑 `:app:testDebugUnitTest`（见下）秒级出结果，2-3 分钟 vs clean 的 30 分钟。
+- 💡💡 **改完资源/主题先跑单元测试，别直接 clean assembleDebug**（2026-10-05 建）：
+  ```
+  cd F:/PhoneHub && "gradle-dist/gradle-8.9/bin/gradle.bat" :app:testDebugUnitTest --offline -Pkotlin.compiler.execution.strategy=in-process
+  ```
+  15 个测试约 2 分钟（这台 i5-4210U 上），报告 `app/build/reports/tests/testDebugUnitTest/index.html`。
+  覆盖 `public.xml` 五项自检 + 深色主题关键值。**第一次必须联网**（依赖不在离线缓存里），之后 `--offline` 即可。
+  ⚠️ **本机无硬件虚拟化（i5-4210U 无 VT-x）→ 官方 AVD / 雷电 / 夜神全部起不来，别再考虑装模拟器**，
+  测试一律走纯 JVM（JUnit + Robolectric）。
+  ⚠️ 若测试**直接读取源文件**（如校验 public.xml），gradle 看不见这个依赖，会误判 UP-TO-DATE
+  导致**测试根本不跑却报 BUILD SUCCESSFUL**（实测踩过）。`build.gradle.kts` 里已用
+  `tasks.withType<Test>().configureEach { inputs.files(...) }` 声明，新增此类测试时**必须一并加进去**。
 - 沙箱 shell 开头：`export PATH="/c/Users/Administrator/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin:/c/Windows/System32:/c/Windows:$PATH"`
 - ⚠️⚠️ **Python 只有一个：`F:/Program Files/python38/python.exe`（PyQt5 装在这）。**
   **裸 `python` 一律是 WorkBuddy 自带的 3.13，没装 PyQt5 → 跑 GUI 自验必然
@@ -38,6 +50,23 @@
   外加 win11/macos/m3/shadcn/github/vscode/nord/linear/aero 共 10 套，那些判断对 `ttk-dark` 都**恒为假**，
   曾导致深色主题下标题栏一直是白底黑字（2026-10-05 修）。自验跑 `desktop/ui/_smoke_titlebar.py`（离屏，DWM 真调用）。
 - junction 坑：`open()` / `adb.exe` 不跟随 `C:\PhoneHub`，用 `F:/`。
+- 💡 **截图 / 演示视频流水线**在 `F:/PhoneHub/demo_build/`（2026-10-06 建，可重跑）。
+  铁律：①桌面端截图必须用**真实 windows 平台 + `move(-6000,-6000)`**，
+  `QT_QPA_PLATFORM=offscreen` 下**文字完全不渲染**（只剩图标和边框）；
+  ②窗口 `resize` 要放在 `show()` **之后**，否则被 1366x768 屏幕压到工作区大小；
+  ③**手机端截图一律走 Robolectric NATIVE 真实渲染**（`DemoShotTest`，见下），
+  不要再用 HTML 复刻 —— 用户明确说过"和真实画面一点也配不上"；
+  ④演示视频必须有**操作感**（光标移动 / 点击波纹 / 控件高亮 / 随操作切换的字幕），
+  纯截图配缩放会被当成"堆图片"。控件坐标由 `capture_desktop.py` 导出到 `coords.json`
+  （Qt 的 `mapTo` 自己报，别肉眼估），操作脚本见 `render_video.py` 的 `Ops` 类。
+  ⚠️ 操作层坐标是「内容坐标系」，每帧必须跟着 Ken Burns 做同样的 crop+scale，否则光标错位。
+- ⚠️ **Robolectric 必须是 4.16**（4.11.1 在 Windows 上开 NATIVE 会报 native dll not found；
+  只覆盖 nativeruntime-dist-compat 到 1.0.19 会因 JNI 不匹配让测试进程直接崩 0xC0000409）。
+  `DemoShotTest` 已默认被 `excludeTestsMatching` 排除，要生成素材时注释掉那行。
+  **三个必踩坑**：①不能用 `idleMainLooper()`（自我投递任务 → 死循环），只能 `idleFor(固定时长)`；
+  ②截图前必须隐藏 `zVSplashScreen` 并把整棵 View 树 alpha 压回 1；③数据全靠反射注入
+  （连接状态写 `ConnectionManager` 的私有 StateFlow，投屏画面反射拿 `mirrorImageView`）。
+  细节见 `2026-10-06.md`。
 
 ## 四、真机 / 端口
 - 真机荣耀 9X Android10：`adb` 在 `android-sdk/platform-tools`，**daemon 每次 Bash 被回收** → connect 与后续同一条命令。**EMUI 吞 Logcat** → 只看落盘：手机 `PHlog.txt`、桌面 `~/PhoneHub/log_desktop.txt`。

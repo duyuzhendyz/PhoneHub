@@ -82,13 +82,32 @@
 
 ### D5. 转场 / splash
 - **转场纯黑空档**（2026-10-03 修）：`addRevealScrim` 的 scrim 若等 stagger 全淡入完才淡出，中间就是整页纯黑 0.几秒。修法：scrim 透明度 0xC0 → 0x38；淡出时机提前到 `REVEAL_MS * 40 / 100`，与组件淡入**重叠**。
+- ⚡ **转场「打断动画」**（2026-10-05 加，用户点名要的难点）：
+  - **核心障碍**：官方 `ViewAnimationUtils.createCircularReveal` 返回 final 的 `RevealAnimator`，**读不到当前半径、也改不了剩余时长** → 动画一开跑就只能「等它播完」或「cancel 掉让页面啪地全显」。
+  - ⚠️ **别改用自绘 `ViewOutlineProvider.setOval + clipToOutline`** —— 早先试过，圆形边缘**不抗锯齿**、放大有锯齿/撕裂感，所以才换回官方 API。别走回头路。
+  - **正解 = 进度快照 + 接管**：`RevealSnapshot{fromR,toR,durationMs,startedAt}` 记录本次揭示，`radiusAt(now)` 用**和官方一致的插值**反推此刻半径
+    （`DecelerateInterpolator(1.6f)` → `f(t)=1-(1-t)^3.2`；**改插值器必须两处同步**）。
+    打断时摘掉「正在揭示的那一层」，新页面以**同一圆心、同一半径**接着扩散 —— 它的初始圆圈正好完全盖住被摘掉那层的可见区域，接缝不可见。
+    **圆心也必须沿用**（接管时不要更新 `lastRevealCenter`）。
+  - ⚠️ **`pageContainer` 不能再 `removeAllViews()`**：底下那层要露在新圆圈之外，删了圈外就是空背景。改成「每层由它自己那次转场的收尾回调移除」；
+    取旧页用 `topPage()`（`childCount-1`）而不是 `getChildAt(0)`。打断后容器始终 2 层，链条自洽。
+  - ⚠️ **newView 可能已在容器里**（打断后回到刚离开那页）→ `addView` 前先 `if (newView.parent === pageContainer) removeView(newView)`，否则抛 `already has a parent`。
+  - ⚠️ **复用页的 `alpha` 必须复位**：它上一条动画（作为「滑出页」）已把 alpha 压到 0.72，不复位就半透明滑入。
+  - ⚠️ **平移（slide）打断要防两个动画打架**：底栏连点回上一页时，那页既是被打断转场的「滑出页」、又是新转场的「滑入页」→ `if (st.out !== target)` 跳过，否则被同时要求滑出和滑入。
+  - 圆形揭示打断用 `keepInterrupted=false`（摘层）；平移打断用 `true`（留着让它按原速播完，比 cancel 掉全显自然）。
+  - **底栏点击不再防抖吞点击**（原来 `BOTTOM_DEBOUNCE_MS` 窗口内直接 return，连点全被吃掉）；`SWIPE_DEBOUNCE_MS` 只留给左右滑动那条手势路径。
 - **图片铺满预览区用 cover（`maxOf`）不是 contain（`minOf`）**：投屏预览 `mirrorBaseScale` 原用 `minOf` → 16:9 画面进竖屏窄长条上下大黑边。预览窗口语义就是「看画面」，要铺满并让 ImageView 自己裁掉溢出。
-- 🎨 **「点桌面图标 → splash」之间 0.5~1s 空档是系统行为，改不掉**。正确做法：**启动画面就等于「系统启动窗口（windowBackground）」这一层，不要在 Activity 里再叠 splash**（叠了反而多一次淡入淡出、图标也偏小 —— 2026-10-03 用户最终定案）。给对应 Activity 单独一个启动主题 `AppThemeStarting`（parent=`AppTheme`，**只覆盖 `android:windowBackground`** 指向 layer-list：纯黑 + 居中 `@mipmap/ic_main`），Manifest 里该 Activity 加 `android:theme="@style/AppThemeStarting"`（`application` 保持原主题）。
-  - 图标要**显式放大**：`@mipmap/ic_main` 在 xxxhdpi 只有 192px（=64dp），不加 `android:width/height` 会显得很小；用 `item android:width="160dp" android:height="160dp" android:gravity="center"`。
+- 🎨 **「点桌面图标 → splash」之间 0.5~1s 空档是系统行为，改不掉**。正确做法：**启动画面就等于「系统启动窗口（windowBackground）」这一层，不要在 Activity 里再叠 splash**（叠了反而多一次淡入淡出、图标也偏小 —— 2026-10-03 用户最终定案）。给对应 Activity 单独一个启动主题 `AppThemeStarting`（parent=`AppTheme`，**只覆盖 `android:windowBackground`** 指向 layer-list：底色 `#FF111318` + 居中透明底圆环 `@mipmap/ic_splash_ring`），Manifest 里该 Activity 加 `android:theme="@style/AppThemeStarting"`（`application` 保持原主题）。
+  - 图标要**显式放大**：用 `item android:width="160dp" android:height="160dp" android:gravity="center"`。
+  - ⚠️ **图标必须用「透明底」那张 `@mipmap/ic_splash_ring`，不能用 `@mipmap/ic_main`**（原因见下条）。
   - ⚠️ `windowBackground` **整个生命周期都生效**，不只在启动时 —— 必须视觉上等于普通页面背景，否则切到页面时会看到背景跳变。
   - ⚠️ layer-list 的 `android:drawable` **不接受颜色字面量**（AAPT 报 `incompatible with attribute drawable`），要么引 `@color`，要么用独立 shape drawable（别往 colors.xml 加，那要同步维护 public.xml 固定 ID 表）。
   - splash 淡出结束记得复位 `splash.alpha / icon.scale / title.alpha / translationY`，避免 Activity 重建时残留 alpha=0。
-- 🎨 **`@mipmap/ic_main` 是黑底白图案的方形 PNG**（192×192，四角也纯黑、alpha=255，**不是圆角图标**）—— 放深灰界面上就是突兀黑方块。要「显示图标」的地方背景得用**纯黑 `#FF000000`**。想确认图标真实配色：`zlib` 解 PNG 的 IDAT（颜色类型 6 = RGBA，逐行做 PNG 反滤波）。
+- 🎨 **`@mipmap/ic_main` 是黑底不透明的方形 PNG**（192×192，四角纯黑、alpha 全 255）—— 铺在 `#111318` 上就是一个突兀的**黑方块**。2026-10-05 用户报的「安卓端进入依然不是沉浸式的一个圆」就是它：底色早已与首帧同色（不闪了），但方块边界还露着。**它同时是桌面图标（Manifest `android:icon`），不能直接改。**
+  - 正解：**另生成一张透明底圆环 `@mipmap/ic_splash_ring`**（各密度 160/240/320/480/640px），专供系统启动窗口 + Activity 延续层；背景色保持 `#111318` 不动 → 屏幕上只剩一个圆，且状态栏/导航栏同色，真正沉浸。
+  - 生成方式（2026-10-05）：**PIL 按实测几何重绘**，别直接放大原图（192px 铺 160dp 会糊）。基准 192、圆心 (96,96)、外半径 64.5、内半径 49.5（环宽 15）；对角（左上→右下）渐变 stop：t0 `#FFFFFF` → t0.30 `(159,249,253)` → t0.51 `(89,183,252)` → t0.72 `(33,109,249)` → t1 `(0,20,240)`；4x 超采样画 mask 再 LANCZOS 缩回。
+  - 新增 mipmap/drawable **不需要动 `public.xml`**（那张表只锁 `type="id"`），也**不需要 clean** —— 只要新资源仅在 XML 里引用、不进 Kotlin，增量编译即可（实测 6 分钟出包，`ic_main` 的 ID `0x7f0d0000` 未被顶偏）。
+  - 想确认图标真实配色：`zlib` 解 PNG 的 IDAT（颜色类型 6 = RGBA）。
 
 ## E. 反射 / 库内部
 - ⚠️ **反射改 `private static final` 编译期常量 = 无效**（2026-10-02 实测）：`SwitchCompat.THUMB_ANIMATION_DURATION` 在 `animateThumbToCheckedState()` 里已内联成 `ldc2_w 250l`（javap 可证），运行时 `setInt` 改了没用 → 开关动画「怎么调都快」。
