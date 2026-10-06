@@ -8,6 +8,7 @@
 - **动手前先确认是不是「当初特意去掉的」**（grep `已按需求\|已移除\|按需求去掉\|已去掉\|暂时禁用\|【禁止删除】`）：远程文件管理多选框、下载通知取消系列、手机端多选/长按/Tab 栏均已作废/移除，别擅自恢复。`【禁止删除】PAW…` 注释必须保留。已删文档（`优化.md`/`路线图.md`）别再找。
 - **别搞复杂，只要他要的**——给清单就给清单，别附扫描/分析/建议。
 - **真机测试用户自己做**；PC 侧用合成数据/离屏自验。任务完成即止，不写冗长收尾。
+- **UI 改动做完就交，别自己反复跑渲染验证**（2026-10-06 用户明确：「我自己测吧，你不用帮我测试UI了」）。编译通过即可交付。
 - **拿到现象再动手，别靠猜**：遇到「还是 / 依旧」类反馈，先问清具体现象；闪退先取堆栈（`adb logcat -d -b crash` / `dumpsys dropbox --print`）；**抓不到证据就直说抓不到**，别拿推测当结论连续改几版。
 - **做组件先 grep 同类页面照抄**，别自己发明方案。
 
@@ -45,6 +46,7 @@
   `desktop/ui/_smoke_titlebar.py` 开头已加**版本闸门**：非 3.8 直接 exit 2 并提示正确命令。
 - **Python 用系统 3.8**：`F:/Program Files/python38/python.exe`，`py_compile` 查语法。ffmpeg 在 `desktop/ffmpeg/bin/ffmpeg.exe`。`desktop/settings.json` 只有 `secret_token`（默认 `541881452418845`），两端一致。
 - **桌面端改动必须重启程序才生效**。外网 `curl` 必须 `--ssl-no-revoke`；内嵌网页兼容 **Chromium 83**（`inset:0` 87+ / `flex gap` 84+ 失效）。
+- ⚠️ **`FlowLayout` 里的按钮，高度只能靠 QSS 的 padding 调**：`_do_layout()` 按 `item.sizeHint()` 直接 `setGeometry`，而 QSS 的 `min-height` 会在 polish 时覆写 `setMinimumHeight/setFixedHeight`（实测设 27 仍渲染 21）。想改高度就改 `ui/palette.py` 里对应 objectName 的 padding（如 `QPushButton#flat`）。
 - ⚠️ **桌面端明暗判定只有一个入口：`ui/palette.py` 的 `is_dark(pal=None)`**（按 `window` 底色亮度 `_luma <= 140`）。
   **绝对不要再写 `current_name() == 'dark'` 或 `'light' in get_theme()`** —— 主题键是 `ttk-light`/`ttk-dark`
   外加 win11/macos/m3/shadcn/github/vscode/nord/linear/aero 共 10 套，那些判断对 `ttk-dark` 都**恒为假**，
@@ -76,7 +78,8 @@
 
 ## 五、Android 主题 / UI 硬规则（详版见 PITFALLS.md §D）
 - AppTheme = `Theme.Material3.Dark.NoActionBar`；按钮底色**唯一色源 = `?attr/colorPrimary`（#A9C7FF）**，**不要用 `AppBackground.accent`**（accent 只做点击/选中反馈）。
-- M3 下 `<Button>` = MaterialButton，改底色**只能用 `backgroundTintList`**；⚠️ **绝不「先 `backgroundTintList=TRANSPARENT` 再 `setBackground`」**（背景整片消失、只剩一行字）。封装：`applyDarkTheme()` / `applySolidStyle()`。
+- M3 下 `<Button>` = MaterialButton，改底色**只能用 `backgroundTintList`**；⚠️ **绝不「先 `backgroundTintList=TRANSPARENT` 再 `setBackground`」**（背景整片消失、只剩一行字）。封装：`applyDarkTheme(primary)`（实心）/ `applySolidStyle()`（自定义两色）/ `applyFlatStyle()`（文字按钮：透明底+强调色字+无描边，2026-10-06 加）。
+- ⚠️ **按钮观感「以 Kotlin 为准」**：`mainactivity.kt` 绑页面时会对按钮调上面那几个封装（按角色 tag 存起来，好跟随设置页取色器实时刷新），**会覆盖 XML 里的 `style`**。所以改按钮颜色/实心与否，**XML 与 Kotlin 两边都要改**，只改一边等于没改（首帧用 XML、随后被 Kotlin 覆盖，看起来「改了没反应」）。查法：`grep -n "applyDarkTheme\|applyFlatStyle" mainactivity.kt`。
 - 弹窗一律 `MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Material3_MaterialAlertDialog)`。Switch 不写死 `thumbTint`/`trackTint`。下拉框 `backgroundTint=colorPrimary` + `popupBackground=colorSurface`。SeekBar 必须显式配色。
 - **新增 id 的正确流程**（2026-10-04 定，**务必照做**）：⚠️ id 段**不保证「z 前缀都在末尾」**
   —— 可能已有 `zSetup*` 之类占着靠后的编号，「z 前缀天然排最后」这个想当然的认知会让编号顶乱、
