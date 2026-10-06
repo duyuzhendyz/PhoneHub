@@ -46,6 +46,9 @@
   `desktop/ui/_smoke_titlebar.py` 开头已加**版本闸门**：非 3.8 直接 exit 2 并提示正确命令。
 - **Python 用系统 3.8**：`F:/Program Files/python38/python.exe`，`py_compile` 查语法。ffmpeg 在 `desktop/ffmpeg/bin/ffmpeg.exe`。`desktop/settings.json` 只有 `secret_token`（默认 `541881452418845`），两端一致。
 - **桌面端改动必须重启程序才生效**。外网 `curl` 必须 `--ssl-no-revoke`；内嵌网页兼容 **Chromium 83**（`inset:0` 87+ / `flex gap` 84+ 失效）。
+- ⚠️ **桌面端启动后不弹窗口，直接进系统托盘**（`main.py` 里 `window.hide()` + `QSystemTrayIcon`，**双击托盘图标**才显示主窗口）。
+  用户说「程序打不开」时先排除这一条 —— 很可能只是没找托盘图标。判断真有没有起来看 **58627 是否 LISTENING** + 日志有没有 `[启动] 托盘图标就绪`。
+  正常启动约 **5.8 秒**（日志里 `[启动] QApplication … | MainWindow … | 合计 …` 会写耗时）；明显变慢就是机器被别的进程占满了。
 - ⚠️ **`FlowLayout` 里的按钮，高度只能靠 QSS 的 padding 调**：`_do_layout()` 按 `item.sizeHint()` 直接 `setGeometry`，而 QSS 的 `min-height` 会在 polish 时覆写 `setMinimumHeight/setFixedHeight`（实测设 27 仍渲染 21）。想改高度就改 `ui/palette.py` 里对应 objectName 的 padding（如 `QPushButton#flat`）。
 - ⚠️ **桌面端明暗判定只有一个入口：`ui/palette.py` 的 `is_dark(pal=None)`**（按 `window` 底色亮度 `_luma <= 140`）。
   **绝对不要再写 `current_name() == 'dark'` 或 `'light' in get_theme()`** —— 主题键是 `ttk-light`/`ttk-dark`
