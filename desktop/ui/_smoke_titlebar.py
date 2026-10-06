@@ -2,8 +2,9 @@
 """标题栏/边框跟随主题的离屏自验（2026-10-05）。
 
 不连真机、不弹窗：用 QApplication + 离屏平台 + 真实 QWidget（winId 存在，DWM 调用会真跑），
-遍历 11 套主题，断言
-    1) palette.is_dark() 与主题实际明暗一致；
+遍历**软件提供的 2 套主题**（ttk-light / ttk-dark），断言
+    1) palette.is_dark() 与主题实际明暗一致（另外 9 套 SHOWCASE 调色板也一并验，
+       它们只在 ui_showcase.py 预览用，不进软件主题列表）；
     2) apply_dark_title_bar() 在浅色主题下发 0（交回系统浅色标题栏），深色下发 1；
     3) 窗口边框色 COLORREF 深色取 frame_border、浅色交回 DWMWA_COLOR_DEFAULT；
     4) 旧代码里那套 `current_name() == 'dark'` 判断确实是坏的（说明修的是真问题）；
@@ -38,10 +39,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ui import palette
 import styles
 
+# 软件真正提供的主题（设置页下拉里就这两套）
 EXPECT_DARK = {
-    'ttk-light': False, 'ttk-dark': True, 'win11': False, 'macos': False, 'm3': False,
-    'shadcn': False, 'github': True, 'vscode': True, 'nord': True, 'linear': True,
-    'aero': False,
+    'ttk-light': False, 'ttk-dark': True,
+}
+
+# 9 套现代风格已从软件主题里摘掉（只在 desktop/ui_showcase.py 里预览），
+# 但 is_dark() 是通用判定，顺手拿 SHOWCASE 的调色板验一下它对深浅仍然判得准。
+EXPECT_DARK_SHOWCASE = {
+    'win11': False, 'macos': False, 'm3': False, 'shadcn': False, 'github': True,
+    'vscode': True, 'nord': True, 'linear': True, 'aero': False,
 }
 
 fails = []
@@ -57,14 +64,19 @@ print('=== 1) is_dark() 与各主题实际明暗一致 ===')
 for key, want in EXPECT_DARK.items():
     got = palette.is_dark(palette.THEMES[key])
     check(got == want, '%-10s is_dark=%-5s (期望 %s)' % (key, got, want))
+print('  -- SHOWCASE（仅 ui_showcase.py 预览用，不属于软件主题）--')
+for key, want in EXPECT_DARK_SHOWCASE.items():
+    got = palette.is_dark(palette.SHOWCASE[key])
+    check(got == want, '%-10s is_dark=%-5s (期望 %s)' % (key, got, want))
 
 print('\n=== 2) 修复前那套判断确实是坏的（回归依据）===')
-for key in ('ttk-dark', 'github', 'nord'):
-    palette._palette_name = key
-    old_pred = (palette.current_name() == 'dark')      # 修复前的写法
-    check(old_pred is False and palette.is_dark() is True,
-          '%-10s 旧判断 current_name()=="dark" -> %s（恒假）；新 is_dark() -> %s'
-          % (key, old_pred, palette.is_dark()))
+# 旧写法 `current_name() == 'dark'` 对真实的深色主题键恒为假 ——
+# 键是 'ttk-dark'，从来就不等于 'dark'，当年就是它让深色主题下标题栏一直白底黑字。
+palette._palette_name = 'ttk-dark'
+old_pred = (palette.current_name() == 'dark')      # 修复前的写法
+check(old_pred is False and palette.is_dark() is True,
+      'ttk-dark   旧判断 current_name()=="dark" -> %s（恒假）；新 is_dark() -> %s'
+      % (old_pred, palette.is_dark()))
 
 print('\n=== 3) 真窗口：DWM 标题栏 + 边框色 ===')
 from PyQt5.QtWidgets import QApplication, QWidget

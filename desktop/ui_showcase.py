@@ -1,6 +1,11 @@
-"""风格演示窗口 —— 9 套现代界面并排，一次看完。
+"""风格演示窗口 —— 9 套现代界面并排，一次看完（**独立工具，不属于软件本体**）。
 
-和真程序用的是**同一套 QSS 与调色板**（ui/palette.py），所以窗口里看到的 = 切到该风格后真程序的样子。
+⚠️ 软件本体（设置页）现在只提供 `ttk-light` / `ttk-dark` 两套主题。
+这里预览的 9 套现代风格取自 `ui/designs.py`，通过 `palette.SHOWCASE` 单独展开，
+**不在 `palette.THEMES` 里、也不会出现在设置页下拉框中**。留着它只为对比与参考。
+
+和真程序用的是**同一套 QSS 生成器**（ui/palette.py 的 build_qss/build_palette），
+所以窗口里看到的 = 真程序切到该风格后的样子。
 
 用法：
     "F:/Program Files/python38/python.exe" desktop/ui_showcase.py
@@ -28,15 +33,16 @@ class StyleWindow(QWidget):
 
     def __init__(self, key):
         super().__init__()
-        pal = palette.THEMES[key]
-        self.setWindowTitle(palette.THEME_LABELS.get(key, key))
+        pal = palette.SHOWCASE[key]
+        title = palette.SHOWCASE_LABELS.get(key, key)
+        self.setWindowTitle(title)
         self.setFixedSize(335, 250)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(11, 9, 11, 10)
         v.setSpacing(6)
 
-        name = QLabel(palette.THEME_LABELS.get(key, key))
+        name = QLabel(title)
         name.setObjectName('name')
         v.addWidget(name)
 
@@ -86,7 +92,7 @@ class StyleWindow(QWidget):
 
 def main():
     app = QApplication(sys.argv)
-    keys = [k for k, _ in palette.theme_items() if k not in ('ttk-light', 'ttk-dark')]
+    keys = list(palette.SHOWCASE_ORDER)          # 9 套现代风格（ttk 两套不在其中）
     cols = 3
     wins = []
     for i, key in enumerate(keys):

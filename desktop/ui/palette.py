@@ -102,14 +102,35 @@ DARK = dict(
     card_border='#3D3D3D', flyout='#2B2B2B',
 )
 
+def _rgb(h):
+    return [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+
+
+def _shade(h, t):
+    """t>0 往白靠（变亮），t<0 往黑靠（变暗）。"""
+    r, g, b = _rgb(h)
+    if t >= 0:
+        return '#%02X%02X%02X' % tuple(int(v + (255 - v) * t) for v in (r, g, b))
+    k = 1 + t
+    return '#%02X%02X%02X' % tuple(int(v * k) for v in (r, g, b))
+
+
+def _luma(h):
+    r, g, b = _rgb(h)
+    return (r * 299 + g * 587 + b * 114) / 1000
+
+
 _FONT = '"Microsoft YaHei UI", "Segoe UI", sans-serif'
 _palette_name = None
 _cached_qss = {}
 
-# ============================== 可选主题 ==============================
-# 'ttk-light' / 'ttk-dark' = 前面实测复刻的本机 ttk 外观（默认）
-# 其余 9 套 = ui/designs.py 里的现代风格（与 desktop/ui_showcase.py 的演示窗口同一份数据）
-# 合计 11 套；运行时可这样核对：python -c "import sys;sys.path.insert(0,'desktop');from ui.palette import THEMES;print(len(THEMES))"
+# ============================== 主题 ==============================
+# 软件里**只有两套**：'ttk-light' / 'ttk-dark'，即上面按真机实测值复刻的 ttk 外观。
+# 核对：python -c "import sys;sys.path.insert(0,'desktop');from ui.palette import THEMES;print(len(THEMES))"
+#
+# 另外 9 套现代风格（win11/macos/m3/shadcn/github/vscode/nord/linear/aero）的配色数据
+# 仍留在 ui/designs.py，但**已从软件的 THEMES 摘掉** —— 它们只在 desktop/ui_showcase.py
+# 里并排预览用，走下面的 SHOWCASE，不参与 theme_items()、不出现在设置页下拉里。
 from .designs import STYLES as _DESIGNS      # noqa: E402
 
 
@@ -160,24 +181,31 @@ def _expand(d):
 
 THEMES = {'ttk-light': LIGHT, 'ttk-dark': DARK}
 THEME_LABELS = {'ttk-light': 'ttk 浅色（本机实测）', 'ttk-dark': 'ttk 深色（本机实测）'}
-for _d in _DESIGNS:
-    THEMES[_d['key']] = _expand(_d)
-    THEME_LABELS[_d['key']] = _d['name']
 
-# 旧值兼容：theme.json 里以前存的是 'light' / 'dark'
+# ---- 仅供 ui_showcase.py 预览：9 套现代风格，**不属于软件提供的主题** ----
+SHOWCASE = {d['key']: _expand(d) for d in _DESIGNS}
+SHOWCASE_LABELS = {d['key']: d['name'] for d in _DESIGNS}
+SHOWCASE_ORDER = [d['key'] for d in _DESIGNS]
+
+# 旧值兼容：theme.json 里以前存过 'light' / 'dark'，以及那 9 套现代风格。
+# 'light'/'dark' 直接映射；已下架的风格按它自己的明暗退到对应 ttk 主题
+# （原先选 nord/vscode 这种深色的，不该被甩到浅色上闪一下白）。
 _ALIAS = {'light': 'ttk-light', 'dark': 'ttk-dark'}
+_RETIRED = {k: ('ttk-dark' if _luma(v['window']) <= 140 else 'ttk-light')
+            for k, v in SHOWCASE.items()}
 
 
 def resolve(name):
-    """把外部传来的名字归一到 THEMES 的键（未知值退回 ttk-light）。"""
+    """把外部传来的名字归一到 THEMES 的键（未知值一律退回 ttk-light）。"""
     name = _ALIAS.get(name, name)
-    return name if name in THEMES else 'ttk-light'
+    if name in THEMES:
+        return name
+    return _RETIRED.get(name, 'ttk-light')
 
 
 def theme_items():
-    """[(key, 显示名)]，给设置页的下拉框用。"""
-    order = ['ttk-light', 'ttk-dark'] + [d['key'] for d in _DESIGNS]
-    return [(k, THEME_LABELS[k]) for k in order]
+    """[(key, 显示名)]，给设置页的下拉框用 —— 只有软件真正提供的两套。"""
+    return [(k, THEME_LABELS[k]) for k in ('ttk-light', 'ttk-dark')]
 
 
 def current_name():
@@ -207,11 +235,11 @@ def color(key):
 def is_dark(pal=None):
     """当前（或给定）调色板是不是深色 —— **唯一的明暗判定入口**。
 
-    ⚠️ 以前各处判断明暗是写 `current_name() == 'dark'` / `== 'dark'`，但主题键早就
-    换成了 `ttk-dark`（外加 win11/macos/github/vscode/nord… 共 10 套），**永远不等于
-    'dark'** → 标题栏的 DWM 暗色属性永远设不上、深色主题下标题栏仍是白底黑字。
+    ⚠️ 以前各处判断明暗是写 `current_name() == 'dark'`，但主题键一直是 `ttk-light` /
+    `ttk-dark`（更早还有 win11/macos/github/vscode/nord 那一批），**永远不等于 'dark'**
+    → 标题栏的 DWM 暗色属性永远设不上、深色主题下标题栏仍是白底黑字。
     这里改成按窗口底色的亮度判断（`_luma <= 140`，与 `_overrides()` 里算 light 的阈值一致），
-    新增任何深色主题都自动生效，不需要再补一处 `== 'ttk-dark'`。
+    以后再加任何深色主题都自动生效，不需要再补一处 `== 'ttk-dark'`。
     """
     c = pal or current()
     try:
@@ -281,24 +309,6 @@ def apply(app=None):
         return
     app.setPalette(build_palette())
     app.setStyleSheet(build_qss())
-
-
-def _rgb(h):
-    return [int(h[i:i + 2], 16) for i in (1, 3, 5)]
-
-
-def _shade(h, t):
-    """t>0 往白靠（变亮），t<0 往黑靠（变暗）。"""
-    r, g, b = _rgb(h)
-    if t >= 0:
-        return '#%02X%02X%02X' % tuple(int(v + (255 - v) * t) for v in (r, g, b))
-    k = 1 + t
-    return '#%02X%02X%02X' % tuple(int(v * k) for v in (r, g, b))
-
-
-def _luma(h):
-    r, g, b = _rgb(h)
-    return (r * 299 + g * 587 + b * 114) / 1000
 
 
 def _overrides(c):
