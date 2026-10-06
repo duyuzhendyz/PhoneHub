@@ -12,9 +12,13 @@
   启动窗口消失、rootFrame 背景顶上来时颜色跳一档。
   现在底色 = AppBackground.PAGE_BG = #FF111318，与首帧同色，跳变消除。
 
-  图标大小：160dp。@mipmap/ic_main 在 xxxhdpi 下只有 192px（=64dp），
-  直接铺满窗口会显得很小，所以用 item 的 width/height 显式放大。
-  它是「黑底白图案」的方形 PNG，所以底色接近黑时看不出方块边界。
+  图标：@mipmap/ic_splash_ring（**透明底**的蓝色渐变圆环，160dp）。
+  ⚠️ 不能用 @mipmap/ic_main —— 那张是「黑底不透明」的方形 PNG
+  （192×192，四角纯黑、alpha=255），铺在 #FF111318 上会露出一个突兀的
+  **黑方块**，看起来就不是「沉浸式的一个圆」了。
+  ic_splash_ring 是按 ic_main 实测的几何/渐变重绘的透明底版本，
+  背景上只剩圆环本身；各密度均已生成（160~640px，矢量级清晰）。
+  注意 ic_main 仍是桌面图标（Manifest 的 android:icon），不要动它。
 
   ⚠️ 若要再加回 Activity 内的 splash 动画，务必注意：
      overlay 必须是 rootFrame 的**最后一个子 View**（先加的在下层会被盖住）。
@@ -28,6 +32,6 @@
         android:width="160dp"
         android:height="160dp"
         android:gravity="center">
-        <bitmap android:src="@mipmap/ic_main" />
+        <bitmap android:src="@mipmap/ic_splash_ring" />
     </item>
 </layer-list>

@@ -1280,14 +1280,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchTab(index: Int, forward: Boolean = true, anchor: View? = null, slide: Boolean = false) {
         if (currentTab == index && pageContainer.childCount > 0) return
-        val oldView = pageContainer.getChildAt(0)
+
+        // 只有**底部栏切换**用平移（调用方显式传 slide = true，这也是之前明确要求的）；
+        // 其余一律圆形揭示。原来还按「目标页是不是首页」分流，导致一开一关两种动画对不上。
+        val useSlide = slide
+        // 先把目标页拿到手（getPageView 不依赖容器）：下面的打断逻辑要用它判断
+        // 「别误伤马上要复用的那一页」。
         val newView = getPageView(index)
+
+        // ===== 打断上一次没播完的转场 =====
+        // 必须在取 oldView **之前**调用：它会摘掉「正在揭示的那一层」，
+        // 并返回该层此刻的揭示半径 —— 新页面就以这个半径、同一个圆心接着扩散。
+        // 返回 null 表示上一次转场已经播完，没有可接管的进度。
+        val resumeRadius = interruptOngoingTransition(keepInterrupted = useSlide, target = newView)
+
+        val oldView = topPage()
         val fromTab = currentTab
         // 离开旧页面时清理后台资源
         if (currentTab != index) {
             cleanupPageResources(currentTab)
         }
         currentTab = index
+
+        // newView 可能已经躺在容器里了（打断后要回到刚离开的那一页），先摘下来，
+        // 否则下面的 addView 会抛「The specified child already has a parent」。
+        if (newView.parent === pageContainer) pageContainer.removeView(newView)
 
         // 进入投屏页时检测无障碍服务是否开启
         if (index == 8 && PhoneHubAccessibilityService.instance == null) {
@@ -1302,19 +1319,14 @@ class MainActivity : AppCompatActivity() {
         
         
 
-        // 先取消上一次未播完的动画，避免快速切换时并发动画 + 并发 add/remove 闪退。
-        revealAnimator?.cancel()
-        revealAnimator = null
+        // 上一次未播完的动画已在上面 interruptOngoingTransition() 里被接管掉了。
+        // ⚠️ 这里**不能**再 cancel：cancel 会立刻摘掉圆形裁切、让页面「啪」地全显，
+        //    那一下正是打断动画要消除的跳变。
 
         // 需求：「关闭动画是反向的开启动画」。
-        //
-        // 所以这里不再按「目标页是不是首页」来分流（原来 useSlide = index == 0 || slide，
-        // 结果是「从首页点进功能 = 圆形揭示，从功能返回首页 = 平移」—— 一开一关两种动画，
-        // 关起来跟开起来对不上）。
-        // 现在只有**底部栏切换**用平移（调用方显式传 slide = true，这也是之前明确要求的）；
-        // 其余一律圆形揭示：开启时半径 0 → 对角线（圆心 = 被点的那颗按钮），
+        // 圆形揭示：开启时半径 0 → 对角线（圆心 = 被点的那颗按钮），
         // 关闭时半径对角线 → 0、收回**同一个圆心**，即开启动画的倒放。
-        val useSlide = slide
+        // （useSlide 已在上面定好：只有底部栏切换用平移。）
 
         if (useSlide) {
             val slideMs = SLIDE_MS
@@ -1329,11 +1341,10 @@ class MainActivity : AppCompatActivity() {
                 val fromLeft = index < fromTab
                 val startX = if (fromLeft) -width else width
 
-                // 顺序很关键：**旧页面先加、新页面后加**。FrameLayout 里后加的子 View 画在上面；
-                // 上一版把旧页面加在后面，旧页面是满屏不透明的，直接把滑进来的新页面盖住 ——
-                // 表现就是「通过底部条切换的动画没了」。
-                pageContainer.removeAllViews()
-                pageContainer.addView(oldView)
+                // ⚠️ 不再 removeAllViews()：底下那些层要留着 —— 打断时被摘掉的是
+                //    「正在动的那一层」，更早的层得继续垫在下面，否则滑出去的地方会
+                //    露出空背景。（每一层的移除由它自己那次转场的收尾负责。）
+                //    顺序仍然成立：newView 后加 → 画在 oldView 上面。
                 pageContainer.addView(newView)
 
                 // 生硬感的来源：旧页面**完全静止**、只是被动地被新页面盖住，看着像两张图硬切。
@@ -1341,7 +1352,13 @@ class MainActivity : AppCompatActivity() {
                 // 新页面走在它上面。两者同向运动，读起来才是一个连贯的「推进」动作。
                 val oldEndX = if (fromLeft) width * 0.30f else -width * 0.30f
                 newView.translationX = startX
+                // ⚠️ alpha 也要复位：打断后 newView 可能是**被复用**的页面，
+                //    它上一条动画（作为「滑出页」）已经把 alpha 压到 0.72 附近了，
+                //    不复位就会半透明地滑进来。
+                newView.alpha = 1f
                 oldView.alpha = 1f
+                // 记下正在动的两页：下一次切换打断时要把它们**快速走完**（见 interruptOngoingTransition）。
+                activeSlide = SlideSnapshot(oldView, newView, oldEndX)
                 newView.doOnPreDraw {
                     staggerChildrenIn(newView, animMs(40L))
                     // M3 emphasized 曲线：起步快、尾巴长，比纯减速更有「惯性」
@@ -1351,6 +1368,7 @@ class MainActivity : AppCompatActivity() {
                         .setDuration(slideMs)
                         .setInterpolator(curve)
                         .withEndAction {
+                            activeSlide = null
                             if (oldView.parent != null && oldView !== newView) {
                                 pageContainer.removeView(oldView)
                             }
@@ -1380,8 +1398,9 @@ class MainActivity : AppCompatActivity() {
 
             if (forward) {
                 if (oldView != null && oldView !== newView) {
-                    // 先记下本次开启的圆心（屏幕坐标），关闭时要沿原路收回它
-                    lastRevealCenter = screenCenterOf(newView, anchor)
+                    // 圆心：接管（打断）时**沿用上一次的圆心**，圈才接得上；
+                    // 全新开启时才用被点按钮的位置。顺便记下它，关闭时要沿原路收回。
+                    if (resumeRadius == null) lastRevealCenter = screenCenterOf(newView, anchor)
                     pageContainer.addView(newView)
                     // doOnPreDraw 可能被触发**多次**：下面 addRevealScrim() 会往 newView 里 addView，
                     // 又一次 requestLayout，这个 lambda 就再跑一遍 —— 整套入场序列被重复启动：
@@ -1401,7 +1420,8 @@ class MainActivity : AppCompatActivity() {
                         // 层次感：在**背景层**铺一层比当前背景略深的底色。
                         // 淡出时机见下（与组件淡入重叠，避免出现纯黑空档）。
                         val scrim = addRevealScrim(newView)
-                        revealCircle(newView, localCenterOf(newView, lastRevealCenter), 0f, maxRadius) {}
+                        // 起始半径：被打断过就从当时那个半径接着长，否则从圆心 0 开始。
+                        revealCircle(newView, localCenterOf(newView, lastRevealCenter), resumeRadius ?: 0f, maxRadius) {}
                         // ⚠️ scrim 淡出的时机：原来等 staggerTotal（整页组件全部淡入完）
                         // 才开始淡出，而淡出本身还要 220ms —— 中间那段就是「扩散动画结束后
                         // 整页纯黑 0.几秒」。现在提前到揭示动画播到一半就开始淡出，
@@ -1421,9 +1441,10 @@ class MainActivity : AppCompatActivity() {
                     // 反向揭示：新页面先垫在下面，旧页面的圆从对角线收回圆心 → 露出新页面。
                     // 圆心优先用上次开启时记下的那个（= 原路），拿不到才退回菜单按钮。
                     val back = lastRevealCenter ?: screenCenterOf(oldView, anchor)
-                    pageContainer.removeAllViews()
-                    pageContainer.addView(newView)
-                    pageContainer.addView(oldView)
+                    // ⚠️ 不再 removeAllViews()：newView 通常已经躺在容器最底层（上一次的页），
+                    //    把它挪回最底即可；只有它已被清理过才补加。oldView 本来就在最上层，不用重加。
+                    if (newView.parent === pageContainer) pageContainer.removeView(newView)
+                    pageContainer.addView(newView, 0)
                     oldView.doOnPreDraw {
                         if (oldView.parent != null) {
                             // 返回时露出的新页面（通常是首页）同样逐项渐显。
@@ -1431,7 +1452,8 @@ class MainActivity : AppCompatActivity() {
                             // 关闭同样是「反向的开启动画」：先铺同款深色底，
                             // 圆收回圆心的同时把深色底一起淡出，进出观感对称。
                             val scrim = addRevealScrim(oldView)
-                            revealCircle(oldView, localCenterOf(oldView, back), maxRadius, 0f) {
+                            // 起始半径：被打断过就从当时那个半径继续收，否则从满屏开始。
+                            revealCircle(oldView, localCenterOf(oldView, back), resumeRadius ?: maxRadius, 0f) {
                                 fadeOutRevealScrim(scrim)
                                 if (oldView.parent != null) pageContainer.removeView(oldView)
                             }
@@ -1462,7 +1484,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun handlePageSwipe(dir: Int) {
         val now = System.currentTimeMillis()
-        if (now - lastBottomSwitchAt < BOTTOM_DEBOUNCE_MS) return
+        if (now - lastBottomSwitchAt < SWIPE_DEBOUNCE_MS) return
         val target = if (dir > 0) 0 else 16
         if (currentTab == target) return
         // 只处理首页/设置这一对，别的页面滑不动
@@ -1661,11 +1683,54 @@ class MainActivity : AppCompatActivity() {
     /** 单页参与交错渐显的最大项数。放宽收集范围后，16 项容易在长页面上被截断。 */
     private val STAGGER_MAX_ITEMS = 28
 
-    /** 底栏连点防抖窗口（要略大于转场时长，避免动画没播完就被下一次切换打断）。 */
-    private val BOTTOM_DEBOUNCE_MS get() = animMs(460L)
+    /**
+     * 左右滑动切页的防抖窗口（一次滑动手势只触发一次切换）。
+     * ⚠️ 底栏**点击**不再用它 —— 连点要能打断正在播的转场。
+     */
+    private val SWIPE_DEBOUNCE_MS get() = animMs(460L)
 
     /** 当前正在播放的揭示动画；切换时先 cancel，避免并发导致闪退。 */
     private var revealAnimator: android.animation.Animator? = null
+
+    /**
+     * 当前圆形揭示的「进度快照」，用来在被打断时把**此刻的半径**反推出来。
+     *
+     * 为什么需要：官方 `ViewAnimationUtils.createCircularReveal` 返回的是 final 的
+     * `RevealAnimator`，**读不到当前半径、也改不了剩余时长** —— 动画一开跑就只能
+     * 等它播完、或者 cancel 掉让页面「啪」地全显，做不出打断。
+     * 这里自己按「起始半径 + 时长 + 插值器」反推当前半径，打断时新页面就以这个半径、
+     * 同一个圆心接着扩散，视觉上是一个圈换了内容继续长，既不回跳也不闪。
+     *
+     * ⚠️ 插值公式必须与 [revealCircle] 里用的 `DecelerateInterpolator(1.6f)` 一致：
+     *    f(t) = 1 - (1-t)^(2 × 1.6) = 1 - (1-t)^3.2
+     */
+    private class RevealSnapshot(
+        val fromR: Float,
+        val toR: Float,
+        val durationMs: Long,
+        val startedAt: Long
+    ) {
+        fun radiusAt(now: Long): Float {
+            if (durationMs <= 0L) return toR
+            val t = ((now - startedAt).toFloat() / durationMs).coerceIn(0f, 1f)
+            val f = 1f - Math.pow((1f - t).toDouble(), 3.2).toFloat()
+            return fromR + (toR - fromR) * f
+        }
+    }
+
+    private var activeReveal: RevealSnapshot? = null
+
+    /** 平移转场里正在动的两页（滑出的 [out] / 滑入的 [inn]）与滑出终点，打断时要把它们快速走完。 */
+    private class SlideSnapshot(val out: View, val inn: View, val outEndX: Float)
+
+    private var activeSlide: SlideSnapshot? = null
+
+    /** 被打断的转场「加速收尾」用的时长：远短于正常时长，让新转场尽快接管。 */
+    private val RUSH_MS get() = animMs(140L)
+
+    /** 容器里最上面那层 = 当前正在显示（或正在揭示）的页面。 */
+    private fun topPage(): View? =
+        if (pageContainer.childCount > 0) pageContainer.getChildAt(pageContainer.childCount - 1) else null
 
     /**
      * 上一次「开启页面」时用的揭示圆心（**屏幕坐标**）。
@@ -1797,15 +1862,77 @@ class MainActivity : AppCompatActivity() {
             view, cx, cy, from.coerceAtLeast(0f), to.coerceAtLeast(0f)
         )
         revealAnimator = anim
-        anim.duration = REVEAL_MS
+        val duration = REVEAL_MS
+        anim.duration = duration
         anim.interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+        // 记下这次揭示的「进度快照」：官方 Animator 读不到当前半径，
+        // 打断时靠它反推（见 interruptOngoingTransition）。
+        activeReveal = RevealSnapshot(from, to, duration, System.currentTimeMillis())
         anim.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationEnd(a: android.animation.Animator) {
-                if (revealAnimator === a) revealAnimator = null
+                if (revealAnimator === a) {
+                    revealAnimator = null
+                    activeReveal = null
+                }
                 onEnd()
             }
         })
         anim.start()
+    }
+
+    /**
+     * 打断上一次还没播完的转场，返回「圆形揭示此刻的半径」（没有在揭示则 null）。
+     *
+     * 做法**不是**「cancel 掉让它硬跳」，而是把正在揭示的那一层摘掉 ——
+     * 紧接着新页面会以**同样的半径、同样的圆心**开始扩散，它的初始圆圈正好
+     * 完全盖住被摘掉那层的可见区域，所以接缝看不出来（见 [switchTab] 里的 resumeRadius）。
+     *
+     * 平移转场则相反：把还在动的两页各自「快速走完」（ViewPropertyAnimator 从当前值
+     * 继续，所以是连续加速、不是跳变），新页面紧接着从屏幕外推进来盖住它们。
+     *
+     * @param keepInterrupted 接下来走**平移**时传 true：被中断的揭示层留在原地自己播完
+     *        （新页面从屏幕外滑进来盖住它，两层同时在动也读得通）。
+     *        走**圆形揭示**时必须传 false —— 新页面以同样的半径、同样的圆心扩散，
+     *        两者速度不同，留着的话旧层会从新圆圈边缘露出来。
+     * @param target 本次要切过去的页面：它可能正好是被中断的那一层，别误伤。
+     */
+    private fun interruptOngoingTransition(keepInterrupted: Boolean, target: View?): Float? {
+        val snapshot = activeReveal
+        val radius = snapshot?.radiusAt(System.currentTimeMillis())
+        if (snapshot != null) {
+            // 先解引用再处理：cancel 会触发 onAnimationEnd，那里会去动这两个字段。
+            activeReveal = null
+            if (!keepInterrupted) {
+                revealAnimator?.cancel()
+                revealAnimator = null
+                if (pageContainer.childCount > 1) {
+                    // 摘掉最上面那层（= 正在揭示的页）。底下那层留着 —— 它还要露在新圆圈之外。
+                    val top = pageContainer.getChildAt(pageContainer.childCount - 1)
+                    if (top !== target) pageContainer.removeViewAt(pageContainer.childCount - 1)
+                }
+            }
+            // keepInterrupted = true 时**什么都不做**：让那一层按原速把圈扩散完，
+            // 这是连续的，比 cancel 掉「啪」地全显自然得多；它的收尾回调会自己清理。
+        }
+        activeSlide?.let { st ->
+            activeSlide = null
+            st.inn.animate().cancel()
+            st.out.animate().cancel()
+            st.inn.animate().translationX(0f)
+                .setDuration(RUSH_MS)
+                .withEndAction {
+                    if (st.out !== target && st.out.parent === pageContainer) pageContainer.removeView(st.out)
+                }
+                .start()
+            // ⚠️ 若「滑出页」正是这次要切过去的目标，就别再把它滑走了 ——
+            //    它马上会被新转场重新装进容器并滑入，两个动画会互相打架。
+            if (st.out !== target) {
+                st.out.animate().translationX(st.outEndX).alpha(0.72f)
+                    .setDuration(RUSH_MS)
+                    .start()
+            }
+        }
+        return radius
     }
 
     /**
@@ -2275,11 +2402,10 @@ class MainActivity : AppCompatActivity() {
             val icon = makeFuncIcon(func, 26, resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             cell.addView(icon)
             cell.setOnClickListener {
-                // 防快速连点：切页动画（圆形揭示 320ms）未结束前的重复点击直接忽略，
-                // 避免同一帧内多次 addView/removeView + 生命周期清理并发，导致闪退。
-                val now = System.currentTimeMillis()
-                if (now - lastBottomSwitchAt < BOTTOM_DEBOUNCE_MS) return@setOnClickListener
-                lastBottomSwitchAt = now
+                // ⚠️ 这里**不再防抖吞点击**：连点要能打断正在播的转场
+                // （见 interruptOngoingTransition）。转场本身已经可接管，
+                // 不需要再靠「忽略后一次点击」来规避并发 add/remove。
+                lastBottomSwitchAt = System.currentTimeMillis()
                 selectBottomItem(i)
                 // 底部栏切换一律用平移动画，不要圆形揭示
                 onFuncClicked(func, cell, slide = true)

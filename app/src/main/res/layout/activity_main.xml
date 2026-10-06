@@ -527,12 +527,14 @@
         android:clickable="true"
         android:focusable="true">
 
+        <!-- 透明底圆环（不是 @mipmap/ic_main，那张是黑底方块）。
+             必须与 @drawable/window_splash_bg.xml 用同一张图，否则交接时会跳。 -->
         <ImageView
             android:id="@+id/zVSplashIcon"
             android:layout_width="160dp"
             android:layout_height="160dp"
             android:layout_gravity="center"
             android:contentDescription="PhoneHub"
-            android:src="@mipmap/ic_main" />
+            android:src="@mipmap/ic_splash_ring" />
     </FrameLayout>
 </FrameLayout>
