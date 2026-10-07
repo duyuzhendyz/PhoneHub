@@ -138,12 +138,22 @@ class FileManagerPage(QWidget):
         self._dlg_name = "文件"        # 状态条里显示的文件名
         self._dlg_total = 0           # 总字节数（0 = 未知）
         self._pull_thread = None      # 后台 adb pull 线程（2026-10-07）
+        self._push_thread = None      # 后台 adb push 线程（2026-10-07）
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.tree.customContextMenuRequested.connect(self._on_tree_menu)
         try:
             self.manager.connection_status_changed.connect(lambda c, ch: self._update_channel_label())
             self.manager.file_list_received.connect(self._populate_from_json)
             self.manager.file_transfer_complete.connect(self._on_file_transfer_complete)
+            # 传输状态变化 → 刷新按钮启用态（上传按钮靠这个才能在传输期间禁用）
+            # ⚠️ manager 没有 file_transfer_started 信号（别凭空造），
+            # 用实际存在的这几个：开始收=file_receive_started，
+            # 结束=complete/cancelled，暂停=paused。
+            try:
+                self.manager.file_receive_started.connect(self._on_transfer_state_changed)
+                self.manager.file_transfer_paused.connect(self._on_transfer_state_changed)
+            except Exception:
+                pass
             # 下载（手机→电脑）的真实进度：弹窗显示百分比 + 已传/总量。
             # 只是显示，不动静默下载的流程（收到文件仍自动落盘、不需要用户点接收）。
             self.manager.file_receive_started.connect(self._on_receive_started)
@@ -375,6 +385,7 @@ class FileManagerPage(QWidget):
 
     def _on_file_transfer_complete(self, file_id, file_path):
         """WiFi/ADB 通道传输完成后：如用户触发的是“打开”菜单，自动调用系统默认程序打开。"""
+        self._update_upload_enabled()      # 传输结束 → 上传按钮恢复
         pending = getattr(self, '_pending_open_after_download', None)
         self._pending_open_after_download = None
         self._close_download_progress()
@@ -593,23 +604,56 @@ class FileManagerPage(QWidget):
             self.path_input.setText(self.current_path)
             self._refresh()
 
+    # ---------------------------------------------------------------
+    # 按钮启用状态：下载看「选中项」，上传看「传输忙」
+    #
+    # 2026-10-07 用户反馈「上传文件的禁用时机不对」。原来两个按钮共用一套逻辑：
+    #   选中文件夹 → 下载和上传**都**禁用；无选中 → 都启用。
+    # 但上传是「从电脑选文件传到 current_path」，**压根不看选中项** ——
+    # 所以「选中一个文件夹就把上传禁掉」是错的（用户偏要往这个目录里传东西）。
+    # 反过来，上传真正该禁用的时机是「正在传文件」，原来完全没判。
+    # ---------------------------------------------------------------
     def _on_selection_changed(self):
-        """选中项变化时，根据选中项类型（文件/文件夹）更新按钮状态"""
+        """选中项变化 → 只更新**下载**按钮（上传不依赖选中项）。"""
         item = self.tree.currentItem()
-        if not item:
-            # 无选中：启用按钮
-            self.download_btn.setEnabled(True)
+        data = item.data(0, Qt.UserRole) if item is not None else None
+        # 下载需要一个「选中的文件」：无选中、或选中的是文件夹 → 禁用
+        self.download_btn.setEnabled(bool(data) and not data.get('is_dir'))
+        self._update_upload_enabled()
+
+    def _busy_transferring(self):
+        """当前是否正在传文件（含「上一次传输的残留状态」）。
+
+        残留那两行是照抄 `_download_selected` 的判断：传输引擎在某些路径下
+        会留下 `file_transfer_active=True` 但既没有 outgoing 也没有 id 的脏状态，
+        不清掉会让上传按钮**永久禁用**，用户只能重启。
+        """
+        try:
+            if (self.manager.file_transfer_active
+                    and not self.manager.outgoing_file_path
+                    and not self.manager.current_file_id):
+                self.manager.file_transfer_active = False
+                self.manager.transfer_in_progress = False
+            return bool(self.manager.transfer_in_progress or self.manager.file_transfer_active)
+        except Exception:
+            return False
+
+    def _update_upload_enabled(self):
+        """上传按钮只在「正在传文件」时禁用 —— 与选中项无关。"""
+        try:
+            self.upload_btn.setEnabled(not self._busy_transferring())
+        except Exception:
             self.upload_btn.setEnabled(True)
-            return
-        data = item.data(0, Qt.UserRole)
-        if data and data.get('is_dir'):
-            # 选中文件夹：禁用下载和上传按钮
-            self.download_btn.setEnabled(False)
-            self.upload_btn.setEnabled(False)
-        else:
-            # 选中文件：启用按钮
-            self.download_btn.setEnabled(True)
-            self.upload_btn.setEnabled(True)
+
+    def _on_transfer_state_changed(self, *_):
+        """传输开始/结束时刷新按钮（下载 + 上传）。"""
+        try:
+            self._update_upload_enabled()
+            self.download_btn.setEnabled(not self._busy_transferring()
+                                         and bool(self.tree.currentItem())
+                                         and not (self.tree.currentItem().data(0, Qt.UserRole) or {}).get('is_dir'))
+        except Exception:
+            pass
 
     def _mkdir(self):
         name, ok = self._show_input("新建文件夹", "名称:")
@@ -629,12 +673,14 @@ class FileManagerPage(QWidget):
             return
         remote = self.current_path.rstrip("/") + "/" + os.path.basename(file_path)
         if self.manager.current_channel == "adb":
-            try:
-                self.manager.adb_push(file_path, remote)
-                self._show_message(QMessageBox.Information, "上传成功", f"已上传到:\n{remote}")
-                self._refresh()
-            except Exception as e:
-                self._show_message(QMessageBox.Warning, "上传失败", str(e))
+            # ⚠️ adb_push 和 adb_pull 一样是 subprocess.run 同步阻塞 ——
+            # 放 UI 线程会卡死整个界面（2026-10-07 修）。丢后台线程。
+            self._start_download_progress(f"正在上传: {os.path.basename(file_path)}",
+                                          os.path.basename(file_path))
+            self._push_thread = threading.Thread(
+                target=self._adb_push_worker,
+                args=(file_path, remote), daemon=True)
+            self._push_thread.start()
         else:
             # WiFi/传输引擎发送文件
             self.manager.send_file(file_path)
@@ -724,6 +770,28 @@ class FileManagerPage(QWidget):
             self._pending_open_after_download = None
             self._close_download_progress("下载失败")
             self._show_message(QMessageBox.Warning, "下载失败", err or "未知错误")
+
+    # ==================== ADB 上传（后台线程） ====================
+
+    def _adb_push_worker(self, local, remote):
+        """后台线程里跑 adb push（同 _adb_pull_worker：subprocess 是同步阻塞的）。"""
+        try:
+            self.manager.adb_push(local, remote)
+            ok, err = True, ""
+        except Exception as e:
+            ok, err = False, str(e)
+        QTimer.singleShot(0, lambda: self._on_push_done(ok, remote, err))
+
+    def _on_push_done(self, ok, remote, err=""):
+        """adb push 完成（主线程）。"""
+        self._push_thread = None
+        self._update_upload_enabled()              # 传输结束 → 上传按钮恢复
+        if ok:
+            self._close_download_progress("上传完成: " + os.path.basename(remote))
+            self._refresh()
+        else:
+            self._close_download_progress("上传失败")
+            self._show_message(QMessageBox.Warning, "上传失败", err or "未知错误")
 
     def _switch_to_transfer_page(self):
         """切换到文件传输页面"""

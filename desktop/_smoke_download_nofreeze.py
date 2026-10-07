@@ -166,6 +166,88 @@ _asrc = inspect.getsource(cm.ConnectionManager.adb_command)
 check("(timeout or None)" in _asrc,
       "adb_command 用 `timeout or None`：传 0 时才真的不限时，其他命令仍 15s")
 
+print("\n=== 5) 上传按钮的禁用时机 ===")
+# 用户反馈「上传文件的禁用时机不对」。原来两个按钮共用一套逻辑：
+#   选中文件夹 → 下载和上传都禁用。但上传是「从电脑选文件传到 current_path」，
+#   **压根不看选中项**，所以选中文件夹就把上传禁掉是错的。
+from PyQt5.QtCore import Qt# noqa: E402
+from PyQt5.QtGui import QIcon# noqa: E402
+from PyQt5.QtWidgets import QTreeWidgetItem                # noqa: E402
+
+
+def _set_sel(kind):
+    """kind: None=无选中 / 'dir'=选中文件夹 / 'file'=选中文件"""
+    page.tree.clear()
+    if kind is None:
+        page.tree.setCurrentItem(None)
+    else:
+        it = QTreeWidgetItem(["名字", "", "", ""])
+        it.setData(0, Qt.UserRole, {"name": "名字", "is_dir": (kind == "dir"), "path": "/x/名字"})
+        page.tree.addTopLevelItem(it)
+        page.tree.setCurrentItem(it)
+    page._on_selection_changed()
+    app.processEvents()
+
+
+# 上传：任何选中状态下都该可用（它不依赖选中项）
+for kind, label in ((None, "无选中"), ("dir", "选中文件夹"), ("file", "选中文件")):
+    m.transfer_in_progress = False
+    m.file_transfer_active = False
+    _set_sel(kind)
+    check(page.upload_btn.isEnabled(),
+          "上传按钮可用（%s）—— 上传不依赖选中项" % label)
+
+# 下载：按选中项类型
+m.transfer_in_progress = False
+m.file_transfer_active = False
+_set_sel(None)
+check(not page.download_btn.isEnabled(), "下载禁用（无选中）")
+_set_sel("dir")
+check(not page.download_btn.isEnabled(), "下载禁用（选中文件夹）")
+_set_sel("file")
+check(page.download_btn.isEnabled(), "下载可用（选中文件）")
+
+# 上传：只在「正在传输」时禁用
+print()
+_set_sel("file")
+m.transfer_in_progress = True
+page._update_upload_enabled()
+check(not page.upload_btn.isEnabled(), "正在传输 -> 上传禁用")
+m.transfer_in_progress = False
+m.file_transfer_active = True
+# ⚠️ 必须给 outgoing/id 一个非空值，否则 _busy_transferring 会把它当"脏状态"清掉
+# （那正是下一条要测的东西）。这里要测的是"真实的活动传输"。
+m.outgoing_file_path = r"F:////x.mp4"
+m.current_file_id = "tid-1"
+page._update_upload_enabled()
+check(not page.upload_btn.isEnabled(), "file_transfer_active（真实传输中）-> 上传禁用")
+m.file_transfer_active = False
+m.outgoing_file_path = None
+m.current_file_id = None
+page._update_upload_enabled()
+check(page.upload_btn.isEnabled(), "传输结束 -> 上传恢复可用")
+
+# 脏状态（active=True 但既没 outgoing 也没 id）不能让按钮永久禁用
+print()
+m.file_transfer_active = True
+m.outgoing_file_path = None
+m.current_file_id = None
+_set_sel("file")
+check(page.upload_btn.isEnabled(),
+      "残留脏状态（active 但无 outgoing/id）会被清掉，不会永久禁用上传")
+
+# 上传按钮从不因选中项而禁用 —— 静态确认没有"文件夹 -> 上传禁用"的分支
+_src = open("pages/file_manager.py", encoding="utf-8").read()
+check("_update_upload_enabled" in _src, "有独立的 _update_upload_enabled")
+check("is_dir" not in _src.split("def _update_upload_enabled")[1].split("def ")[0],
+      "_update_upload_enabled 里不看 is_dir（上传与选中项无关）")
+
+print("\n=== 6) 上传也不再卡 UI 线程 + 不受 15s 超时 ===")
+_asrc = __import__("inspect").getsource(cm.ConnectionManager.adb_push)
+check("timeout=0" in _asrc, "adb_push 也传timeout=0（不限时）")
+check("def _adb_push_worker" in _src, "上传有后台线程 worker")
+check("target=self._adb_push_worker" in _src, "_upload 起后台线程而不是直接 push")
+
 print("\n" + "=" * 60)
 if fails:
     print('FAILED %d 项：' % len(fails))

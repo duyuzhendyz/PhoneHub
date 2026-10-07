@@ -2286,8 +2286,13 @@ class ConnectionManager(QObject):
             return None
 
     def adb_push(self, local_path, remote_path):
-        """ADB push文件"""
-        return self.adb_command('push', local_path, remote_path)
+        """ADB push 文件（**不限时**，2026-10-07 修）。
+
+        ⚠️ 和 `adb_pull` 同两个毛病：默认 15s 超时（大文件必失败），
+    以及 `subprocess.run` 同步阻塞（调用方放UI 线程会卡死整个界面）。
+        这里放开超时；**调用方必须在后台线程调**（见 file_manager._upload）。
+        """
+        return self.adb_command('push', local_path, remote_path, timeout=0)
 
     def adb_pull(self, remote_path, local_path):
         """ADB pull 文件（**不限时**，2026-10-07 修）。
