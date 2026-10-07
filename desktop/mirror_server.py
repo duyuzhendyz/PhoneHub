@@ -217,6 +217,43 @@ SESSION_IDLE_SEC = 5.0      # 超过这么久没有数据，视为上次会话�
 _mirror_mode = "0"
 
 
+def _kill_stale_live_windows():
+    """收掉**不属于本进程**的孤儿「手机屏幕」窗口。
+
+    ⚠️ 为什么必须有这个（2026-10-07 实测踩到）：
+    窗口是独立进程，桌面 app 被强杀 / 崩溃 / 由外部工具拉起又结束时，
+    它不会跟着退出，就成了孤儿。下次启动再开一个新窗口 → **两个窗口同时存在**，
+    两个都从 5423 拉 `/audio_stream`、都往同一个声卡放同一路声音 ——
+    两份音频错位叠加，听感正是用户报的「小块卡顿 + 刺啦刺啦」，
+    而且很容易被误判成"音频优化改坏了"。
+
+    用 psutil 按命令行特征扫（不要用 wmic，本机在黑名单里）。
+    """
+    try:
+        import psutil
+    except Exception:
+        return 0
+    me = os.getpid()
+    killed = 0
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            if p.pid == me:
+                continue
+            cl = p.info.get("cmdline") or []
+            # ⚠️ 判据必须收紧成"某个参数**以** live_window.py 结尾"。
+            # 只判 "包含这个子串" 会误伤：任何命令行里提到过这个文件名的进程
+            # （比如 `python -c "…live_window.py…"` 的调试脚本）都会被 kill。
+            # 这个函数是**真的会杀进程**的，宁可漏判也不能误杀。
+            if any(str(a).replace("\\", "/").endswith("live_window.py") for a in cl):
+                p.kill()
+                killed += 1
+        except Exception:
+            pass          # 进程可能刚好退出 / 没权限看命令行
+    if killed:
+        print("[实时] 清掉了 %d 个孤儿「手机屏幕」窗口（避免多路音频叠加）" % killed)
+    return killed
+
+
 def _open_live_window(force=False):
     """弹出独立的"手机屏幕"窗口。
 
@@ -234,6 +271,9 @@ def _open_live_window(force=False):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_window.py")
         if not os.path.exists(script):
             return
+
+        # 要新开窗口了 → 先把上次遗留的孤儿窗口收掉（见 _kill_stale_live_windows 的说明）
+        _kill_stale_live_windows()
 
         exe = sys.executable
         # 优先用 pythonw：不闪一个黑色控制台窗口
@@ -1715,6 +1755,8 @@ def start_server_thread(port=None, host="0.0.0.0"):
         except Exception as e:
             print(f"[投屏服务] 启动失败: {e}")
             return False
+        # 服务刚起来时，本进程还没有自己的窗口 → 此时存在的 live_window 都是上次遗留的孤儿
+        _kill_stale_live_windows()
         _ensure_threads()
         _server_thread = threading.Thread(target=_http_server.serve_forever,
                                           daemon=True, name="mirror-http")
