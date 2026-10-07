@@ -190,6 +190,7 @@ class NotificationListener : NotificationListenerService() {
     private var mediaHandler: android.os.Handler? = null
     private var mediaPoll: Runnable? = null
     private var lastMediaKey: String = ""
+    private var lastArtTrackKey: String = ""     // 上次已经把封面发出去的曲目
 
     /**
      * 本服务自己的 ComponentName。
@@ -256,11 +257,26 @@ class NotificationListener : NotificationListenerService() {
             val playing = s?.playbackState?.state == android.media.session.PlaybackState.STATE_PLAYING
             val art = md?.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART)
                 ?: md?.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART)
-            val key = "$title|$artist|$album|$playing|${System.identityHashCode(art)}"
+
+            // ⚠️ 去重键**不能带封面的 identityHashCode**：`getBitmap` 每次返回的是新对象，
+            // identityHashCode 每次都变 → 去重完全失效 → 每 3 秒重传一次几十 KB 的封面，
+            // 还和投屏抢同一条通道（2026-10-07 实测日志里就是每 3 秒一条）。
+            // 用「曲目 + 播放态」做键就够了。
+            val trackKey = "$title|$artist|$album"
+            val key = "$trackKey|$playing"
             if (key == lastMediaKey) return
             lastMediaKey = key
-            LogUtil.accI("上报正在播放: $title / $artist (playing=$playing, 封面=${art != null})")
-            ConnectionManager.reportNowPlaying(title, artist, album, playing, art)
+
+            // 封面只在**换曲目**时发一次：同曲目的播放/暂停、进度变化都不重传。
+            // 电脑端在 thumbnail 为空时会保留上一次的封面（见 control_panel.set_now_playing）。
+            val sendArt = if (trackKey != lastArtTrackKey) {
+                lastArtTrackKey = trackKey
+                art
+            } else {
+                null
+            }
+            LogUtil.accI("上报正在播放: $title / $artist (playing=$playing, 封面=${sendArt != null})")
+            ConnectionManager.reportNowPlaying(title, artist, album, playing, sendArt)
         } catch (e: Exception) {
             LogUtil.accW("读取媒体会话失败: ${e.message}")
         }
