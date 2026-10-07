@@ -739,15 +739,28 @@ class NotifPanel(QWidget):
             ev.accept()      # 中键等：什么都不做，别继续往下传
         return _on_press
 
-    def _open_notification(self, nf):
-        """打开手机上的这条通知（优先展开通知内容，退回打开应用）。"""
+    def _log(self, msg):
+        """写一条日志（这个类里到处在用，别再 except: pass 把问题吞了）。"""
         try:
-            self.manager.send_command("open_notification", {
-                "pkg": nf.get("package") or "",
-                "key": nf.get("key") or "",
-            })
+            self.manager.log(msg)
         except Exception:
             pass
+
+    def _open_notification(self, nf):
+        """打开手机上的这条通知（优先展开通知内容，退回打开应用）。"""
+        pkg = nf.get("package") or ""
+        key = nf.get("key") or ""
+        # ⚠️ 以前这里是 `except: pass`，失败时一点痕迹都不留 ——
+        # 用户报"点了没反应"时完全无从查证。凡是发指令都记一条日志。
+        self._log("[通知] 点击打开: pkg=%s key=%s" % (pkg, key))
+        if not pkg:
+            self._flash("这条通知没有包名，无法打开")
+            return
+        try:
+            self.manager.send_command("open_notification", {"pkg": pkg, "key": key})
+        except Exception as e:
+            self._log("[通知] 打开下发失败: %s" % e)
+            self._flash("打开失败")
 
     def _delete_notification(self, nf):
         """在手机上真的删掉这条通知（不是只删面板里的卡片）。
@@ -757,7 +770,9 @@ class NotifPanel(QWidget):
         """
         key = nf.get("key") or ""
         pkg = nf.get("package") or ""
+        self._log("[通知] 请求删除: pkg=%s key=%s" % (pkg, key))
         if not key and not pkg:
+            self._flash("这条通知无法定位")
             return
         try:
             self.manager.send_command("cancel_notification", {
@@ -766,8 +781,9 @@ class NotifPanel(QWidget):
                 "id": int(nf.get("sbn_id") or 0),
             })
             self._flash("已在手机上删除")
-        except Exception:
-            pass
+        except Exception as e:
+            self._log("[通知] 删除下发失败: %s" % e)
+            self._flash("删除失败")
 
     def _show_card_menu(self, nf, target, global_pos):
         """弹通知卡片的右键菜单（标准 Qt QMenu，跟系统风格一致）。"""

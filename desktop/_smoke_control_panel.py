@@ -387,6 +387,31 @@ _n.on_notification({"key": "T3", "package": "com.x", "app_name": "A",
 settle()
 check(len(_n._cards()) == 1, "缩略图是坏 base64 时：退化成无图，不崩")
 
+print("\n=== 4e) 手机端指令必须挂在 handleCommand 里 ===")
+# ⚠️ 我上一版的严重失误：`cancel_notification` / `open_notification` 被放进了
+# `handlePcMessage` 的另一套 when(cmd)（和 get_now_playing 同一个），
+# 而电脑端 `send_command` 发的是 action="cmd" -> `handleCommand`。
+# **Kotlin 照样编译通过**，但运行时永远走不到 —— 表现为"点了没反应"。
+# 这个坑只能靠断言防，因为编译器不管它。
+_kt = open(r"F:/PhoneHub/app/src/main/java/com/phonehub/connectionmanager.kt",
+           encoding="utf-8").read()
+_hc = _kt.index("private fun handleCommand")
+_hc_end = _kt.find("\n    private fun ", _hc + 10)
+_hc_body = _kt[_hc:(_hc_end if _hc_end > 0 else len(_kt))]
+
+for _cmd in ("cancel_notification", "open_notification"):
+    check('"%s" ->' % _cmd in _hc_body,
+          "%s 的分支在 handleCommand 里（能被 action=\"cmd\" 路由到）" % _cmd)
+
+# 桌面端下发的 action 必须是 "cmd"（和 handlePcMessage 的分支对得上）
+_cs = open("connection_manager.py", encoding="utf-8").read()
+check('"action": "cmd"' in _cs,
+      '桌面端 send_command 发的是 action="cmd"（与手机端路由一致）')
+
+# 关键字段名两���必须一致：手机端读 data["key"]/data["pkg"]
+check('data["key"]' in _hc_body and 'data["pkg"]' in _hc_body,
+      "手机端读的字段名与桌面端 send_command(extra) 一致（key/pkg）")
+
 print("\n=== 5) 正在播放（含 base64 封面）===")
 import base64                                             # noqa: E402
 import io                                                 # noqa: E402

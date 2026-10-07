@@ -1406,27 +1406,6 @@ object ConnectionManager {
                 // 电脑端明确要求授权 → 同样跳转系统授权页（用户要求：直接跳过去）
                 context?.let { openNotificationSettings(it) }
             }
-            "cancel_notification" -> {
-                // 功能10：电脑端删除手机上的通知
-                val key = data["key"]?.jsonPrimitive?.contentOrNull ?: ""
-                val pkg = data["pkg"]?.jsonPrimitive?.contentOrNull ?: ""
-                val tag = data["tag"]?.jsonPrimitive?.contentOrNull ?: ""
-                val id = data["id"]?.jsonPrimitive?.intOrNull ?: 0
-                if (key.isNotEmpty()) {
-                    NotificationListener.instance?.cancelNotificationByKey(key)
-                } else if (pkg.isNotEmpty()) {
-                    // 回退：用 pkg|tag|id 组合 key
-                    NotificationListener.instance?.cancelNotificationByKey("$pkg|$tag|$id")
-                }
-            }
-            "open_notification" -> {
-                // 2026-10-07 新增：电脑端点通知卡片 = 打开手机上的这条通知。
-                // 语义和手机上下拉点通知一致：**优先展开通知**（走它的
-                // contentIntent 跳到对应页面），没有就退回「打开该应用」。
-                val pkg = data["pkg"]?.jsonPrimitive?.contentOrNull ?: ""
-                val key = data["key"]?.jsonPrimitive?.contentOrNull ?: ""
-                NotificationListener.instance?.openNotification(pkg, key)
-            }
             "screenshot_saved" -> {
                 val screenshotMsg = data["message"]?.jsonPrimitive?.contentOrNull ?: "截图已保存到电脑"
                 scope.launch { _screenshotResult.emit(screenshotMsg) }
@@ -1831,6 +1810,31 @@ object ConnectionManager {
             }
             "recents" -> {
                 PhoneHubAccessibilityService.instance?.performRecents()
+            }
+            "cancel_notification" -> {
+                // 电脑端右键菜单「在手机上删除」：功能10。
+                // ⚠️ 这个分支**必须放在 handleCommand 里**（电脑端 send_command
+                // 发的是 action="cmd"，由 handlePcMessage 转到这里）。
+                // 我上一版误放在 handlePcMessage 的另一套 when(cmd) 里 ——
+                // Kotlin 照样编译通过，但运行时永远走不到，表现为"点了没反应"。
+                val key = data["key"]?.jsonPrimitive?.contentOrNull ?: ""
+                val pkg = data["pkg"]?.jsonPrimitive?.contentOrNull ?: ""
+                val tag = data["tag"]?.jsonPrimitive?.contentOrNull ?: ""
+                val id = data["id"]?.jsonPrimitive?.intOrNull ?: 0
+                LogUtil.connI("cancel_notification: pkg=$pkg key=$key id=$id")
+                if (key.isNotEmpty()) {
+                    NotificationListener.instance?.cancelNotificationByKey(key)
+                } else if (pkg.isNotEmpty()) {
+                    NotificationListener.instance?.cancelNotificationByKey("$pkg|$tag|$id")
+                }
+            }
+            "open_notification" -> {
+                // 电脑端单击通知卡片：语义与手机上下拉点通知一致 ——
+                // **优先展开通知**（走 contentIntent 跳到对应页面），无则退回打开应用。
+                val pkg = data["pkg"]?.jsonPrimitive?.contentOrNull ?: ""
+                val key = data["key"]?.jsonPrimitive?.contentOrNull ?: ""
+                LogUtil.connI("open_notification: pkg=$pkg key=$key")
+                NotificationListener.instance?.openNotification(pkg, key)
             }
             "open_notifications_panel" -> {
                 PhoneHubAccessibilityService.instance?.openNotifications()
