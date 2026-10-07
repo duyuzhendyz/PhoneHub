@@ -136,6 +136,9 @@ class PhoneHubService : Service() {
         renewHandler.removeCallbacks(renewRunnable)
         renewHandler.postDelayed(renewRunnable, WAKE_RENEW_INTERVAL_MS)
         registerScreenReceiver()
+        // 「正在播放」的采集挂在这里（前台服务，可靠常驻）—— 原来挂在通知监听服务上，
+        // 那个服务掉线后采集就再也不起来了（2026-10-07 改）
+        MediaWatcher.start(this)
         Log.i(TAG, "PhoneHubService created")
     }
 
@@ -205,6 +208,7 @@ class PhoneHubService : Service() {
             unregisterReceiver(screenReceiver)
         } catch (_: Exception) {
         }
+        MediaWatcher.stop()
         releaseWakeLock()
         instance = null
         Log.w(TAG, "PhoneHubService destroyed，尝试重启")

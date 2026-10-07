@@ -1372,6 +1372,11 @@ object ConnectionManager {
                     }
                 }
             }
+            "get_now_playing" -> {
+                // 电脑端控制面板打开时主动要一次（不等被动上报）——
+                // 手机只在曲目/播放态变化时上报，可能几十秒都没有新消息。
+                MediaWatcher.reportNow(force = true)
+            }
             "get_active_notifications" -> {
                 // 功能10：电脑端请求获取手机当前所有活动通知。
                 // 电脑端点了「刷新」却还没授予通知监听权限 → 直接把手机跳到系统授权页，
@@ -2764,7 +2769,7 @@ object ConnectionManager {
             "media_next" -> "next"
             else -> null
         }
-        if (action != null && NotificationListener.sendTransport(action)) return
+        if (action != null && MediaWatcher.sendTransport(action)) return
 
         // ② 拿不到媒体会话时才回退旧路径（部分 ROM 上无效，但聊胜于无）
         val acc = PhoneHubAccessibilityService.instance
