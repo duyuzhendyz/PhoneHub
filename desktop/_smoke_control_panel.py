@@ -195,7 +195,66 @@ check(visible_cards() == 8, "新增后仍全部可见（实际 %d）" % visible_
 # 清空后整块隐藏（原有行为不能丢）
 p.notifs.active.clear()
 p.notifs._rebuild()
+settle()
 check(p.notifs.isHidden(), "无通知时整块隐藏")
+
+print("\n=== 4b) 增量更新：没变的卡片必须复用对象 ===")
+# 用户反馈"不会实时添加或删除"的根因：原来每次都全量销毁重建所有卡片
+# （实测新增一条时原有卡片的对象 id 全换新）→ 整列闪烁 + 滚动位置丢失。
+_p = p.notifs
+
+
+def card_map():
+    out = []
+    for _i in range(_p.body_lay.count()):
+        _w = _p.body_lay.itemAt(_i).widget()
+        if _w is not None:
+            out.append((id(_w), getattr(_w, "_notif_key", None)))
+    return out
+
+
+for _k in ("n1", "n2", "n3"):
+    m.notification_received.emit({"key": _k, "package": "com.x", "app_name": "App",
+                                  "title": "标题" + _k, "text": "内容"})
+settle()
+base = card_map()
+check([k for _i, k in base] == ["n1", "n2", "n3"], "3 条就位：%s" % [k for _i, k in base])
+
+# 新增一条：原有 3 条的对象必须原样复用
+m.notification_received.emit({"key": "n4", "package": "com.y", "app_name": "QQ",
+                              "title": "第四条", "text": "新"})
+settle()
+after_add = card_map()
+check([k for _i, k in after_add] == ["n1", "n2", "n3", "n4"],
+      "新增后顺序正确：%s" % [k for _i, k in after_add])
+check(after_add[:3] == base, "新增时原有 3 张卡片对象被复用（没重建）")
+
+# 删除中间一条：其余必须复用
+m.notification_received.emit({"key": "n2", "cleared": True})
+settle()
+after_del = card_map()
+check([k for _i, k in after_del] == ["n1", "n3", "n4"],
+      "删除后顺序正确：%s" % [k for _i, k in after_del])
+check(after_del[0] == base[0] and after_del[1] == base[2],
+      "删除时 n1/n3 对象被复用")
+
+# 修改一条：只有它该重建，其余复用
+m.notification_received.emit({"key": "n1", "package": "com.x", "app_name": "App",
+                              "title": "改过的标题", "text": "新内容"})
+settle()
+after_mod = card_map()
+check([k for _i, k in after_mod] == ["n1", "n3", "n4"],
+      "修改后顺序不变：%s" % [k for _i, k in after_mod])
+check(after_mod[0][0] != base[0][0], "被修改的那条确实重建了")
+check(after_mod[1] == after_del[1] and after_mod[2] == after_del[2],
+      "没变的两条对象被复用")
+
+# 内容完全相同的重复上报：不许动界面（否则会闪）
+same = dict(p.notifs.active["n3"])
+before_same = card_map()
+p.notifs.on_notification(dict(same))
+settle()
+check(card_map() == before_same, "内容未变的重复上报不重建任何卡片")
 
 
 print("\n=== 5) 正在播放（含 base64 封面）===")

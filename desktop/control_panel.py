@@ -518,14 +518,105 @@ class NotifPanel(QWidget):
 
     # ---------- 数据 ----------
     def on_notification(self, n):
+        """收到一条通知的新增/更新/删除。**增量刷新**（2026-10-07）。
+
+        原来每次都 `_rebuild()` 全量销毁重建所有卡片 —— 实测新增一条时原有卡片的
+        Qt 对象 id 全部换新。表现就是：整列闪一下、滚动位置被重置、已展开的
+        回复框状态丢失。用户反馈"不会实时添加或删除"就是这个手感。
+
+        现在只动真正变化的那一条：新的建卡片、删的移除卡片、内容变了的重建它，
+        **没变的卡片对象原地保留**（滚动位置和展开状态都保住）。
+        """
         n = n or {}
-        key = n.get("key") or n.get("sbn_id") or (
-            "%s|%s|%s" % (n.get("package", ""), n.get("title", ""), n.get("text", "")))
+        key = self._key_of(n)
         if n.get("cleared"):
-            self.active.pop(key, None)
+            if key in self.active:              # 不在列表里的删除直接忽略
+                self.active.pop(key, None)
+                self._sync_cards()
         else:
-            self.active[key] = n
-        self._rebuild()
+            if self.active.get(key) != n:       # 内容没变就别动界面
+                self.active[key] = n
+                self._sync_cards(dirty={key})   # 这条要重建（内容变了）
+
+    @staticmethod
+    def _key_of(nf):
+        """通知的唯一标识：优先用 key，其次 sbn_id，最后退回内容拼。"""
+        nf = nf or {}
+        return (nf.get("key") or nf.get("sbn_id")
+                or "%s|%s|%s" % (nf.get("package", ""), nf.get("title", ""),
+                                 nf.get("text", "")))
+
+    def _cards(self):
+        """当前列表里所有通知卡片（跳过末尾那个 stretch）。"""
+        out = []
+        for i in range(self.body_lay.count()):
+            w = self.body_lay.itemAt(i).widget()
+            if w is not None:
+                out.append(w)
+        return out
+
+    def _sync_cards(self, dirty=None):
+        """把界面刷成 `self.active` 的当前内容，**复用没变的卡片**。
+
+        `dirty` 是本次"内容变了、必须重建"的 key 集合。**不传就全部复用**
+        （用于纯增删、或调用方确认内容都没变）。
+
+        算法（保持列表顺序 =通知到达顺序）：
+          1. 记下现有卡片及其 key；
+          2. 删掉 `active` 里已经没有的 key 对应的卡片；
+          3. 按 `active` 的顺序逐个 insertWidget —— Qt 会把已存在的控件搬过去，
+             搬动不会重建对象（内部 reparent），所以未变的卡片毫发无损；
+          4. 末尾补 stretch。
+
+        注意 step 3 用 `insertWidget` 而不是"先全取出再插回"：后者每插一次
+        都会触发一次 relayout，几十条通知时明显卡。前者只搬必要的。
+        """
+        items = list(self.active.values())
+        self.head_label.setText("通知（%d）" % len(items) if items else "通知")
+
+        # 1) 现有卡片：key -> widget
+        existing = {}
+        for w in self._cards():
+            k = getattr(w, "_notif_key", None)
+            if k is not None:
+                existing[k] = w
+
+        # 2) 该删的删掉（setParent(None) 是必须的，否则 widget 仍算在 layout 里）
+        #    ⚠️ 不能一边遍历 existing 一边 pop —— "dictionary changed size during
+        #    iteration"。先收集要删的，再统一删。
+        wanted = {self._key_of(nf) for nf in items}
+        dirty = set(dirty or ())
+        # 该删的（key 已不在 active 里）+ 该重建的（内容变了）
+        doomed = [(k, w) for k, w in existing.items()
+                  if k not in wanted or k in dirty]
+        for k, w in doomed:
+            existing.pop(k, None)      # 从 existing 移除 → 下面会重新建
+            self.body_lay.removeWidget(w)
+            w.setParent(None)
+            w.deleteLater()
+
+        # 3) 按 active 顺序摆位。insertWidget 会搬运已有控件，不重建对象。
+        #    ⚠️ 摆位前必须先把末尾那个 stretch 摘掉 —— 否则 insertWidget(idx, ...)
+        #    会把卡片插到 stretch **后面**，列表底部多出一段空白。
+        #    （判断要用 itemAt(i) 是不是 QLayoutItem/它的 widget() 为 None，
+        #     不能调 it.isWidget() —— QSpacerItem 没有这个方法，会 AttributeError。）
+        while self.body_lay.count():
+            it = self.body_lay.takeAt(self.body_lay.count() - 1)
+            if it.widget() is not None:
+                # 误伤：卡片不该在这里（说明上面漏了），放回去
+                self.body_lay.addItem(it)
+                break
+        for idx, nf in enumerate(items):
+            key = self._key_of(nf)
+            w = existing.get(key)
+            if w is None:
+                w = self._make_card(nf)
+            self.body_lay.insertWidget(idx, w)
+
+        # 4) 末尾补一个 stretch（卡片全部摆好之后再加，别挡在卡片后面）
+        self.body_lay.addStretch(1)
+
+        self._apply_visibility()
 
     def set_notif_access(self, ok):
         """手机上报的通知使用权状态（False → 显示「去授予」提示条）。"""
@@ -555,35 +646,18 @@ class NotifPanel(QWidget):
         self.setVisible(denied or n > 0)
 
     def _rebuild(self):
-        """**全部通知都显示**，超出部分交给滚动条。
+        """全量重建通知列表（保留是为了自检/清空后手动调用）。
 
-        ## 2026-10-07 用户要求：「永不折叠，也带上滚动条」
-
-        在此之前是「按窗口高度算能放几条，放不下就折叠 + 展开/收起按钮」。
-        那个方案要维护一整套高度预算/重算/按钮态的逻辑（`_avail_height`、
-        `_apply_fit`、`on_panel_resized`、`_rebuild_settled`…），复杂且容易出
-        边界问题（踩过：预算算错导致只显示 1 条、按钮显隐被 `_apply_visibility`
-        覆盖、resizeEvent 收不到…）。改成永远不折叠后这些全部不需要了。
+        正常路径走 `on_notification` → `_sync_cards`（增量，只动变化的那一条）。
+        这个方法给「一次性刷全部」用；同样走 `_sync_cards` 以保证只有一份逻辑。
         """
-        items = list(self.active.values())
-        n = len(items)
-        self.head_label.setText("通知（%d）" % n if n else "通知")
-
-        # 清掉旧卡片（保留末尾的 stretch）
-        while self.body_lay.count() > 1:
-            it = self.body_lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.deleteLater()
-
-        for nf in items:
-            self.body_lay.insertWidget(self.body_lay.count() - 1, self._make_card(nf))
-
-        self.scroll.verticalScrollBar().setValue(0)
-        self._apply_visibility()
+        self._sync_cards()
 
     def _make_card(self, nf):
         card = CardWidget(self.body)
+        # 把通知 key 记在卡片上：`_sync_cards` 靠它认出"这条是原来那条"，
+        # 从而复用控件而不是重建（增量更新的关键）。
+        card._notif_key = self._key_of(nf)
         cl = QVBoxLayout(card)
         cl.setContentsMargins(10, 8, 10, 8)
         cl.setSpacing(2)
