@@ -83,6 +83,11 @@ def message_handler(msgtype, msgcontext, msg):
 
 
 def main():
+    # 主进程也提一级：投屏收帧（5423）、音频搬运都在这里，
+    # CPU 被别的程序占满时（用户压缩个文件就够）不提升就会被饿死。
+    # 只到 ABOVE_NORMAL，不会把用户自己的前台工作压住 —— 见 win_priority 的说明。
+    import win_priority
+    win_priority.boost_process_priority()
     import time
     t_start = time.time()
 

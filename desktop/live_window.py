@@ -33,6 +33,9 @@ import numpy as np
 import requests
 from PIL import Image, ImageTk
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import win_priority                                   # noqa: E402
+
 try:
     import sounddevice as sd
 except Exception:
@@ -158,9 +161,14 @@ def parse_mpjpeg(buf):
 #   字节余数跨块携带（4 字节帧对齐）、180ms 预填充、断流淡入/将断淡出、
 #   落后 0.8s 强制重对齐。区别是走本地声卡（PortAudio），老电脑负担极小。
 ARATE = 48000
-ACAP = ARATE * 2                    # 环形缓冲 2s（每声道样本数）
-APREFILL = int(ARATE * 0.18)        # 预填充 180ms 后开播
-AMAXBUF = int(ARATE * 0.8)          # 缓冲超 0.8s → 丢到 0.5s 重对齐
+# 音频环形缓冲（每声道样本数）
+# ⚠️ 2026-10-07：这三个值是"抗 CPU 抢占"的关键，原来偏紧（预填充只有 180ms）——
+# 电脑一被别的进程占住 CPU，音频块迟到超过 180ms 缓冲就抽干，声卡回调只能输出静音，
+# 听感就是"断断续续"。放宽到 350ms 预填充 / 3s 容量 / 1.2s 重对齐阈值后，
+# 能吸收更长的调度抖动。代价是多约 170ms 的延迟，投屏场景可以接受。
+ACAP = ARATE * 3                    # 环形缓冲 3s
+APREFILL = int(ARATE * 0.35)        # 预填充 350ms 后开播（原 180ms）
+AMAXBUF = int(ARATE * 1.2)          # 缓冲超 1.2s → 丢到 0.5s 重对齐（原 0.8s）
 
 
 class AudioMonitor:
@@ -254,6 +262,9 @@ class AudioMonitor:
 
     # ── 网络读线程 ──
     def _reader(self):
+        # 音频搬运是延迟最敏感的一环：CPU 一被抢，块迟到就欠载（听感=断断续续）。
+        # 这条线程提到 HIGHEST，优先拿到时间片。
+        win_priority.boost_current_thread("highest")
         while self.running:
             try:
                 with requests.get(self.base + "/audio_stream", stream=True,
@@ -503,6 +514,8 @@ class LiveWindow:
         self.shown = 0
         self.fps_win_start = time.time()
         self.fps = 0.0
+        self.render_ms = None        # 每帧渲染耗时（滑动平均），状态栏显示用
+        self._last_resize = ""       # 上一次用的缩放方式（跳过/draft命中/BOX/BILINEAR）
         self.frame_size = (0, 0)
         self.frame_kb = 0.0
         self.first_frame = True
@@ -988,39 +1001,60 @@ class LiveWindow:
         self.root.after(20, self.tick)
 
     def render(self, jpeg):
+        t_dec = time.perf_counter()
         try:
             img = Image.open(io.BytesIO(jpeg))
         except Exception:
             return
+        # ⚠️ 必须在 draft() 之前把**源尺寸**记下来：draft 会把 img.size 改成
+        # 缩小后的尺寸，后面所有判断（分辨率变化、状态栏显示）都要用源尺寸。
+        src_w, src_h = img.width, img.height
 
-        if self.first_frame or (img.width, img.height) != self.frame_size:
+        if self.first_frame or (src_w, src_h) != self.frame_size:
             first = self.first_frame
             self.first_frame = False
-            self._fit_window_to(img.width, img.height)
+            self._fit_window_to(src_w, src_h)
             # 打一条到 stdout，方便自动化验证（pythonw 下无处输出，无影响）
             if first:
-                print("[窗口] 已显示第一帧 %dx%d" % (img.width, img.height), flush=True)
+                print("[窗口] 已显示第一帧 %dx%d" % (src_w, src_h), flush=True)
             else:
                 print("[窗口] 画面尺寸变化 %dx%d → %dx%d（手机横竖屏切换）" % (
-                    self.frame_size[0], self.frame_size[1], img.width, img.height), flush=True)
+                    self.frame_size[0], self.frame_size[1], src_w, src_h), flush=True)
 
         avail_w = max(self.screen.winfo_width(), 1)
         avail_h = max(self.screen.winfo_height(), 1)
-        ratio = min(avail_w / float(img.width), avail_h / float(img.height))
-        tw = max(int(img.width * ratio), 1)
-        th = max(int(img.height * ratio), 1)
+        ratio = min(avail_w / float(src_w), avail_h / float(src_h))
+        tw = max(int(src_w * ratio), 1)
+        th = max(int(src_h * ratio), 1)
 
-        # 尺寸刚好一致就跳过缩放（解码本身也要几毫秒，能省一步是一步）
-        if (tw, th) == img.size:
+        # ==================== 缩放策略（2026-10-07 实测优化）====================
+        # 这台 i5-4210U 上 PIL 的 resample 才是每帧的大头，不是解码：
+        #   400x866 → 313x677 ：LANCZOS 20.7ms / BILINEAR 12.9 / BOX 10.9 / draft+BOX 10.4
+        #   1080x2340 → 313x678：LANCZOS 91.3ms / BILINEAR 52.2 / BOX 44.9 / draft+BOX 23.5
+        # 所以：
+        #   ① 先 draft()：让 libjpeg 直接按 1/2、1/4、1/8 解码（源大时省掉整段全尺寸解码）
+        #   ② 缩小用 BOX：它本来就是面积平均，缩小时质量够用，比 LANCZOS 快 2~4 倍
+        #   ③ 放大用 BILINEAR：BOX 放大是块状马赛克，不能用
+        #   ④ 尺寸差 <3% 就干脆不缩：省掉整次 resample（肉眼也看不出来）
+        if abs(ratio - 1.0) <= 0.03:
             self.photo = ImageTk.PhotoImage(img)
+            self._last_resize = "跳过"
         else:
-            # LANCZOS：高分辨率源缩到窗口大小时细节保留最好，
-            # BILINEAR 大比例缩放是预览发糊的主要原因之一
-            self.photo = ImageTk.PhotoImage(img.resize((tw, th), Image.LANCZOS))
+            img.draft("RGB", (tw, th))          # 会改 img.size，所以下面用它重新判断
+            if (tw, th) == img.size:
+                self.photo = ImageTk.PhotoImage(img)
+                self._last_resize = "draft命中"
+            else:
+                filt = Image.BOX if (tw, th) < img.size else Image.BILINEAR
+                self.photo = ImageTk.PhotoImage(img.resize((tw, th), filt))
+                self._last_resize = "BOX" if filt is Image.BOX else "BILINEAR"
         self.screen.configure(image=self.photo, text="")
         self.screen.image = self.photo       # 必须留引用，否则会被回收
+        # 每帧渲染耗时（滑动平均）—— 卡顿时用来判断是不是卡在 PC 端解码
+        dt = (time.perf_counter() - t_dec) * 1000.0
+        self.render_ms = dt if self.render_ms is None else (self.render_ms * 0.8 + dt * 0.2)
 
-        self.frame_size = img.size
+        self.frame_size = (src_w, src_h)      # 源尺寸（不是 draft 之后的）
         self.frame_kb = len(jpeg) / 1024.0
         self.shown += 1
         self.blank_since = time.time()
@@ -1055,6 +1089,9 @@ class LiveWindow:
             parts.append("%dx%d" % self.frame_size)
             parts.append("%.1f fps" % self.fps)
             parts.append("%.1f KB" % self.frame_kb)
+            # PC 端每帧解码+缩放耗时 —— 卡顿时一眼看出是不是卡在这（而不是网络/手机）
+            if self.render_ms is not None:
+                parts.append("渲染%.1fms" % self.render_ms)
 
         age = time.time() - self.blank_since if self.frame_size[0] else None
         if not snap["connected"]:
@@ -1097,4 +1134,8 @@ class LiveWindow:
 
 
 if __name__ == "__main__":
+    # 画面窗口是「显示 + 音频回放」进程，延迟最敏感、体量又小 ——
+    # 提到 ABOVE_NORMAL，CPU 被别的程序占满时优先保住它（见 win_priority 的说明）。
+    win_priority.boost_process_priority()
+    print("[启动] %s" % win_priority.describe(), flush=True)
     LiveWindow().run()
