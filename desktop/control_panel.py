@@ -31,7 +31,7 @@ from PyQt5.QtCore import Qt, QSize, QTimer, QRectF, QEvent, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QImage, QPainter,
                          QPainterPath, QPixmap, QLinearGradient)
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-                             QSizePolicy, QListWidgetItem, QFrame, QSlider,
+                             QSizePolicy, QListWidgetItem, QFrame, QSlider, QMenu,
                              QScrollArea, QGraphicsDropShadowEffect)
 
 from styles import _c
@@ -653,6 +653,20 @@ class NotifPanel(QWidget):
         """
         self._sync_cards()
 
+    @staticmethod
+    def _decode_thumb(b64):
+        """通知缩略图 base64 -> QPixmap；取不到/解不开返回 None。"""
+        if not b64:
+            return None
+        try:
+            raw = base64.b64decode(b64)
+            img = QImage.fromData(raw)
+            if img.isNull():
+                return None
+            return QPixmap.fromImage(img)
+        except Exception:
+            return None
+
     def _make_card(self, nf):
         card = CardWidget(self.body)
         # 把通知 key 记在卡片上：`_sync_cards` 靠它认出"这条是原来那条"，
@@ -662,7 +676,21 @@ class NotifPanel(QWidget):
         cl.setContentsMargins(10, 8, 10, 8)
         cl.setSpacing(2)
         app = nf.get("app_name") or (nf.get("package", "") or "").split(".")[-1]
+
+        # ---- 缩略图（2026-10-07 新增）----
+        # 手机端以前**完全没取**notification.largeIcon，所以每条都是纯文字。
+        # 现在手机端压到 96px 上行，这里解码后塞进左侧 32px 的圆角小图。
+        thumb_b64 = nf.get("thumbnail") or ""
         head = QHBoxLayout()
+        head.setSpacing(8)
+        pm_thumb = self._decode_thumb(thumb_b64)
+        if pm_thumb is not None:
+            ic = QLabel(card)
+            ic.setFixedSize(32, 32)
+            ic.setScaledContents(True)
+            ic.setPixmap(pm_thumb)
+            ic.setStyleSheet("background: rgba(255,255,255,26); border-radius: 6px;")
+            head.addWidget(ic, 0)
         head.addWidget(CaptionLabel(app, card))
         head.addStretch(1)
         head.addWidget(CaptionLabel(nf.get("time_str") or "", card))
@@ -689,43 +717,67 @@ class NotifPanel(QWidget):
         return card
 
     def _make_card_click(self, nf, target):
-        """给卡片（或其子控件）装一个「左键打开 / 右键删除」的事件处理器。
+        """给卡片（或其子控件）装鼠标处理器：左键打开 / 右键弹菜单。
 
-        返回一个可赋给 `mousePressEvent` 的函数：Qt 只看签名 `ev`，
-        闭包带上这条通知的数据。两个手势：
-          · 左键 → `open_notification`（手机端优先展开通知，退回打开应用）
-          · 右键 → **立刻在手机上删掉**（不是只删面板里的卡片），
-            否则会出现"面板没了、手机上还在"的错觉。
+        返回一个可赋给 `mousePressEvent` 的函数（Qt 只看签名 `ev`），
+        闭包带上这条通知的数据。
+
+        ⚠️ 右键**不能直接删**（2026-10-07 用户要求「右键弹出菜单选择删除」）：
+        右键是「可能误触」的手势，直接删不可撤销。改成弹标准 Qt 右键菜单，
+        菜单项：打开 / 在手机上删除。
         """
         def _on_press(ev):
-            if ev.button() == Qt.RightButton:
-                key = nf.get("key") or ""
-                pkg = nf.get("package") or ""
-                if key or pkg:
-                    try:
-                        self.manager.send_command("cancel_notification", {
-                            "key": key, "pkg": pkg,
-                            "tag": nf.get("sbn_tag") or "",
-                            "id": int(nf.get("sbn_id") or 0),
-                        })
-                        self._flash("已在手机上删除")
-                    except Exception:
-                        pass
+            btn = ev.button()
+            if btn == Qt.RightButton:
+                self._show_card_menu(nf, target, ev.globalPos())
                 ev.accept()
                 return
-            if ev.button() == Qt.LeftButton:
-                try:
-                    self.manager.send_command("open_notification", {
-                        "pkg": nf.get("package") or "",
-                        "key": nf.get("key") or "",
-                    })
-                except Exception:
-                    pass
+            if btn == Qt.LeftButton:
+                self._open_notification(nf)
                 ev.accept()
                 return
-            # 中键等：什么都不做，显式 accept 掉（别往下传，避免误触发卡片默认行为）
-            ev.accept()
+            ev.accept()      # 中键等：什么都不做，别继续往下传
         return _on_press
+
+    def _open_notification(self, nf):
+        """打开手机上的这条通知（优先展开通知内容，退回打开应用）。"""
+        try:
+            self.manager.send_command("open_notification", {
+                "pkg": nf.get("package") or "",
+                "key": nf.get("key") or "",
+            })
+        except Exception:
+            pass
+
+    def _delete_notification(self, nf):
+        """在手机上真的删掉这条通知（不是只删面板里的卡片）。
+
+        只删面板卡片会出现「面板没了、手机上还在」的错觉 —— 用户要的是
+        两边都清掉。手机端确认删除后会回一条 cleared 通告，面板随之移除卡片。
+        """
+        key = nf.get("key") or ""
+        pkg = nf.get("package") or ""
+        if not key and not pkg:
+            return
+        try:
+            self.manager.send_command("cancel_notification", {
+                "key": key, "pkg": pkg,
+                "tag": nf.get("sbn_tag") or "",
+                "id": int(nf.get("sbn_id") or 0),
+            })
+            self._flash("已在手机上删除")
+        except Exception:
+            pass
+
+    def _show_card_menu(self, nf, target, global_pos):
+        """弹通知卡片的右键菜单（标准 Qt QMenu，跟系统风格一致）。"""
+        menu = QMenu(target)
+        act_open = menu.addAction("打开")
+        act_open.triggered.connect(lambda: self._open_notification(nf))
+        menu.addSeparator()
+        act_del = menu.addAction("在手机上删除")
+        act_del.triggered.connect(lambda: self._delete_notification(nf))
+        menu.exec_(global_pos)
 
     def _flash(self, msg, secs=2.0):
         """在标题行闪一下提示（通知区没有别的提示通道）。

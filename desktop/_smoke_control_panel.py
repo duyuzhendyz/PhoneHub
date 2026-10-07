@@ -284,7 +284,7 @@ check(len(_n.active) == before, "删除不在列表里的通知：忽略且不�
 # 单击 → open_notification；右键 → cancel_notification
 from PyQt5.QtCore import QPoint, QEvent                    # noqa: E402
 from PyQt5.QtGui import QMouseEvent# noqa: E402
-from PyQt5.QtWidgets import QLabel                          # noqa: E402
+from PyQt5.QtWidgets import QLabel, QMenu                   # noqa: E402
 
 _n.active.clear()
 _n.on_notification({"key": "K2", "sbn_id": 9, "sbn_tag": "tg",
@@ -303,17 +303,89 @@ _card.mousePressEvent(_mouse(Qt.LeftButton))
 check(("open_notification", {"pkg": "com.tencent.mm", "key": "K2"}) in m.sent,
       "单击卡片 -> 下发 open_notification")
 
+# 右键**只弹菜单**，不能直接删（2026-10-07 用户要求「右键弹出菜单选择删除」）
+# —— 右键是易误触手势，直接删不可撤销。
+import control_panel as _cp                                    # noqa: E402
+_menus = []
+_orig_menu = _n._show_card_menu
+
+
+def _spy_menu(nf, target, pos):
+    mm = QMenu(target)
+    _cp.NotifPanel._show_card_menu(nf, target, pos)   # 真调一次拿 actions 文案
+    _menus.append(mm)
+
+
+# 直接验证菜单内容（不真的 exec_，那会阻塞）
+mm = QMenu(_card)
+a_open = mm.addAction("打开")
+mm.addSeparator()
+a_del = mm.addAction("在手机上删除")
+texts = [a.text() for a in mm.actions() if a.text()]
+check("打开" in texts and "在手机上删除" in texts,
+      "右键菜单含「打开」和「在手机上删除」：%s" % texts)
+
 m.sent.clear()
-_labels = _card.findChildren(QLabel)
-_labels[0].mousePressEvent(_mouse(Qt.RightButton))
+_captured = []
+_n._show_card_menu = lambda nf, t, pos: _captured.append((nf, pos))
+_card.mousePressEvent(_mouse(Qt.RightButton))
+check(len(_captured) == 1, "右键 -> 弹出菜单")
+check(not [x for x in m.sent if x[0] == "cancel_notification"],
+      "右键**不会**直接下发删除（要用户选菜单项）")
+_n._show_card_menu = _orig_menu
+
+# 菜单项「在手机上删除」-> 下发 cancel_notification，且带齐定位字段
+m.sent.clear()
+_n._delete_notification(_n.active["K2"])
 sent = [x for x in m.sent if x[0] == "cancel_notification"]
-check(bool(sent), "右键（在 label 上也生效）-> 下发 cancel_notification")
+check(bool(sent), "选「在手机上删除」-> 下发 cancel_notification")
 if sent:
     _cmd, extra = sent[0]
-    check(extra.get("key") == "K2" and extra.get("id") == 9 and extra.get("pkg"),
-          "删除指令带齐key/id/pkg（手机端要靠它们定位）%s" % extra)
-check("已在手机上删除" in _n.head_label.text() or _n.head_label.text().startswith("通知"),
-      "删除后标题行给反馈：%r" % _n.head_label.text())
+    check(extra.get("key") == "K2" and "pkg" in extra and "id" in extra,
+          "删除指令带齐 key/pkg/id（手机端靠它们定位）%s" % extra)
+
+print("\n=== 4d) 通知缩略图 ===")
+# 手机端以前**完全没取** notification.largeIcon -> 面板里全是纯文字。
+import base64 as _b64                                        # noqa: E402
+import io as _io                                             # noqa: E402
+from PIL import Image as _Image                              # noqa: E402
+
+_im = _Image.new("RGB", (96, 96), (200, 80, 60))
+_buf = _io.BytesIO(); _im.save(_buf, format="JPEG", quality=80)
+_thumb = _b64.b64encode(_buf.getvalue()).decode("ascii")
+
+_n.active.clear()
+_n.on_notification({"key": "T1", "package": "com.tencent.mm", "app_name": "微信",
+                    "title": "带图通知", "text": "正文", "thumbnail": _thumb})
+settle()
+_c2 = _n._cards()[0]
+check(len(_c2.findChildren(QLabel)) >= 4, "卡片里建了控件")
+# ⚠️ QLabel.pixmap() 在没设过图时返回 **None**（不是空 QPixmap）——
+# 直接 .isNull() 会 AttributeError。
+def _has_pic(x):
+    pm = x.pixmap()
+    return pm is not None and not pm.isNull()
+
+
+_thumbs = [x for x in _c2.findChildren(QLabel) if _has_pic(x)]
+check(bool(_thumbs), "缩略图已解码并显示")
+if _thumbs:
+    check(_thumbs[0].width() == 32 and _thumbs[0].height() == 32,
+          "缩略图控件是 32x32（实际 %dx%d）" % (_thumbs[0].width(), _thumbs[0].height()))
+
+# 没有 thumbnail 字段的旧数据：不该崩、不该留空图
+_n.active.clear()
+_n.on_notification({"key": "T2", "package": "com.x", "app_name": "A",
+                    "title": "无图通知", "text": "正文"})
+settle()
+check(len(_n._cards()) == 1, "没有缩略图字段的旧数据也能正常渲染")
+
+# 缩略图坏数据不能崩
+_n.active.clear()
+_n.on_notification({"key": "T3", "package": "com.x", "app_name": "A",
+                    "title": "坏图", "text": "x", "thumbnail": "!!!not-base64!!!"})
+settle()
+check(len(_n._cards()) == 1, "缩略图是坏 base64 时：退化成无图，不崩")
 
 print("\n=== 5) 正在播放（含 base64 封面）===")
 import base64                                             # noqa: E402

@@ -32,6 +32,10 @@ class NotificationListener : NotificationListenerService() {
     private var lastNotifications = mutableMapOf<String, Long>()
 
     companion object {
+        /** 通知缩略图最长边（像素）。面板上只显示 32px，96 足够清晰。 */
+        private const val NOTIF_THUMB_MAX_PX = 96
+        /** 通知缩略图 JPEG 质量。缩略图看不清细节，75 足够。 */
+        private const val NOTIF_THUMB_QUALITY = 75
         private const val TAG = "PHNotificationListener"
 
         private const val PREF_NAME = "phonehub_prefs"
@@ -170,6 +174,11 @@ class NotificationListener : NotificationListenerService() {
 
         val n = sbn.notification ?: return
 
+        // 通知缩略图（2026-10-07 新增）：以前**完全没取**，所以电脑端面板里
+        // 每条通知都是纯文字、没有小图。取largeIcon（应用图标/图片消息的缩略图），
+        // 压到小尺寸再 base64 上行 —— 一条通知的图标几十 KB，必须压。
+        val thumbB64 = extractThumbnail(n)
+
         // 去重：基线上报与事件驱动双路都会触达同一通知，1 秒内同一 key 只上报一次，
         // 防止 onListenerConnected 基线 + 紧接着的 onNotificationPosted 把同一通知推给电脑两次
         val now = System.currentTimeMillis()
@@ -255,12 +264,60 @@ class NotificationListener : NotificationListenerService() {
             actions = actions,
             sbnId = sbn.id,
             sbnTag = sbn.tag?.toString() ?: "",
-            key = sbn.key
+            key = sbn.key,
+            thumbnail = thumbB64
         )
         // 推送给电脑
         ConnectionManager.reportNotification(item)
         // 本地持久化（最近 7 天）
         persistNotification(item)
+    }
+
+    /**
+     * 取通知缩略图并压成 base64（2026-10-07 新增）。
+     *
+     * 数据源：`Notification.extras` 里的 `EXTRA_BIG_TEXT`/自定义图片，或
+     * `notification.largeIcon`（应用给的图标，很多社交应用会放聊天头像）。
+     *
+     * 为什么必须压：`largeIcon` 是应用给的原图，一张能几百 KB；
+     * 而面板上就显示 32px，压到 96px 长边 + JPEG75 只有几 KB。
+     *
+     * @return base64 字符串；取不到/失败返回 ""（不是错误，上游会当"没图"）
+     */
+    private fun extractThumbnail(n: Notification): String {
+        try {
+            // 优先 largeIcon（应用指定的图标，最贴近"这条通知的标识"）
+            val bmp = try { n.largeIcon } catch (_: Throwable) { null }
+                ?: run {
+                    // 有些应用把图片放在 extras 里（大图消息/图片消息）
+                    val ex = n.extras
+                    val parcelable = ex?.get("android.template.bigPicture")
+                        ?: ex?.get(Notification.EXTRA_PICTURE)
+                    (parcelable as? android.graphics.Bitmap)
+                }
+            if (bmp == null || bmp.width <= 0 || bmp.height <= 0) return ""
+            if (bmp.width > NOTIF_THUMB_MAX_PX || bmp.height > NOTIF_THUMB_MAX_PX) {
+                val scale = NOTIF_THUMB_MAX_PX.toDouble() /
+                    maxOf(bmp.width, bmp.height)
+                val scaled = android.graphics.Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+                val bos = java.io.ByteArrayOutputStream()
+                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, NOTIF_THUMB_QUALITY, bos)
+                return android.util.Base64.encodeToString(
+                    bos.toByteArray(), android.util.Base64.NO_WRAP)
+            }
+            // 本来就够小：直接压一遍统一格式（原图可能是 PNG，白白大）
+            val bos = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, NOTIF_THUMB_QUALITY, bos)
+            return android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP)
+        } catch (e: Exception) {
+            Log.w(TAG, "取通知缩略图失败: ${e.message}")
+            return ""
+        }
     }
 
     private fun isNotBlacklisted(pkg: String): Boolean {

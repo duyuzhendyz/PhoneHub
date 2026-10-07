@@ -526,6 +526,11 @@ object ConnectionManager {
         val sbnTag: String = "",
         val key: String = "",
         /**
+         * 通知缩略图（应用图标 / 图片消息），base64JPEG（2026-10-07 新增）。
+         * 手机端压到 96px 长边 + JPEG75，只有几 KB。取不到时是""。
+         */
+        val thumbnail: String = "",
+        /**
          * true = 这条是「通知被移除」的通告（用户在手机上下拉清掉、或应用自己 cancel）。
          *
          * ⚠️ 2026-10-07 加：电脑端 `NotifPanel.on_notification` 一直在等`cleared`
@@ -5365,6 +5370,8 @@ object ConnectionManager {
                     // ⚠️ 必须显式带上（哪怕是 false）—— 电脑端要能区分
                     // "这是一条新通知" 和 "这是某条通知被删了"。
                     put("cleared", item.cleared)
+                    // 通知缩略图：电脑端在卡片左侧显示 32px 小图
+                    if (item.thumbnail.isNotEmpty()) put("thumbnail", item.thumbnail)
                 }
             }
             sendRaw(msg.toString())
