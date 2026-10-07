@@ -2505,6 +2505,9 @@ object ConnectionManager {
                     put("volume", getCurrentMusicVolume())
                     // 添加静音状态信息
                     put("muted", isMuted)
+                    // 通知使用权是否已开：控制面板据此决定要不要提示"去授予权限"
+                    // （2026-10-07 加；不开的话面板永远收不到通知，用户不知道差在哪）
+                    put("notif_access", isNotificationListenerEnabled())
                 }
             }
             scope.launch { sendRaw(msg.toString()) }
@@ -2752,7 +2755,18 @@ object ConnectionManager {
     }
 
     private fun sendMediaKey(cmd: String) {
-        // 优先用无障碍服务执行媒体键
+        // ① 优先走 MediaController 的 transportControls —— **这才是真正有效的路径**。
+        //    原来只走下面的 AudioManager，而 dispatchMediaKeyEvent 从 API 21 起废弃、
+        //    多数 ROM 上需要系统签名，实际是空操作（用户 2026-10-07 报「无法正常暂停」）。
+        val action = when (cmd) {
+            "media_play_pause" -> "play_pause"
+            "media_prev" -> "prev"
+            "media_next" -> "next"
+            else -> null
+        }
+        if (action != null && NotificationListener.sendTransport(action)) return
+
+        // ② 拿不到媒体会话时才回退旧路径（部分 ROM 上无效，但聊胜于无）
         val acc = PhoneHubAccessibilityService.instance
         when (cmd) {
             "media_play_pause" -> acc?.performMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)

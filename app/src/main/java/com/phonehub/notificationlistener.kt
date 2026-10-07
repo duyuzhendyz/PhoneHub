@@ -33,6 +33,7 @@ class NotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "PHNotificationListener"
+
         private const val PREF_NAME = "phonehub_prefs"
         // 存储内容实际为"通知黑名单"（被屏蔽的应用包名集合）
         private const val KEY_WHITELIST = "notification_blacklist"
@@ -44,6 +45,52 @@ class NotificationListener : NotificationListenerService() {
         // 黑名单内存缓存：避免每收一条通知就重读 SharedPreferences（减少主线程 IO）
         @Volatile
         private var cachedBlacklist: Set<String>? = null
+
+        /**
+         * 用 MediaController 的 transportControls 控制当前媒体会话。
+         *
+         * ⚠️ **为什么不用 AudioManager.dispatchMediaKeyEvent**（原来是那么做的）：
+         * 它从 API 21 起就废弃了，而且多数 ROM 上要求调用方是系统或持有
+         * MEDIA_CONTENT_CONTROL —— **实际是空操作**。旧代码把它包在 try 里、
+         * 之后无条件打印"媒体键发送成功"，所以这个失效一直没暴露
+         * （用户 2026-10-07 报「无法正常暂停」才发现）。
+         *
+         * MediaController 需要「通知使用权」，而本服务就是 NotificationListenerService，
+         * 天然具备 —— 这也是唯一不需要系统签名的正规做法。
+         *
+         * @param action "play_pause" | "prev" | "next"
+         * @return true = 已下发；false = 拿不到会话（调用方回退旧路径）
+         */
+        fun sendTransport(action: String): Boolean {
+            val svc = instance ?: return false
+            return try {
+                val sessions = svc.activeSessionsForControl() ?: return false
+                // 优先挑真的有曲名的会话（有些播放器会话元数据是空的）
+                val c = sessions.firstOrNull {
+                    !it.metadata?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+                } ?: sessions.firstOrNull() ?: return false
+                // transportControls 在 Kotlin 里是非空类型（不需要 ?: 兜底，
+                // 真拿不到会抛异常，被下面的 catch 接住）
+                val tc = c.transportControls
+                when (action) {
+                    "play_pause" -> {
+                        if (c.playbackState?.state == android.media.session.PlaybackState.STATE_PLAYING) {
+                            tc.pause()
+                        } else {
+                            tc.play()
+                        }
+                    }
+                    "prev" -> tc.skipToPrevious()
+                    "next" -> tc.skipToNext()
+                    else -> return false
+                }
+                LogUtil.accI("媒体键(transport): $action")
+                true
+            } catch (e: Exception) {
+                LogUtil.accW("sendTransport($action) 失败: ${e.message}")
+                false
+            }
+        }
 
         /**
          * 请求当前系统通知黑名单（仅查询，便于 UI 显示）。
@@ -91,6 +138,10 @@ class NotificationListener : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // 先拿好 MediaSessionManager：媒体键控制（sendTransport）可能在 startMediaWatch
+        // 之前就被调用（比如电脑端在监听服务刚起来时点了暂停）
+        mediaSessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE)
+                as? android.media.session.MediaSessionManager
         refreshBlacklistCache(this)
         Log.i(TAG, "NotificationListener onCreate")
     }
@@ -140,6 +191,23 @@ class NotificationListener : NotificationListenerService() {
     private var mediaPoll: Runnable? = null
     private var lastMediaKey: String = ""
 
+    /**
+     * 本服务自己的 ComponentName。
+     * ⚠️ `getActiveSessions` / `addOnActiveSessionsChangedListener` 都要求显式传
+     * 「通知监听服务的组件名」，传 null 在部分 ROM 上拿不到会话（这正是 2026-10-07
+     * 用户报「获取不到正在播放」时排查到的点之一）。
+     */
+    private fun selfComponent() =
+        android.content.ComponentName(this, NotificationListener::class.java)
+
+    /** 当前活跃媒体会话（拿不到就返回 null，调用方据此回退）。 */
+    fun activeSessionsForControl(): List<android.media.session.MediaController>? = try {
+        mediaSessionManager?.getActiveSessions(selfComponent())
+    } catch (e: Exception) {
+        LogUtil.accW("getActiveSessions 失败: ${e.message}")
+        null
+    }
+
     private fun startMediaWatch() {
         try {
             val msm = getSystemService(Context.MEDIA_SESSION_SERVICE)
@@ -147,7 +215,7 @@ class NotificationListener : NotificationListenerService() {
             mediaSessionManager = msm
             val h = android.os.Handler(android.os.Looper.getMainLooper())
             mediaHandler = h
-            msm.addOnActiveSessionsChangedListener({ reportNowPlaying() }, null, h)
+            msm.addOnActiveSessionsChangedListener({ reportNowPlaying() }, selfComponent(), h)
             val poll = object : Runnable {
                 override fun run() {
                     reportNowPlaying()
@@ -157,9 +225,10 @@ class NotificationListener : NotificationListenerService() {
             mediaPoll = poll
             h.postDelayed(poll, 1500)
             reportNowPlaying()
+            LogUtil.accI("媒体会话监听已启动")
         } catch (e: Exception) {
             // 拿不到媒体会话（部分 ROM 限制）不算致命，面板显示"未在播放"即可
-            Log.w(TAG, "启动媒体会话监听失败", e)
+            LogUtil.accW("启动媒体会话监听失败: ${e.message}")
         }
     }
 
@@ -175,8 +244,7 @@ class NotificationListener : NotificationListenerService() {
 
     private fun reportNowPlaying() {
         try {
-            val msm = mediaSessionManager ?: return
-            val sessions = msm.getActiveSessions(null)
+            val sessions = activeSessionsForControl() ?: return
             // 优先挑真的有曲名的会话（有些播放器会话元数据是空的）
             val s = sessions.firstOrNull {
                 !it.metadata?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
@@ -191,9 +259,10 @@ class NotificationListener : NotificationListenerService() {
             val key = "$title|$artist|$album|$playing|${System.identityHashCode(art)}"
             if (key == lastMediaKey) return
             lastMediaKey = key
+            LogUtil.accI("上报正在播放: $title / $artist (playing=$playing, 封面=${art != null})")
             ConnectionManager.reportNowPlaying(title, artist, album, playing, art)
         } catch (e: Exception) {
-            Log.w(TAG, "读取媒体会话失败", e)
+            LogUtil.accW("读取媒体会话失败: ${e.message}")
         }
     }
 
