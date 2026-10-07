@@ -478,8 +478,17 @@ class NotifPanel(QWidget):
         lay.setSpacing(6)
 
         head = QHBoxLayout()
+        head.setSpacing(6)
         self.head_label = SubtitleLabel("通知", self)
         head.addWidget(self.head_label)
+        # 刷新按钮（2026-10-07 用户要求：放在「通知」文字右边）
+        # ⚠️ 必须放 addStretch **之前**，才是紧跟在标题右边；放后面会被
+        # stretch 推到最右端去。
+        self.refresh_btn = _btn(self, "刷新", self._refresh_notifications, height=24)
+        self.refresh_btn.setFixedWidth(52)
+        self.refresh_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.refresh_btn.setToolTip("重新拉取手机当前所有通知")
+        head.addWidget(self.refresh_btn)
         head.addStretch(1)
         lay.addLayout(head)
 
@@ -622,6 +631,24 @@ class NotifPanel(QWidget):
         """手机上报的通知使用权状态（False → 显示「去授予」提示条）。"""
         self._notif_access = bool(ok)
         self._apply_visibility()
+
+    def _refresh_notifications(self):
+        """点「刷新」：主动向手机要一遍当前所有活动通知。
+
+        为什么需要：手机端平时只在 `onNotificationPosted`（新增/更新）时上报，
+        `onNotificationRemoved` 之外的"静默变化"（比如通知在手机里被系统回收、
+        App 重启后没重新 post）电脑端永远不知道。手动拉一次能兜住。
+
+        刷新**不清空现有列表**：手机会逐条重发，重复的 key 由 `_sync_cards`
+        原地更新（不重建），所以看起来只是内容刷新，不会闪。
+        """
+        self._log("[通知] 手动刷新")
+        try:
+            self.manager.send_command("get_active_notifications")
+            self._flash("已请求刷新")
+        except Exception as e:
+            self._log("[通知] 刷新下发失败: %s" % e)
+            self._flash("刷新失败")
 
     def _request_perm(self):
         """让手机跳到系统的「通知使用权」设置页。

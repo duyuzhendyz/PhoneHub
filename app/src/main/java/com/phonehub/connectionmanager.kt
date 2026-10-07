@@ -1386,26 +1386,6 @@ object ConnectionManager {
                     }
                 }
             }
-            "get_now_playing" -> {
-                // 电脑端控制面板打开时主动要一次（不等被动上报）——
-                // 手机只在曲目/播放态变化时上报，可能几十秒都没有新消息。
-                MediaWatcher.reportNow(force = true)
-            }
-            "get_active_notifications" -> {
-                // 功能10：电脑端请求获取手机当前所有活动通知。
-                // 电脑端点了「刷新」却还没授予通知监听权限 → 直接把手机跳到系统授权页，
-                // 否则用户只会看到"刷不出通知"，不知道差在哪一步。
-                if (isNotificationListenerEnabled()) {
-                    NotificationListener.instance?.reportAllActiveNotifications()
-                } else {
-                    Log.i(TAG, "通知监听权限未开启 → 跳转系统授权页")
-                    context?.let { openNotificationSettings(it) }
-                }
-            }
-            "request_notif_permission" -> {
-                // 电脑端明确要求授权 → 同样跳转系统授权页（用户要求：直接跳过去）
-                context?.let { openNotificationSettings(it) }
-            }
             "screenshot_saved" -> {
                 val screenshotMsg = data["message"]?.jsonPrimitive?.contentOrNull ?: "截图已保存到电脑"
                 scope.launch { _screenshotResult.emit(screenshotMsg) }
@@ -1835,6 +1815,27 @@ object ConnectionManager {
                 val key = data["key"]?.jsonPrimitive?.contentOrNull ?: ""
                 LogUtil.connI("open_notification: pkg=$pkg key=$key")
                 NotificationListener.instance?.openNotification(pkg, key)
+            }
+            "get_now_playing" -> {
+                // 电脑端控制面板打开时主动要一次（不等被动上报）——
+                // 手机只在曲目/播放态变化时上报，可能几十秒都没有新消息。
+                MediaWatcher.reportNow(force = true)
+            }
+            "get_active_notifications" -> {
+                // 电脑端「刷新」按钮：主动拉手机当前所有活动通知。
+                // 没授予通知监听权限时直接跳系统授权页 ——
+                // 否则用户只会看到"刷不出通知"，不知道差在哪一步。
+                LogUtil.connI("get_active_notifications")
+                if (isNotificationListenerEnabled()) {
+                    NotificationListener.instance?.reportAllActiveNotifications()
+                } else {
+                    Log.i(TAG, "通知监听权限未开启 → 跳转系统授权页")
+                    context?.let { openNotificationSettings(it) }
+                }
+            }
+            "request_notif_permission" -> {
+                // 电脑端明确要求授权 → 同样跳转系统授权页（用户要求：直接跳过去）
+                context?.let { openNotificationSettings(it) }
             }
             "open_notifications_panel" -> {
                 PhoneHubAccessibilityService.instance?.openNotifications()

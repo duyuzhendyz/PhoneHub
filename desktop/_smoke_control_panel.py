@@ -412,6 +412,36 @@ check('"action": "cmd"' in _cs,
 check('data["key"]' in _hc_body and 'data["pkg"]' in _hc_body,
       "手机端读的字段名与桌面端 send_command(extra) 一致（key/pkg）")
 
+print("\n=== 4f) 手动刷新按钮 ===")
+# 2026-10-07 用户要求：在「通知」文字右边放一个刷新按钮。
+_rf = p.notifs
+check(hasattr(_rf, "refresh_btn"), "通知区有刷新按钮")
+check(_rf.refresh_btn.text() == "刷新", "按钮文案是「刷新」")
+
+# ⚠️ 必须量真实几何：放在 addStretch **之后** 会被推到最右端（就不在文字右边了）
+_lx, _lw = _rf.head_label.x(), _rf.head_label.width()
+check(_rf.refresh_btn.x() >= _lx + _lw - 2,
+      "按钮紧跟在「通知」右边（标题 x=%d 宽=%d，按钮 x=%d）"
+      % (_lx, _lw, _rf.refresh_btn.x()))
+
+m.sent.clear()
+_rf.refresh_btn.click()
+check(("get_active_notifications", None) in m.sent,
+      "点刷新 -> 下发 get_active_notifications（手机会重发全部活动通知）")
+
+# 刷新**不能**清空列表（手机逐条重发，重复 key 由 _sync_cards 原地更新）
+_n0 = len(_rf.active)
+_rf.on_notification({"key": "RF1", "package": "com.x", "app_name": "A",
+                     "title": "刷新来的", "text": "正文"})
+settle()
+check(len(_rf.active) == _n0 + 1, "刷新回来的通知被并入列表（不清空原有）")
+
+# ⚠️ get_active_notifications 之前和 cancel/open_notification 一样挂在错误的
+# when 里，桌面端**从没成功调用过**。这次一起搬进 handleCommand 了，断言钉住。
+for _c in ("get_active_notifications", "request_notif_permission", "get_now_playing"):
+    check('"%s" ->' % _c in _hc_body,
+          "%s 也在 handleCommand 里（之前挂错位置，调用不到）" % _c)
+
 print("\n=== 5) 正在播放（含 base64 封面）===")
 import base64                                             # noqa: E402
 import io                                                 # noqa: E402
