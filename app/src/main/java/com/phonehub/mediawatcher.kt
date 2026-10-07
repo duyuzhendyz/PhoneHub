@@ -135,7 +135,15 @@ object MediaWatcher {
         } else {
             null
         }
-        LogUtil.i(TAG, "上报正在播放: $title / $artist (playing=$playing, 封面=${sendArt != null}${if (force) ", 强制" else ""})")
+        // ⚠️ 这条日志要**打art 的原始尺寸**，不只是非空 —— 不同播放器给的封面规格
+        // 差一个数量级：PowerAMP 给的是文件内嵌原图（几百~上千 px），
+        // 而有些流媒体播放器给的是 64px 缩略图。只有看到数字才能区分
+        // 「我们压缩过头」还是「源头就这么小」，别再靠猜。
+        val artDesc = when {
+            art == null -> "无"
+            else -> "${art.width}x${art.height} ${art.byteCount / 1024}KB"
+        }
+        LogUtil.i(TAG, "上报正在播放: $title / $artist (playing=$playing, art=$artDesc, 上报=${sendArt != null}${if (force) ", 强制" else ""})")
         ConnectionManager.reportNowPlaying(title, artist, album, playing, sendArt)
     }
 

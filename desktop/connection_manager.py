@@ -175,6 +175,14 @@ class ConnectionManager(QObject):
         super().__init__()
         # 日志目录确保存在
         os.makedirs(self.LOG_DIR, exist_ok=True)
+
+        # 预热本地曲库索引（封面来源，见 media_library 模块说明）。
+        # 全量扫 351 个文件约 5 秒，**必须放后台线程** —— 放这儿同步做会拖慢启动 5 秒。
+        # 没索引也不影响：media_library.cover_base64 内部会按需懒建。
+        try:
+            threading.Thread(target=self._warm_music_index, daemon=True).start()
+        except Exception:
+            pass
         
         # 缓存设置（避免每次读取文件）
         self._settings_cache = {}
@@ -324,6 +332,23 @@ class ConnectionManager(QObject):
         self._start_media_monitor()
 
     # ==================== 日志方法 ====================
+
+    def _warm_music_index(self):
+        """后台预热本地曲库索引（封面来源）。
+
+        单独抽出来是为了能被 __init__ 用 daemon 线程调起 —— 扫 351 个文件
+        要 5 秒，放启动关键路径上会明显拖慢开界面。
+        """
+        try:
+            import media_library
+            n = media_library.build_index()
+            if n:
+                self.log("[曲库] 索引就绪: %d 条（目录 %s）" % (n, media_library.DEFAULT_LIB_DIR))
+            else:
+                self.log("[曲库] 未找到可用曲库：%s（封面将回退用手机上报的）"
+                         % media_library.DEFAULT_LIB_DIR)
+        except Exception as e:
+            self.log("[曲库] 索引失败: %s" % e)
 
     def log(self, msg):
         """统一的日志方法（关键信息/错误，INFO）"""
@@ -832,14 +857,37 @@ class ConnectionManager(QObject):
                 self.notification_received.emit(body)
             elif action == 'now_playing':
                 # 手机在放什么（曲名/歌手/封面 base64/播放中）。
+                #
+                # ⚠️ 手机上报的封面**不可靠**：实测 PowerAMP 给的只有 ~60px 缩略图
+                # （base64 2744 字节），面板放大到 72px 必然糊；而电脑上的曲库
+                # （media_library）有完整文件，100% 命中、主体 480x480。
+                # 所以这里**拿曲库的图替换掉**手机那张，查不到才回退用手机的。
+                # 必须在这里换（而不是面板里换）：面板拿到的就该是最终结果，
+                # 否则 UI 层要关心"这图哪来的"，两条来源会混。
+                try:
+                    from media_library import cover_base64 as _lib_cover
+                    body = dict(body or {})
+                    _orig = body.get('thumbnail') or ''
+                    _better = _lib_cover(body.get('title', ''), body.get('artist', ''),
+                                         body.get('album', ''), _orig)
+                    if _better:
+                        body['thumbnail'] = _better
+                    _phone_len = len(_orig)
+                except Exception:
+                    _phone_len = -1                # 曲库模块不可用
+
                 # 存一份最近值：控制面板可能是后打开的，靠它回填（否则要等下一次上报）。
                 self.last_now_playing = body
                 # 落一条日志：面板不显示时，靠它区分「没收到」和「收到了没渲染」
                 # （手机只在曲目/播放态变化时上报，所以这条不会刷屏）
                 try:
-                    self.log("[正在播放] 收到: %s / %s（封面 %d 字节, playing=%s）" % (
+                    _src = "曲库" if (_phone_len >= 0 and
+                                      len(body.get('thumbnail') or '') != _phone_len
+                                      ) else "手机"
+                    self.log("[正在播放] 收到: %s / %s（手机 %d 字节 -> 采用[%s] %d 字节, playing=%s）" % (
                         body.get('title', ''), body.get('artist', ''),
-                        len(body.get('thumbnail') or ''), body.get('playing')))
+                        _phone_len, _src, len(body.get('thumbnail') or ''),
+                        body.get('playing')))
                 except Exception:
                     pass
                 self.now_playing_received.emit(body)
