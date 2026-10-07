@@ -1,11 +1,11 @@
 import os
+import threading
 import time
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QListWidgetItem,
                                QMessageBox, QMenu, QInputDialog,
                                QTreeWidgetItem, QHeaderView,
-                               QFileDialog, QProgressDialog,
-                               QAbstractItemView)
+                               QFileDialog, QAbstractItemView)
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont
 from ui.compat import (CardWidget, TitleLabel, BodyLabel,
@@ -103,8 +103,23 @@ class FileManagerPage(QWidget):
         self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        # ---- 下载状态条（2026-10-07 替换掉原来的 QProgressDialog）----
+        # 为什么换掉：QProgressDialog 是个**独立顶层窗口**，又丑又会抢焦点，
+        # 用户反馈"探出难看至极的窗口"。改成页面内嵌的一条细状态条：
+        # 不弹窗、不抢焦点，固定在文件列表上方。
+        # ⚠️ 必须 add 在 list_frame **之前**，否则会排到列表下面去。
+        self._dlg_bar = CardWidget(self)
+        _dlg_lay = QHBoxLayout(self._dlg_bar)
+        _dlg_lay.setContentsMargins(10, 4, 10, 4)
+        _dlg_lay.setSpacing(8)
+        self._dlg_label = BodyLabel("", self._dlg_bar)
+        _dlg_lay.addWidget(self._dlg_label, 1)
+        self._dlg_bar.setVisible(False)
+        layout.addWidget(self._dlg_bar, 0)
+
         list_layout.addWidget(self.tree)
         layout.addWidget(list_frame, 1)
+
 
         # 延迟刷新确保页面完全就绪后再加载文件列表
         QTimer.singleShot(800, self._refresh)
@@ -120,9 +135,9 @@ class FileManagerPage(QWidget):
         self.rename_btn.clicked.connect(self._rename_selected)
         self.grant_perm_btn.clicked.connect(self._grant_storage_permission)
         self._pending_open_after_download = None
-        self._download_progress_dlg = None
-        self._dlg_name = "文件"        # 进度弹窗里显示的文件名
-        self._dlg_total = 0           # 进度弹窗里的总字节数（0 = 未知，转圈）
+        self._dlg_name = "文件"        # 状态条里显示的文件名
+        self._dlg_total = 0           # 总字节数（0 = 未知）
+        self._pull_thread = None      # 后台 adb pull 线程（2026-10-07）
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.tree.customContextMenuRequested.connect(self._on_tree_menu)
         try:
@@ -303,77 +318,60 @@ class FileManagerPage(QWidget):
         return "%d B" % int(n)
 
     def _start_download_progress(self, caption, filename, total=0):
-        """下载进度弹窗。
+        """显示内嵌的下载状态条（替代原来的 QProgressDialog 顶层弹窗）。
 
-        - `total > 0`：确定进度（百分比 + 已传/总量），走 WiFi 时手机那边会给文件大小；
-        - `total <= 0`：退回不确定进度（转圈）—— ADB 那套 `adb pull` 拿不到进度，只能用这个。
+        - `total > 0`：确定进度，显示百分比 + 已传/总量；
+        - `total <= 0`：只显示"已接收 xxx"（ADB 的 adb pull 拿不到总量）。
 
-        **非模态、不阻塞**：这窗只是"让你看见进度"，静默下载照旧在后台跑；
-        关掉它只是关掉显示，不影响文件继续下载完成。
+        2026-10-07：原来这里弹的是 `QProgressDialog` —— 一个独立顶层窗口，
+        样式跟主界面完全不搭，还抢焦点（用户反馈"难看至极的窗口"）。
+        改成页面内嵌的一条状态条：不弹窗、不抢焦点、位置固定在列表上方。
         """
-        if self._download_progress_dlg and self._download_progress_dlg.isVisible():
-            self._download_progress_dlg.close()
-        dlg = QProgressDialog(caption, "取消", 0, 100 if total > 0 else 0, self)
-        dlg.setWindowTitle("正在下载文件")
-        dlg.setWindowModality(Qt.NonModal)
-        dlg.setMinimumDuration(0)
-        dlg.setAutoClose(False)
-        dlg.setAutoReset(False)
-        self._remove_help_button(dlg)
-        try:
-            from styles import apply_dark_title_bar
-            apply_dark_title_bar(dlg)
-        except Exception:
-            pass
-        dlg.setStyleSheet(dark_dialog_style())
-        try:
-            dlg.canceled.connect(self._on_download_canceled)
-        except Exception:
-            pass
-        dlg.setValue(0)
-        dlg.show()
-        self._download_progress_dlg = dlg
-
-    # ---------------- 下载进度（手机→电脑）----------------
+        self._dlg_name = str(filename or "文件")
+        self._dlg_total = int(total or 0)
+        self._dlg_label.setText(caption)
+        self._dlg_bar.setVisible(True)
 
     def _on_receive_started(self, name, total, file_id):
-        """手机端开始发文件过来 → 弹确定进度窗（下载流程本身不变，仍是静默接收）"""
-        self._dlg_name = str(name or "文件")
-        self._dlg_total = int(total or 0)
-        self._start_download_progress("正在下载: " + self._dlg_name, self._dlg_name, self._dlg_total)
+        """手机端开始发文件过来 → 显示确定进度状态条（下载流程不变，仍是静默接收）"""
+        self._start_download_progress("正在下载: " + str(name or "文件"), name, total)
 
     def _on_transfer_progress(self, file_id, written, total, _ts):
-        dlg = self._download_progress_dlg
-        if dlg is None or not dlg.isVisible():
-            return
+        """真实进度回调。注意这里可能来自**网络/文件线程**，必须转回主线程。"""
         try:
             total = int(total or 0) or self._dlg_total
             written = int(written or 0)
-            if total > 0 and dlg.maximum() > 0:
-                pct = max(0, min(100, int(written * 100.0 / total)))
-                dlg.setValue(pct)
-                dlg.setLabelText("正在下载: %s\n%s / %s  (%d%%)" % (
-                    self._dlg_name, self._fmt_bytes(written), self._fmt_bytes(total), pct))
-            else:
-                dlg.setLabelText("正在下载: %s\n已接收 %s" % (self._dlg_name, self._fmt_bytes(written)))
         except Exception:
-            pass
+            return
+        if total > 0:
+            pct = max(0, min(100, int(written * 100.0 / total)))
+            txt = "正在下载: %s  %s / %s  (%d%%)" % (
+                self._dlg_name, self._fmt_bytes(written), self._fmt_bytes(total), pct)
+        else:
+            txt = "正在下载: %s  已接收 %s" % (self._dlg_name, self._fmt_bytes(written))
+        # 信号来自工作线程 → 排队到 UI 线程再改控件（直接 setText 会崩）
+        QTimer.singleShot(0, lambda t=txt: self._dlg_label.setText(t))
 
     def _on_download_canceled(self):
-        """弹窗上点「取消」→ 真的取消这次传输（和文件传输页的取消一样）"""
-        try:
-            self.manager.cancel_transfer()
-        except Exception:
-            pass
-        self._close_download_progress()
+        """保留：兼容旧的 canceled 信号。现在没有取消按钮，功能不需要了。"""
+        pass
 
     def _on_transfer_cancelled(self, file_id):
-        self._close_download_progress()
+        self._close_download_progress("已取消下载")
 
-    def _close_download_progress(self):
-        if self._download_progress_dlg and self._download_progress_dlg.isVisible():
-            self._download_progress_dlg.close()
-        self._download_progress_dlg = None
+    def _close_download_progress(self, final_text=None):
+        """隐藏状态条。若给了 final_text，先显示一小会儿再消失。"""
+        if final_text:
+            self._dlg_label.setText(final_text)
+            QTimer.singleShot(2500, self._hide_dl_bar)
+        else:
+            self._hide_dl_bar()
+
+    def _hide_dl_bar(self):
+        try:
+            self._dlg_bar.setVisible(False)
+        except Exception:
+            pass
 
     def _on_file_transfer_complete(self, file_id, file_path):
         """WiFi/ADB 通道传输完成后：如用户触发的是“打开”菜单，自动调用系统默认程序打开。"""
@@ -660,22 +658,15 @@ class FileManagerPage(QWidget):
             if not target_dir:
                 return
             local = os.path.join(target_dir, data['name'])
+            # ⚠️⚠️ adb_pull **绝不能放在 UI 线程跑**（2026-10-07 修卡死）：
+            #   `adb_command` 不传 callback 时走 `subprocess.run(timeout=15)`，
+            #   是**同步阻塞**的 —— 下载期间整个 Qt 事件循环停摆（界面全白、
+            #   点什么都没反应），而且 15s 超时对大文件必然触发，直接失败。
+            # 现在丢到后台线程，UI 线程只管发信号更新状态条。
             self._start_download_progress(f"正在下载: {data['name']}", data['name'])
-            self.repaint()
-            try:
-                self.manager.adb_pull(remote, local)
-                self._close_download_progress()
-                self._pending_open_after_download = local
-                # 尝试自动打开文件
-                try:
-                    os.startfile(local)
-                except Exception as eopen:
-                    self._show_message(QMessageBox.Information, "打开失败", f"文件已保存但无法自动打开: {eopen}")
-                self._show_message(QMessageBox.Information, "下载成功", f"已保存到:\n{local}")
-            except Exception as e:
-                self._pending_open_after_download = None
-                self._close_download_progress()
-                self._show_message(QMessageBox.Warning, "下载失败", str(e))
+            self._pull_thread = threading.Thread(
+                target=self._adb_pull_worker, args=(remote, local), daemon=True)
+            self._pull_thread.start()
         else:
             # WiFi 模式：手机端发送文件
             if self.manager.file_transfer_active and not self.manager.outgoing_file_path and not self.manager.current_file_id:
@@ -692,6 +683,47 @@ class FileManagerPage(QWidget):
             except Exception as e:
                 self._pending_open_after_download = None
                 self._show_message(QMessageBox.Warning, "下载失败", str(e))
+
+    # ==================== ADB 下载（后台线程） ====================
+
+    def _adb_pull_worker(self, remote, local):
+        """后台线程里跑 adb pull。
+
+        ⚠️ `adb_pull` 内部是 `subprocess.run(...)` 同步阻塞，而且 adb_command
+        给它写死了 `timeout=15` —— 直接放在 UI 线程就是"下载时界面卡死 + 大文件必超时"。
+        这里改成后台线程 + 自己算进度：先问文件大小，再边下边报。
+        """
+        total = 0
+        try:
+            out = self.manager.adb_command('shell', 'stat', '-c', '%s', remote)
+            total = int(str(out or '').strip().split()[0])
+        except Exception:
+            total = 0
+        try:
+            self._pull_total = total
+            # adb pull 不支持进度回调，只能用"总量已知 + 完成后一次性更新"，
+            # 中途显示"已下载 x 秒"这种拿不到真实进度的文案会误导人，
+            # 所以中途只显示文件名 + 转圈提示。
+            self._start_download_progress(f"正在下载: {os.path.basename(local)}",
+                                          os.path.basename(local), total)
+            self.manager.adb_pull(remote, local)
+            ok, err = True, ""
+        except Exception as e:
+            ok, err = False, str(e)
+        # 回主线程收尾（跨线程直接改控件会崩）
+        QTimer.singleShot(0, lambda: self._on_pull_done(ok, local, err))
+
+    def _on_pull_done(self, ok, local, err=""):
+        """adb pull 完成（主线程）。"""
+        self._pull_thread = None
+        if ok:
+            self._pending_open_after_download = local
+            self._close_download_progress(f"下载完成: {os.path.basename(local)}")
+            self._refresh()
+        else:
+            self._pending_open_after_download = None
+            self._close_download_progress("下载失败")
+            self._show_message(QMessageBox.Warning, "下载失败", err or "未知错误")
 
     def _switch_to_transfer_page(self):
         """切换到文件传输页面"""

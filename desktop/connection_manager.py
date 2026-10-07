@@ -33,6 +33,11 @@ except Exception:
         _cover_base64 = None
 
 
+# ADB 命令的默认超时（秒）。`adb_command` 用它做默认值，
+# `adb_pull` 显式传 0 表示不限时 —— 2026-10-07 之前 pull 也用 15s，
+# 导致下载超过 15 秒的文件必然失败（几十上百 MB 的音视频是常态）。
+_ADB_DEFAULT_TIMEOUT = 15
+
 logger = logging.getLogger('phonehub')
 logger.setLevel(logging.INFO)
 logger.propagate = False
@@ -2240,8 +2245,13 @@ class ConnectionManager(QObject):
             except Exception:
                 pass
 
-    def adb_command(self, *args, callback=None):
-        """执行ADB命令（异步，通过callback返回结果）"""
+    def adb_command(self, *args, callback=None, timeout=_ADB_DEFAULT_TIMEOUT):
+        """执行ADB命令（异步，通过callback返回结果）
+
+        `timeout`：秒。默认 `_ADB_DEFAULT_TIMEOUT`（15）；
+        **显式传 0 表示不限时** —— 只给 pull 这类天然耗时长的操作用
+        （不要用 None 表达"不限时"，会和"没传参数"混淆）。
+        """
         if not self.adb_device_id:
             if callback:
                 callback(None)
@@ -2255,7 +2265,9 @@ class ConnectionManager(QObject):
         def run_cmd():
             try:
                 cmd = build_cmd()
-                result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15)
+                result = subprocess.run(cmd, capture_output=True, text=True,
+                                        encoding='utf-8', errors='replace',
+                                        timeout=(timeout or None))
                 if callback:
                     callback(result.stdout)
             except Exception:
@@ -2266,7 +2278,9 @@ class ConnectionManager(QObject):
             return None
         try:
             cmd = build_cmd()
-            result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15)
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    encoding='utf-8', errors='replace',
+                                    timeout=(timeout or None))
             return result.stdout
         except Exception:
             return None
@@ -2276,8 +2290,17 @@ class ConnectionManager(QObject):
         return self.adb_command('push', local_path, remote_path)
 
     def adb_pull(self, remote_path, local_path):
-        """ADB pull文件"""
-        return self.adb_command('pull', remote_path, local_path)
+        """ADB pull 文件（**不限时**，2026-10-07 修）。
+
+        ⚠️ 原来走 `adb_command` 的默认 `subprocess.run(timeout=15)`，
+        **下载超过 15 秒的文件必然被判超时失败** —— 而列表里几十上百 MB 的
+        音视频是常态。这里显式传 `timeout=0`（不限时）；其他 adb 命令
+        仍保持 15s 上限（那些本来就该秒回）。
+
+        ⚠️ 调用方**必须在后台线程调它**（`subprocess.run` 是同步阻塞的，
+        放 UI 线程会卡死整个界面）—— 见 file_manager._adb_pull_worker。
+        """
+        return self.adb_command('pull', remote_path, local_path, timeout=0)
 
     def adb_install(self, apk_path):
         """ADB静默安装APK"""
