@@ -148,6 +148,52 @@ check(p.width() <= 900 and p.height() <= 540,
 check(p.player.height() == p.player.minimumHeight() == p.player.maximumHeight(),
       "播放器固定高度 %d（不会被通知挤动）" % p.player.height())
 
+print("\n=== 7d) 播放器真的钉在最上面（量 y 坐标，不靠感觉）===")
+# 需要真实布局 → 必须 show() + processEvents，否则几何全是 0（前面被这个坑过）
+p.resize(860, 500)
+p.show()
+app.processEvents()
+app.processEvents()
+# 先清空通知（此前的用例灌了一堆）
+p.notifs.active.clear()
+p.notifs._rebuild()
+app.processEvents()
+y_clean = p.player.y()
+check(y_clean >= 0 and y_clean < 24, "无通知时播放器贴顶：y=%d" % y_clean)
+for i in range(8):
+    m.notification_received.emit({"key": "n%d" % i, "app_name": "App%d" % i,
+                                  "title": "标题 %d" % i, "text": "内容" * 20})
+app.processEvents()
+app.processEvents()
+y_full = p.player.y()
+check(y_full == y_clean, "通知灌满后播放器位置不变：%d → %d" % (y_clean, y_full))
+p.notifs._toggle()          # 展开
+app.processEvents()
+app.processEvents()
+check(p.player.y() == y_clean, "展开通知后播放器位置仍不变：y=%d" % p.player.y())
+
+print("\n=== 7e) 左侧按钮文字不会被截断 ===")
+# 3 列时每格 ~56px，而「最近任务」9pt 下要 ~70px → 会被省略号截断（用户反馈过）。
+# ⚠️ 两个坑：
+#   ① 不能用 findChildren(...)[0] —— 可能拿到整宽的输入法按钮，量出来偏大、假 PASS；
+#   ② 必须在**窗口可见时**量 —— 7d 结尾 hide() 之后几何会过期（第一版量到 63px 的假值）。
+from PyQt5.QtGui import QFontMetrics                # noqa: E402
+from control_panel import QUICK_CMDS                # noqa: E402
+p.show()
+app.processEvents()
+app.processEvents()
+grid_btns = [b for b in p.quick.findChildren(type(p.quick.ime_btn))
+             if b.text() in [t for t, _ in QUICK_CMDS]]
+check(len(grid_btns) == len(QUICK_CMDS), "找到 %d 个网格按钮" % len(grid_btns))
+worst = None
+for b in grid_btns:
+    need = QFontMetrics(b.font()).horizontalAdvance(b.text()) + 22   # QSS 左右 padding
+    if worst is None or (need - b.width()) > worst[2]:
+        worst = (b.text(), b.width(), need - b.width(), need)
+check(worst[2] <= 0,
+      "最紧的按钮「%s」宽 %dpx / 需要 %dpx（余量 %+d）" % (worst[0], worst[1], worst[3], -worst[2]))
+p.hide()
+
 print("\n=== 8) 应用启动器只列可启动的应用 ===")
 m.app_list_received.emit([
     {"name": "微信", "package": "com.tencent.mm", "launchable": True},

@@ -180,14 +180,19 @@ class QuickActions(QWidget):
         self.vol_slider.sliderReleased.connect(self._send_volume)
         self._phone_muted = False
 
-        # ---- 小按钮网格（3 列）----
+        # ---- 小按钮网格 ----
+        # ⚠️ 必须 **2 列**：原来 3 列时每格只有 ~56px，而「最近任务」「控制中心」是 4 个字
+        # （9pt 下约 48px + 按钮左右 padding 22px = 70px）→ **文字被截断**。
+        # 用户 2026-10-07 反馈「左边的有一些文字显示不全」就是这个。
         grid_card = CardWidget(self)
         g = QGridLayout(grid_card)
         g.setContentsMargins(10, 10, 10, 10)
         g.setSpacing(6)
+        g.setColumnStretch(0, 1)
+        g.setColumnStretch(1, 1)
         for i, (text, cmd) in enumerate(QUICK_CMDS):
             g.addWidget(_btn(grid_card, text, lambda _=False, c=cmd: self._send(c),
-                             height=30), i // 3, i % 3)
+                             height=30), i // 2, i % 2)
         lay.addWidget(grid_card)
 
         self.ime_btn = _btn(self, "⌨ 切换输入法", self._switch_ime, height=30)
@@ -643,7 +648,10 @@ class ControlPanel(QWidget):
         root.setSpacing(10)
 
         self.quick = QuickActions(manager, self)
-        self.quick.setFixedWidth(200)
+        # 220 是算出来的下限，不是拍脑袋：2 列时每格 = (220-20边距-6间距)/2 = 97px，
+        # 而最宽的「最近任务」9pt 下 68px + QSS 左右 padding 22px = 90px，留 7px 余量。
+        # 200 宽时每格只有 87px < 90 → 会截断（用户反馈「文字显示不全」）。
+        self.quick.setFixedWidth(220)
         root.addWidget(self.quick)
 
         mid = QVBoxLayout()
@@ -652,8 +660,18 @@ class ControlPanel(QWidget):
         # 播放器**固定高度、钉在最上面**：下面的通知再多、再展开滚动，它都不动
         self.player = NowPlayingCard(manager, self)
         mid.addWidget(self.player, 0)
+        # ⚠️ 通知块没通知时会**整块隐藏**（需求）。所以不能直接把它塞进 mid ——
+        # 隐藏后这一栏就没有可拉伸的项了，Qt 会把播放器推到垂直中间，
+        # 用户看到的正是「没有固定到最上面」。
+        # 用一个**始终存在**的宿主容器占住剩余空间，把通知块放在它的顶部。
+        notif_host = QWidget(self)
+        nh = QVBoxLayout(notif_host)
+        nh.setContentsMargins(0, 0, 0, 0)
+        nh.setSpacing(0)
         self.notifs = NotifPanel(manager, self)
-        mid.addWidget(self.notifs, 1)
+        nh.addWidget(self.notifs, 0)
+        nh.addStretch(1)
+        mid.addWidget(notif_host, 1)
         root.addLayout(mid, 1)
 
         self.launcher = AppLauncher(manager, self)
@@ -696,14 +714,19 @@ class ControlPanel(QWidget):
 
     def showEvent(self, ev):
         super().showEvent(ev)
-        # 回填最近一次「正在播放」：面板可能是后打开的，不等下一次上报（手机只在
-        # 曲目/播放态变化时才发，可能几十秒都没有新消息）
+        # 回填最近一次「正在播放」：面板可能是后打开的，先用手上这份立刻显示
         last = getattr(self.manager, "last_now_playing", None)
         if last:
             try:
                 self.player.set_now_playing(last)
             except Exception:
                 pass
+        # 再主动让手机立刻重报一次（忽略去重）—— 手机只在曲目/播放态变化时上报，
+        # 平时可能几十秒都没消息，干等会让面板一直空着。
+        try:
+            self.manager.send_command("get_now_playing")
+        except Exception:
+            pass
         # 打开时拉一次应用列表（没连手机就什么也不做，别报错）
         if not self.launcher._loaded:
             QTimer.singleShot(300, self.launcher.request)

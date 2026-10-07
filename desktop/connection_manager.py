@@ -563,6 +563,36 @@ class ConnectionManager(QObject):
             self.ui_command.emit(action)
             return jsonify({'ok': True, 'action': action})
 
+        @self.app.route('/api/debug/now_playing', methods=['GET'])
+        def debug_now_playing():
+            """诊断用：看电脑端**当前持有的**手机「正在播放」数据。
+
+            为什么要这个口子（2026-10-07）：控制面板不显示曲目/封面时，要能区分
+            「手机没上报」「上报了但电脑没收/没解析」「电脑收到了但面板没渲染」。
+            有它就**不用 adb 拉手机日志**就能验证前两段 —— 面板排错快得多。
+            封面 base64 只返回长度，避免刷屏。
+            走全局 Bearer 鉴权，和别的接口一致。
+            """
+            d = dict(getattr(self, 'last_now_playing', None) or {})
+            thumb = d.get('thumbnail') or ''
+            if thumb:
+                d['thumbnail'] = '<base64 %d 字节>' % len(thumb)
+            return jsonify({
+                'ok': True,
+                'has_data': bool(getattr(self, 'last_now_playing', None)),
+                'now_playing': d,
+            })
+
+        @self.app.route('/api/debug/request_now_playing', methods=['POST'])
+        def debug_request_now_playing():
+            """诊断用：让手机**立刻**重新上报一次「正在播放」（忽略去重）。
+
+            手机只在曲目/播放态变化时上报，平时可能几十秒都没消息 ——
+            排错时等不起，所以给一个主动拉取的口子。
+            """
+            self.send_command("get_now_playing")
+            return jsonify({'ok': True})
+
         @self.app.route('/api/poll', methods=['GET'])
         def poll_all():
             """合并轮询端点：一次请求同时返回电脑状态和消息队列中的一条消息，减轻网络负担"""
