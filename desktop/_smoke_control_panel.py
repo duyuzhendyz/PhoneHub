@@ -60,7 +60,8 @@ class StubManager(QObject):
         self.sent.append((action, extra))
 
 
-from control_panel import ControlPanel, NOTIF_COLLAPSED_MAX   # noqa: E402
+from control_panel import ControlPanel          # noqa: E402
+from ui.compat import CardWidget                   # noqa: E402
 
 print("=== 1) 构造 ===")
 m = StubManager()
@@ -71,10 +72,21 @@ except Exception as e:
     check(False, "ControlPanel 构造失败: %r" % (e,))
     raise SystemExit(1)
 
-# ⚠️ 必须 show()：通知区「显示几条」是按窗口实际高度算的，
-#    而高度来自 `notif_host`（占剩余空间的容器）—— 面板没 show 时它高度为 0，
-#    _avail_height() 返回 0 会走「先全显示」的兜底分支，测不出按高度折叠的行为。
-#    （离屏平台下 show() 也能拿到真实布局尺寸，这点和真机一致。）
+
+def settle(n=4):
+    """转 n 轮事件循环让布局稳定。
+
+    ⚠️ Qt 的布局是**懒算**的：一次 processEvents 之后，控件尺寸/滚动范围
+    往往还是上一帧的值。实测灌完通知后：
+        第 0 轮: body=345 viewport=345 max=0   ← 看着像"不滚动"
+        第 1 轮: body=554 viewport=345 max=209 ← 正确
+    所以断言滚动范围/可见性之前必须多转几轮，别只转一次就下结论。
+    """
+    for _ in range(n):
+        app.processEvents()
+
+# ⚠️ 必须 show()：面板没 show 时整条祖先链都算"不可见"，可见性断言全是假的；
+#    布局也不会算（notif_host 高度为 0）。离屏平台下 show() 照样能拿到真实尺寸。
 p.resize(860, 500)
 p.show()
 app.processEvents()
@@ -90,63 +102,101 @@ m.notification_received.emit({"key": "k1", "app_name": "微信", "title": "张�
                               "text": "方案我改完了", "package": "com.tencent.mm"})
 check(len(p.notifs.active) == 1, "收到 1 条通知")
 check(p.notifs.head_label.text() == "通知（1）", "标题计数正确：%s" % p.notifs.head_label.text())
-check(p.notifs.toggle_btn.isHidden(), "未超阈值时不显示「展开」")
+check(not hasattr(p.notifs, "toggle_btn"),
+      "不再有「展开/收起」按钮（永不折叠）")
 
-print("\n=== 4) 按高度折叠（不再写死条数） ===")
+print("\n=== 4) 永不折叠 + 常驻滚动条 ===")
 for i in range(6):
     m.notification_received.emit({"key": "k%d" % (10 + i), "app_name": "App%d" % i,
                                   "title": "T%d" % i, "text": "x" * 200})
+# ⚠️ 灌完通知**必须让布局稳定**再量可见性（见 settle() 的说明）
+settle()
 n = len(p.notifs.active)
 check(n == 7, "共 %d 条通知" % n)
+check(p.notifs.head_label.text() == "通知（7）", "标题计数：%s" % p.notifs.head_label.text())
+
+# ⚠️ 上一节断言过"无通知时整块隐藏"，那个 setVisible(False) 会一直留着 ——
+# 子控件对隐藏的父级自然"不可见"，后面测可见性就全是 0（看着像逻辑坏了，其实不是）。
+# 有通知后 _apply_visibility 会把它放回来，这里显式确认一下。
+check(not p.notifs.isHidden(), "有通知后通知块已恢复显示")
+check(not p.notifs.scroll.isHidden(), "通知列表区可见")
 
 
 def visible_cards():
-    """折叠态**可见**的卡片数（新逻辑是全部建出来、装不下的隐藏）。
+    """可见卡片数。
 
-    ⚠️ 必须用 `isVisibleTo(parent)` 而不是 `isVisible()`：
-    后者在窗口没 show() 时恒为 False（自检全程离屏/未 show），
-    会把所有卡片都算成不可见 —— 那不是逻辑错，是测量方式错。
+    ⚠️ 三个坑叠加，之前都被这个函数骗过（量出来 0，误以为"全被折叠了"）：
+      ① 面板/父级没 show() → `isVisible()` 恒为 False，要先 p.show()+processEvents；
+      ② `isHidden()` 只反映"自己被显式隐藏"，卡片从没显式 hide 过 → 也不可靠；
+      ③ **灌完通知后没转事件循环**，布局没跑完，可见性还没更新 → 全 0。
+      可靠写法：`isVisibleTo(parent)` + 先 processEvents + 按类型确认是卡片。
     """
     cnt = 0
     for i in range(p.notifs.body_lay.count()):
         it = p.notifs.body_lay.itemAt(i)
         w = it.widget()
-        if w is not None and not w.isHidden() and w.isVisibleTo(p.notifs.body):
+        if w is None:
+            continue                      #末尾那个 stretch，itemAt().widget() 是 None
+        # ⚠️ 三个坑叠加，之前都被这个函数骗过：
+        #   ① 面板没 show() 时 isVisible() 恒为 False（要先 p.show() + processEvents）
+        #   ② isHidden() 只反映"自己被显式隐藏" —— 卡片从没被显式 hide过，
+        #      早期版本却测出 False，误以为"没折叠"
+        #   ③ 早期断言用 body_lay.count()-1 算卡片数，但 deleteLater 是**延迟**的，
+        #      上一节灌的卡片这一节还在 layout 里 → 数量对不上
+        # 唯一可靠：既看 isVisibleTo(parent)，又按对象类型确认它是卡片。
+        if isinstance(w, CardWidget) and w.isVisibleTo(p.notifs.body):
             cnt += 1
     return cnt
 
 
-vis = visible_cards()
-check(p.notifs.body_lay.count() - 1 == 7, "全部 7 张卡片都建出来了（实测高度用）")
-check(1 <= vis < 7, "折叠态可见 %d 张（按窗口高度算，不是写死的 3）" % vis)
-check(not p.notifs.toggle_btn.isHidden(),
-      "有折叠 → 「展开」按钮没被隐藏")
-check(p.notifs._fit_shown == vis, "_fit_shown(%d) 与实际可见数(%d) 一致"
-      % (p.notifs._fit_shown, vis))
+check(p.notifs.body_lay.count() - 1 == 7, "7 张卡片全部创建")
+check(visible_cards() == 7,
+      "7 张全部可见 —— 永不折叠（实际 %d）" % visible_cards())
 
-# 折叠态不该撑出窗口：可见卡片总高要 ≤ 可用高度（除非只显示1 条）
-if vis > 1:
-    total = sum(p.notifs.body_lay.itemAt(i).widget().sizeHint().height()
-                for i in range(p.notifs.body_lay.count())
-                if p.notifs.body_lay.itemAt(i).widget() is not None
-                and p.notifs.body_lay.itemAt(i).widget().isVisibleTo(p.notifs.body))
-    check(total <= p.notifs._avail_height(),
-          "可见卡片总高 %d <= 可用高度 %d（没超出窗口边界）"
-          % (total, p.notifs._avail_height()))
+# 纵向滚动条必须常驻（用户要求"带上滚动条"）
+from PyQt5.QtCore import Qt                              # noqa: E402
+vb = p.notifs.scroll.verticalScrollBarPolicy()
+check(vb == Qt.ScrollBarAlwaysOn,
+      "纵向滚动条常驻（ScrollBarAlwaysOn），不是 AsNeeded")
 
-p.notifs._toggle()
-check(p.notifs._expanded and p.notifs.toggle_btn.text() == "收起", "点开后变成「收起」")
-check(visible_cards() == 7, "展开后 7 张全部可见（实际 %d）" % visible_cards())
-
-# 窗口变矮 → 能显示的条数应该变少（这是「按高度算」的核心）
-p.notifs._toggle()                # 收回折叠态
-p.resize(720, 400)                # 最小尺寸，更矮
+# 塞足够多通知 → 内容溢出 → 滚动条范围要跟着长
+# ⚠️ 别用i/n 这类名字，在下面还要用n（通知总数）和 npanel（面板）
+_overflow_before = n
+for _k in range(20):
+    m.notification_received.emit({"key": "z%d" % _k, "app_name": "App%d" % _k,
+                                  "title": "长通知 %d" % _k, "text": "内容" * 60})
+settle()
+sb = p.notifs.scroll.verticalScrollBar()
+check(sb.maximum() > 0,
+      "%d 条时内容溢出，滚动范围 >0（max=%d，面板高=%d）"
+      % (_overflow_before + 20, sb.maximum(), p.notifs.scroll.height()))
+check(visible_cards() == _overflow_before + 20,
+      "溢出时仍然 %d 张全部渲染 —— 只是靠滚动条看（实际 %d）"
+      % (_overflow_before + 20, visible_cards()))
+# ⚠️ 曾踩过：notif_host 里有 368px，但 NotifPanel 用 addWidget(self.notifs, 0)
+    # (stretch=0) 只按内容高度收缩到 92px，剩下的被 addStretch(1) 吃掉 →
+    # 滚动区只剩 69px，装不下也"滚不动"。改成 stretch=1 才占满。
+_np = p.notifs
+check(_np.height() >= _np.parentWidget().height() - 4,
+      "通知区占满 notif_host（%d / %d）—— 否则滚动区被压扁"
+      % (_np.height(), _np.parentWidget().height()))
+for _k in range(20):
+    p.notifs.active.pop("z%d" % _k, None)
+p.notifs._rebuild()
 app.processEvents()
-short = visible_cards()
-p.resize(860, 500)
-app.processEvents()
-tall = visible_cards()
-check(short <= tall, "窗口更矮时显示得不多于更高时（矮 %d / 高 %d）" % (short, tall))
+
+# 新增通知后仍然全部可见（不会被"折叠"回去）
+m.notification_received.emit({"key": "k99", "app_name": "QQ", "title": "新消息",
+                              "text": "在吗"})
+settle()
+check(len(p.notifs.active) == 8, "新增后共 8 条")
+check(visible_cards() == 8, "新增后仍全部可见（实际 %d）" % visible_cards())
+
+# 清空后整块隐藏（原有行为不能丢）
+p.notifs.active.clear()
+p.notifs._rebuild()
+check(p.notifs.isHidden(), "无通知时整块隐藏")
+
 
 print("\n=== 5) 正在播放（含 base64 封面）===")
 import base64                                             # noqa: E402
@@ -198,6 +248,7 @@ check(p.width() <= 900 and p.height() <= 540,
 check(p.player.height() == p.player.minimumHeight() == p.player.maximumHeight(),
       "播放器固定高度 %d（不会被通知挤动）" % p.player.height())
 
+from PyQt5.QtCore import Qt                              # noqa: E402
 print("\n=== 7d) 播放器真的钉在最上面（量 y 坐标，不靠感觉）===")
 # 需要真实布局 → 必须 show() + processEvents，否则几何全是 0（前面被这个坑过）
 p.resize(860, 500)
@@ -217,10 +268,18 @@ app.processEvents()
 app.processEvents()
 y_full = p.player.y()
 check(y_full == y_clean, "通知灌满后播放器位置不变：%d → %d" % (y_clean, y_full))
-p.notifs._toggle()          # 展开
+# 永不折叠：通知再多也该由滚动条承担，播放器不能被挤动
+p.resize(860, 380)
 app.processEvents()
 app.processEvents()
-check(p.player.y() == y_clean, "展开通知后播放器位置仍不变：y=%d" % p.player.y())
+check(p.player.y() == y_clean,
+      "窗口压矮后播放器仍不移动：y=%d" % p.player.y())
+sb = p.notifs.scroll.verticalScrollBar()
+check(p.notifs.scroll.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOn
+      and sb.maximum() > 0,
+      "通知溢出时滚动条接管（max=%d）" % sb.maximum())
+p.resize(860, 500)
+app.processEvents()
 
 print("\n=== 7e) 左侧按钮文字不会被截断 ===")
 # 3 列时每格 ~56px，而「最近任务」9pt 下要 ~70px → 会被省略号截断（用户反馈过）。
