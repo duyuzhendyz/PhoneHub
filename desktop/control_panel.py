@@ -25,6 +25,7 @@
   这是控制手机的面板，上一曲/暂停/下一曲也都是下发给手机的。
 """
 import base64
+import re
 
 from PyQt5.QtCore import Qt, QSize, QTimer, QRectF, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QImage, QPainter, QPainterPath, QPixmap,
@@ -46,6 +47,88 @@ QUICK_CMDS = [
 
 # 通知折叠时最多显示几条
 NOTIF_COLLAPSED_MAX = 3
+
+# ---------------------------------------------------------------- 播放器图标
+# ⚠️ 这三份路径**直接搬自手机端的矢量图标**，不是自己画的：
+#   app/src/main/res/drawable/ic_ph_prev.xml / ic_ph_pause.xml / ic_ph_next.xml
+# 用户要求「改成和手机上一致的图标样式」，所以用同一份 pathData（24x24 viewport），
+# 这样两端的图形是像素级一致的，而不是"看起来差不多"。
+# 手机端没有 ic_ph_play.xml（暂停态走系统控件），play 按同一套 24x24 网格补的。
+_ICON_PATHS = {
+    "prev":  ["M6,6 L6,18 L8,18 L8,6 Z", "M18,6 L10,12 L18,18 Z"],
+    "pause": ["M7,5 L10,5 L10,19 L7,19 Z", "M14,5 L17,5 L17,19 L14,19 Z"],
+    "next":  ["M18,6 L18,18 L16,18 L16,6 Z", "M6,6 L14,12 L6,18 Z"],
+    "play":  ["M8,5 L19,12 L8,19 Z"],
+}
+
+_TOK = re.compile(r"([MLZmlz])|(-?\d*\.?\d+)")
+
+
+def _to_qpath(d, s):
+    """pathData(只含 M/L/Z) → QPainterPath，按 s 缩放。
+
+    够用就行，不写通用 SVG 解析器 —— 上面这几份路径全是 M/L/Z + 整数坐标。
+    """
+    p = QPainterPath()
+    cmd = None
+    nums = []
+    for m in _TOK.finditer(d):
+        if m.group(1):
+            cmd = m.group(1).upper()
+            nums = []
+            if cmd == "Z":
+                p.closeSubpath()
+            continue
+        nums.append(float(m.group(2)))
+        if len(nums) == 2:
+            x, y = nums[0] * s, nums[1] * s
+            if cmd == "M":
+                p.moveTo(x, y)
+                cmd = "L"          # M 之后的坐标对按 L 处理（SVG 语义）
+            else:
+                p.lineTo(x, y)
+            nums = []
+    return p
+
+
+class IconButton(PushButton):
+    """画手机同款矢量图标的按钮。
+
+    原来用的是 ⏮ ⏯ ⏭ 文字符号 —— 用户明确说"太难看"。改用手机端的矢量路径后，
+    图形、比例、留白都和手机一致（不是找一套"类似"的图标凑）。
+    """
+
+    def __init__(self, name, slot=None, parent=None, box=34, size=17, color="#E8E8E8"):
+        super().__init__("", parent)
+        self._box, self._size, self._color = box, size, color
+        self._icon_name = name
+        self._paths = [_to_qpath(d, size / 24.0) for d in _ICON_PATHS.get(name, [])]
+        self.setFixedSize(box, box)
+        self.setCursor(Qt.PointingHandCursor)
+        if slot is not None:
+            self.clicked.connect(slot)
+
+    def set_icon(self, name):
+        self._icon_name = name
+        self._paths = [_to_qpath(d, self._size / 24.0) for d in _ICON_PATHS.get(name, [])]
+        self.update()
+
+    def icon_name(self):
+        """当前图标名（自检/断言用 —— 图标是画出来的，没有文字可断言）。"""
+        return self._icon_name
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)              # 底色/边框交给全局 QSS
+        if not self._paths:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(self._color))
+        p.translate((self.width() - self._size) / 2.0, (self.height() - self._size) / 2.0)
+        for path in self._paths:
+            p.drawPath(path)
+        p.end()
 
 
 def _btn(parent, text, slot, height=30, obj=None):
@@ -167,16 +250,17 @@ class NowPlayingCard(QWidget):
         self._cover_src = None        # 原始封面 QPixmap（重新模糊用）
         self._bg_cache = None         # 缓存的模糊背景（尺寸变化才重算）
         self._bg_size = None
-        self.setMinimumHeight(132)
+        # 固定高度 + 固定竖直策略 → 在中间栏里钉死，通知变多变少都不会挤动它
+        self.setFixedHeight(104)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(14)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(12)
 
         # ---- 左：封面 ----
         self.cover = QLabel(self)
-        self.cover.setFixedSize(96, 96)
+        self.cover.setFixedSize(72, 72)
         self.cover.setAlignment(Qt.AlignCenter)
         self.cover.setStyleSheet("background: rgba(255,255,255,26); border-radius: 8px;")
         self.cover.setText("♪")
@@ -185,7 +269,7 @@ class NowPlayingCard(QWidget):
         # ---- 右：上信息 / 下控制键 ----
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(6)
+        right.setSpacing(4)
         right.addStretch(1)
 
         self.title = StrongBodyLabel("未在播放", self)
@@ -199,12 +283,15 @@ class NowPlayingCard(QWidget):
 
         ctrl = QHBoxLayout()
         ctrl.setContentsMargins(0, 2, 0, 0)
-        ctrl.setSpacing(10)
-        self.btn_prev = _btn(self, "⏮", lambda: self._send("media_prev"), height=32)
-        self.btn_play = _btn(self, "⏯", lambda: self._send("media_play_pause"), height=32)
-        self.btn_next = _btn(self, "⏭", lambda: self._send("media_next"), height=32)
+        ctrl.setSpacing(8)
+        # 手机同款矢量图标（不再是 ⏮⏯⏭ 文字符号）
+        self.btn_prev = IconButton("prev", lambda: self._send("media_prev"), self,
+                                   box=32, size=16)
+        self.btn_play = IconButton("play", lambda: self._send("media_play_pause"), self,
+                                   box=32, size=16)
+        self.btn_next = IconButton("next", lambda: self._send("media_next"), self,
+                                   box=32, size=16)
         for b in (self.btn_prev, self.btn_play, self.btn_next):
-            b.setFixedWidth(46)
             ctrl.addWidget(b)
         ctrl.addStretch(1)
         right.addLayout(ctrl)
@@ -239,19 +326,20 @@ class NowPlayingCard(QWidget):
             self.cover.setPixmap(QPixmap())
             self.cover.setText("♪")
             self._cover_src = None
+            self.btn_play.set_icon("play")
             self._rebuild_bg()
             return
         self.title.setText(title)
         bits = [b for b in (artist, album) if b]
         self.sub.setText(" · ".join(bits))
-        self.btn_play.setText("⏸" if info.get("playing") else "▶")
+        self.btn_play.set_icon("pause" if info.get("playing") else "play")
 
         thumb = info.get("thumbnail") or ""
         pm = self._decode_cover(thumb)
         if pm is not None:
             self._cover_src = pm
             self.cover.setText("")
-            self.cover.setPixmap(pm.scaled(96, 96, Qt.KeepAspectRatioByExpanding,
+            self.cover.setPixmap(pm.scaled(72, 72, Qt.KeepAspectRatioByExpanding,
                                            Qt.SmoothTransformation))
         else:
             self._cover_src = None
@@ -325,6 +413,7 @@ class NotifPanel(QWidget):
         self.manager = manager
         self.active = {}                 # key -> notif
         self._expanded = False
+        self._notif_access = None        # None=还不知道；False=手机没开通知使用权
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -338,6 +427,21 @@ class NotifPanel(QWidget):
         self.toggle_btn.setFixedWidth(64)
         head.addWidget(self.toggle_btn)
         lay.addLayout(head)
+
+        # ---- 权限未授予时的提示条（手机没开通知使用权 → 永远收不到通知）----
+        # 用户要求：「通知如果检测到无法获取，就提示授予权限」
+        self.perm_row = CardWidget(self)
+        pl = QHBoxLayout(self.perm_row)
+        pl.setContentsMargins(10, 8, 10, 8)
+        pl.setSpacing(8)
+        self.perm_label = BodyLabel("未授予通知使用权，收不到手机通知", self.perm_row)
+        self.perm_label.setWordWrap(True)
+        pl.addWidget(self.perm_label, 1)
+        self.perm_btn = _btn(self.perm_row, "去授予", self._request_perm, height=26)
+        self.perm_btn.setFixedWidth(64)
+        pl.addWidget(self.perm_btn)
+        self.perm_row.setVisible(False)
+        lay.addWidget(self.perm_row)
 
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
@@ -368,15 +472,36 @@ class NotifPanel(QWidget):
         self._expanded = not self._expanded
         self._rebuild()
 
+    def set_notif_access(self, ok):
+        """手机上报的通知使用权状态（False → 显示「去授予」提示条）。"""
+        self._notif_access = bool(ok)
+        self._apply_visibility()
+
+    def _request_perm(self):
+        """让手机跳到系统的「通知使用权」设置页。
+
+        手机端已有 `request_notif_permission` 指令做这件事（会 startActivity 到
+        ACTION_NOTIFICATION_LISTENER_SETTINGS），这里直接复用，不另造一套。
+        """
+        try:
+            self.manager.send_command("request_notif_permission")
+        except Exception:
+            pass
+
+    def _apply_visibility(self):
+        denied = self._notif_access is False
+        n = len(self.active)
+        self.perm_row.setVisible(denied)
+        self.scroll.setVisible(not denied)
+        self.toggle_btn.setVisible((not denied) and n > NOTIF_COLLAPSED_MAX)
+        # 没权限 → 整块留着（要显示提示条）；有权限但没通知 → 整块隐藏
+        self.setVisible(denied or n > 0)
+
     def _rebuild(self):
         items = list(self.active.values())
         n = len(items)
-        self.setVisible(n > 0)           # 空 → 整块不显示
-        if n == 0:
-            return
-        self.head_label.setText("通知（%d）" % n)
+        self.head_label.setText("通知（%d）" % n if n else "通知")
         need_toggle = n > NOTIF_COLLAPSED_MAX
-        self.toggle_btn.setVisible(need_toggle)
         if need_toggle:
             self.toggle_btn.setText("收起" if self._expanded else "展开")
         show = items if (self._expanded or not need_toggle) else items[:NOTIF_COLLAPSED_MAX]
@@ -390,6 +515,7 @@ class NotifPanel(QWidget):
 
         for nf in show:
             self.body_lay.insertWidget(self.body_lay.count() - 1, self._make_card(nf))
+        self._apply_visibility()
 
     def _make_card(self, nf):
         card = CardWidget(self.body)
@@ -496,28 +622,30 @@ class ControlPanel(QWidget):
         super().__init__(parent, Qt.Window)
         self.manager = manager
         self.setWindowTitle("PhoneHub 控制面板")
-        self.resize(1000, 620)
-        self.setMinimumSize(820, 480)
+        # 2026-10-07 用户反馈「面板太大了」→ 收小一档，并压缩间距
+        self.resize(860, 500)
+        self.setMinimumSize(720, 400)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(12)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(10)
 
         self.quick = QuickActions(manager, self)
-        self.quick.setFixedWidth(232)
+        self.quick.setFixedWidth(200)
         root.addWidget(self.quick)
 
         mid = QVBoxLayout()
         mid.setContentsMargins(0, 0, 0, 0)
-        mid.setSpacing(10)
+        mid.setSpacing(8)
+        # 播放器**固定高度、钉在最上面**：下面的通知再多、再展开滚动，它都不动
         self.player = NowPlayingCard(manager, self)
-        mid.addWidget(self.player)
+        mid.addWidget(self.player, 0)
         self.notifs = NotifPanel(manager, self)
         mid.addWidget(self.notifs, 1)
         root.addLayout(mid, 1)
 
         self.launcher = AppLauncher(manager, self)
-        self.launcher.setFixedWidth(250)
+        self.launcher.setFixedWidth(224)
         root.addWidget(self.launcher)
 
         self._wire()
@@ -539,6 +667,18 @@ class ControlPanel(QWidget):
         try:
             m.phone_volume_received.connect(self.quick.set_phone_volume)
             m.phone_mute_received.connect(self.quick.set_phone_muted)
+        except Exception:
+            pass
+        # 手机状态里带 notif_access → 决定通知块显示"列表"还是"去授予权限"提示
+        try:
+            m.phone_status_received.connect(self._on_phone_status)
+        except Exception:
+            pass
+
+    def _on_phone_status(self, body):
+        try:
+            if "notif_access" in (body or {}):
+                self.notifs.set_notif_access(body.get("notif_access"))
         except Exception:
             pass
 

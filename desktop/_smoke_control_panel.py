@@ -43,6 +43,7 @@ class StubManager(QObject):
     app_list_received = pyqtSignal(list)
     phone_volume_received = pyqtSignal(int)
     phone_mute_received = pyqtSignal(bool)
+    phone_status_received = pyqtSignal(dict)
 
     def __init__(self):
         super().__init__()
@@ -104,7 +105,11 @@ m.now_playing_received.emit({"title": "十年人间", "artist": "盗墓笔记", 
                              "playing": True, "thumbnail": cover_b64})
 check(p.player.title.text() == "十年人间", "歌名显示：%s" % p.player.title.text())
 check("盗墓笔记" in p.player.sub.text(), "歌手显示：%s" % p.player.sub.text())
-check(p.player.btn_play.text() == "⏸", "播放中显示暂停符号：%s" % p.player.btn_play.text())
+# 图标是 QPainter 画的，没有文字可断言 → 断言图标名 + 路径非空
+check(p.player.btn_play.icon_name() == "pause", "播放中显示「暂停」图标：%s" % p.player.btn_play.icon_name())
+check(len(p.player.btn_play._paths) > 0, "暂停图标路径非空")
+check(p.player.btn_prev.icon_name() == "prev" and p.player.btn_next.icon_name() == "next",
+      "上一曲/下一曲图标正确")
 check(p.player._cover_src is not None, "封面解码成功")
 
 print("\n=== 6) 播放器按钮下发的是手机的媒体键 ===")
@@ -117,7 +122,25 @@ check(got == ["media_prev", "media_play_pause", "media_next"], "下发指令：%
 print("\n=== 7) 无歌曲时不留残影 ===")
 m.now_playing_received.emit({})
 check(p.player.title.text() == "未在播放", "清空后显示「未在播放」")
+check(p.player.btn_play.icon_name() == "play", "无歌曲时显示播放图标")
 check(p.player._cover_src is None, "封面已清空")
+
+print("\n=== 7b) 通知使用权未授予 → 提示去授予 ===")
+check(p.notifs.perm_row.isHidden(), "未知状态时不显示权限提示")
+m.phone_status_received.emit({"notif_access": False})
+check(not p.notifs.perm_row.isHidden(), "上报未授权 → 显示提示条")
+check(not p.notifs.isHidden(), "此时整块要可见（否则提示条也看不见）")
+check(p.notifs.scroll.isHidden(), "未授权时隐藏通知列表")
+p.notifs._request_perm()
+check(m.sent[-1][0] == "request_notif_permission", "「去授予」下发指令：%s" % (m.sent[-1][0],))
+m.phone_status_received.emit({"notif_access": True})
+check(p.notifs.perm_row.isHidden(), "授权后提示条隐藏")
+
+print("\n=== 7c) 面板尺寸与播放器固定 ===")
+check(p.width() <= 900 and p.height() <= 540,
+      "面板收小了：%dx%d" % (p.width(), p.height()))
+check(p.player.height() == p.player.minimumHeight() == p.player.maximumHeight(),
+      "播放器固定高度 %d（不会被通知挤动）" % p.player.height())
 
 print("\n=== 8) 应用启动器只列可启动的应用 ===")
 m.app_list_received.emit([
