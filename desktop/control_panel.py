@@ -91,6 +91,33 @@ def _to_qpath(d, s):
     return p
 
 
+def _fit_cover(pm, box_w, box_h):
+    """把封面缩放进 box_w x box_h 的方格里，**完整可见 + 不浪费像素**。
+
+    为什么不能用 `KeepAspectRatioByExpanding`：它是"缩到刚好填满方格"，
+    横图封面（1000x300）会变成 240x72，再由 QLabel 从中间裁掉左右各一半——
+    歌名/人物被切掉，看着就像"糊/不完整"。这里必须用 KeepAspectRatio。
+
+    为什么小图要放大：实测不少流媒体（网易云）下发的 `METADATA_KEY_ALBUM_ART`
+    **本身就是 64px 左右的缩略图**（base64 只有 2~4 KB）。这种源如果原样贴在
+    72px 的格子里，Qt 会按 devicePixelRatio 再插值一次，反而更糊；
+    主动放大到格子尺寸 + SmoothTransformation，插值只做一次，观感更干净。
+    """
+    if pm is None or pm.isNull():
+        return QPixmap()
+    box_w, box_h = max(int(box_w), 1), max(int(box_h), 1)
+    longest = max(pm.width(), pm.height())
+    if longest > max(box_w, box_h):
+        # 大图：等比缩到刚好装下（不放大、不裁切）
+        return pm.scaled(box_w, box_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    # 小图（含刚好等大的情况）：放大到装下为止，一次高质量插值
+    scale = max(box_w / float(pm.width()), box_h / float(pm.height()))
+    if scale > 1.0:
+        return pm.scaled(max(int(pm.width() * scale), 1), max(int(pm.height() * scale), 1),
+                         Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return pm
+
+
 class IconButton(PushButton):
     """画手机同款矢量图标的按钮。
 
@@ -350,8 +377,7 @@ class NowPlayingCard(QWidget):
         if pm is not None:
             self._cover_src = pm
             self.cover.setText("")
-            self.cover.setPixmap(pm.scaled(72, 72, Qt.KeepAspectRatioByExpanding,
-                                           Qt.SmoothTransformation))
+            self.cover.setPixmap(_fit_cover(pm, self.cover.width(), self.cover.height()))
         elif not thumb:
             # 手机只在**换曲目**时才发封面（同曲目的播放/暂停/进度变化不发，省流量）。
             # 所以这里收到空 thumbnail 时**必须保留上一张**，不能清掉 ——

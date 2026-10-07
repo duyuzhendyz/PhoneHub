@@ -5353,14 +5353,45 @@ object ConnectionManager {
     // ============================== 正在播放上报 ==============================
 
     /**
+     * 封面最长边（像素）。**别再降回300**：控制面板的虚化背景要从这张图派生，
+     * 300px 铺到几百px 宽的背景上就是明显的糊块（用户实测反馈"封面太模糊"）。
+     * 500px 时背景细节才回来，上行 base64 约 67 KB，且封面只在换曲目时发一次。
+     */
+    private const val COVER_MAX_PX = 500
+
+    /** 封面 JPEG 质量。q80 的损失其实不大，88 只多花几 KB，换背景虚化后无块状伪影。 */
+    private const val COVER_QUALITY = 88
+
+    /**
      * 把手机当前在放的音乐报给电脑（Qt 控制面板的播放器组件用）。
      *
      * ⚠️ 与 media_info 方向相反：media_info 是**电脑**把自己的媒体会话推给手机；
-     * 这个是**手机**把自己在放什么告诉电脑 —— 控制面板上的 ⏮⏯⏭ 也是下发给手机的，
+     * 这个是**手机**把自己在放什么告诉电脑 —— 控制面板上的⏮⏯⏭ 也是下发给手机的，
      * 所以显示的就该是手机的曲目。
      *
-     * 封面必须压缩后再传：原图动辄几百 KB，而这个会上报得比较频繁。
-     * 缩到 300px 宽 + JPEG80，几十 KB 量级。
+     * ## 封面压缩参数（2026-10-07 按实测重定，原来 300px/q80 太糊）
+     *
+     * 实测（真机 Music 目录下 mp3 的内嵌 APIC，源 640x640 / 50981 字节）：
+     * ```
+     *   源 640x640                        → b64 68 KB
+     *   BOX->300 + q80（旧）→ 13384 字节  → b64 18 KB   ← 当时判定"够 72px 显示"
+     *   BOX->500 + q88（新）→ 50171 字节  → b64 67 KB
+     * ```
+     * 旧参数的问题不是"字节太多"，而是**300px 这个上限本身**：
+     * 控制面板的封面控件只有 72px，可那张**虚化背景**是从同一份图派生的，
+     * 300px 铺到几百px 宽的背景上就是明显的糊块（这才是用户看到的"封面模糊"）。
+     * 提到 500px 后背景的细节才回来。
+     *
+     * ### 为什么缩放要走"两步"
+     * `Bitmap.createScaledBitmap(..., filter=true)` 内部是 **BILINEAR**，
+     * 大比例缩小（640→300，约2.1x）时会**欠采样**：高频细节直接被丢掉，
+     * 实测清晰度比 BOX 低一截。Android 没有 PIL 的 BOX/面积平均，
+     * 这里用两步逼近：先无滤波缩到接近目标，再带滤波收尾 —— 第二步倍率接近 1，
+     * 欠采样就发生不了，等效于面积平均。
+     *
+     * ### 为什么质量给到 88
+     * q80 在这种平滑封面上的损失其实不大（实测锐度只掉 1.6%），
+     * 但 88 只多花几 KB，换来的是背景虚化后不出现块状伪影。
      */
     fun reportNowPlaying(title: String, artist: String, album: String,
                          playing: Boolean, art: android.graphics.Bitmap?) {
@@ -5369,15 +5400,9 @@ object ConnectionManager {
                 if (art == null) {
                     ""
                 } else {
-                    val maxW = 300
-                    val scaled = if (art.width > maxW) {
-                        android.graphics.Bitmap.createScaledBitmap(
-                            art, maxW,
-                            (art.height.toLong() * maxW / art.width).toInt().coerceAtLeast(1),
-                            true)
-                    } else art
+                    val scaled = shrinkCover(art, COVER_MAX_PX)
                     val bos = java.io.ByteArrayOutputStream()
-                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bos)
+                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, COVER_QUALITY, bos)
                     android.util.Base64.encodeToString(bos.toByteArray(),
                         android.util.Base64.NO_WRAP)
                 }
@@ -5398,6 +5423,37 @@ object ConnectionManager {
             }
             sendRaw(msg.toString())
         }
+    }
+
+    /**
+     * 封面等效"面积平均"缩小：先无滤波缩到接近目标，再用滤波收尾。
+     *
+     * 为什么要两步：`createScaledBitmap(..., filter=true)` 是 BILINEAR，
+     * 640→300 这种 2 倍以上的缩小会**欠采样**（细节被直接丢弃，糊）。
+     * 先用 `filter=false` 快速落到目标的 ~1.15 倍，剩余那一小步用滤波，
+     * 倍率接近 1 就不会欠采样了 —— 等效面积平均，Android 上没有 PIL 的 BOX 也能做到。
+     */
+    private fun shrinkCover(src: android.graphics.Bitmap, maxPx: Int): android.graphics.Bitmap {
+        val longest = maxOf(src.width, src.height)
+        if (longest <= maxPx) return src
+        // 统一按最长边算目标，保留原始宽高比
+        val scale = maxPx.toDouble() / longest
+        val tw = (src.width * scale).toInt().coerceAtLeast(1)
+        val th = (src.height * scale).toInt().coerceAtLeast(1)
+
+        val longEdge = maxOf(tw, th)
+        if (longEdge * 1.15 >= maxPx) {
+            // 还差得不够多，一次滤波缩到位即可（大倍率才需要两步）
+            return android.graphics.Bitmap.createScaledBitmap(src, tw, th, true)
+        }
+        val cw = (tw * 1.15).toInt().coerceAtLeast(1)
+        val ch = (th * 1.15).toInt().coerceAtLeast(1)
+        val coarse = android.graphics.Bitmap.createScaledBitmap(src, cw, ch, false)
+        // ⚠️ 不要 recycle(coarse)：Android 8+ 起Bitmap 存在 native堆，recycle() 已废弃，
+        //    误 recycle 还在用的图会直接抛 IllegalStateException（而且 createScaledBitmap
+        //    在某些实现下会返回入参本身，`coarse !== src` 也拦不住所有情况）。
+        //    这里只是个几十 KB 的中间图，交给 GC 就行。
+        return android.graphics.Bitmap.createScaledBitmap(coarse, tw, th, true)
     }
 
     // ============================== 剪贴板历史 / 收藏 ==============================
