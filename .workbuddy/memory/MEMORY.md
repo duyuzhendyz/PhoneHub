@@ -49,6 +49,10 @@
 - ⚠️ **桌面端启动后不弹窗口，直接进系统托盘**（`main.py` 里 `window.hide()` + `QSystemTrayIcon`，**双击托盘图标**才显示主窗口）。
   用户说「程序打不开」时先排除这一条 —— 很可能只是没找托盘图标。判断真有没有起来看 **58627 是否 LISTENING** + 日志有没有 `[启动] 托盘图标就绪`。
   正常启动约 **5.8 秒**（日志里 `[启动] QApplication … | MainWindow … | 合计 …` 会写耗时）；明显变慢就是机器被别的进程占满了。
+- ⚠️ **`main.py` 必须保持 `app.setQuitOnLastWindowClosed(False)`**：程序是托盘常驻的，
+  主窗口启动就 hide()，所以**任何新加的顶层窗口都可能是"唯一可见窗口"** ——
+  不关这个开关，用户一关那个窗口就会**退出整个程序**（2026-10-07 加控制面板时踩到，
+  表现为"关掉面板后程序就没法用了"+ `RuntimeError: cannot schedule new futures after shutdown`）。
 - ⚠️ **`FlowLayout` 里的按钮，高度只能靠 QSS 的 padding 调**：`_do_layout()` 按 `item.sizeHint()` 直接 `setGeometry`，而 QSS 的 `min-height` 会在 polish 时覆写 `setMinimumHeight/setFixedHeight`（实测设 27 仍渲染 21）。想改高度就改 `ui/palette.py` 里对应 objectName 的 padding（如 `QPushButton#flat`）。
 - ⚠️ **桌面端明暗判定只有一个入口：`ui/palette.py` 的 `is_dark(pal=None)`**（按 `window` 底色亮度 `_luma <= 140`）。
   **绝对不要再写 `current_name() == 'dark'` 或 `'light' in get_theme()`** —— 主题键是 `ttk-light`/`ttk-dark`
