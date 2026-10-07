@@ -150,6 +150,12 @@ class ConnectionManager(QObject):
     file_transfer_cancelled = pyqtSignal(str)  # 对端取消传输
     file_transfer_paused = pyqtSignal(bool)  # 对端暂停/继续传输
     notification_received = pyqtSignal(dict)
+    # 手机上报的「正在播放」（控制面板的播放器组件用）。
+    # 注意：与 media_info 方向相反 —— media_info 是电脑把自己的媒体会话推给手机，
+    # 这个是手机把自己在放什么告诉电脑。
+    now_playing_received = pyqtSignal(dict)
+    # 本机其它进程（「手机屏幕」窗口）请求主程序开某个界面，如 "open_control_panel"
+    ui_command = pyqtSignal(str)
     location_received = pyqtSignal(list)
     power_action_received = pyqtSignal(str)
     file_sent = pyqtSignal(str)
@@ -541,6 +547,22 @@ class ConnectionManager(QObject):
             self.send_command(cmd, extra)
             return jsonify({'ok': True, 'cmd': cmd})
 
+        @self.app.route('/api/local_ui', methods=['POST'])
+        def local_ui():
+            """本机其它进程请求主程序**开某个界面**（如控制面板）。
+
+            和 /api/local_cmd 的区别：那条是"往手机下发指令"，这条是"让主程序动自己的 UI"。
+            「手机屏幕」窗口是独立进程、又没法和主程序共用 Qt 对象，所以走这个口子。
+            同样走全局 Bearer 鉴权。
+            """
+            data = request.get_json(force=True, silent=True) or {}
+            action = (data.get('action') or '').strip()
+            if not action:
+                return jsonify({'error': 'action required'}), 400
+            # 从 Flask 线程 emit → Qt 自动排队到主线程，安全
+            self.ui_command.emit(action)
+            return jsonify({'ok': True, 'action': action})
+
         @self.app.route('/api/poll', methods=['GET'])
         def poll_all():
             """合并轮询端点：一次请求同时返回电脑状态和消息队列中的一条消息，减轻网络负担"""
@@ -778,6 +800,9 @@ class ConnectionManager(QObject):
                     self.phone_mute_received.emit(bool(body['muted']))
             elif action == 'notification':
                 self.notification_received.emit(body)
+            elif action == 'now_playing':
+                # 手机在放什么（曲名/歌手/封面 base64/播放中）
+                self.now_playing_received.emit(body)
             elif action == 'location':
                 point = {
                     'lat': body.get('lat', 0),

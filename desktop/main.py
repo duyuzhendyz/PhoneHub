@@ -177,6 +177,11 @@ def main():
     action_show.triggered.connect(_show_window)
     tray_menu.addAction(action_show)
 
+    # 控制面板（Qt 三栏）：托盘里直接开，不用先进主窗口再切投屏页
+    action_panel = QAction("控制面板", app)
+    action_panel.triggered.connect(lambda: window.open_control_panel())
+    tray_menu.addAction(action_panel)
+
     tray_menu.addSeparator()
 
     action_send_text = QAction("发送文字", app)

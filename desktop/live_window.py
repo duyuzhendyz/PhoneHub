@@ -462,16 +462,15 @@ class LiveWindow:
             activeforeground="white", relief="flat",
             font=("Microsoft YaHei UI", 9), pady=3)
         self.swipe_btn.pack(side="left", fill="x", expand=True)
-        # 快捷控制已经搬到独立窗口，这里只留一个开/关它的入口
+        # 控制面板已重做成 Qt 三栏窗口，跑在**主程序**里（那边才有通知/媒体/应用数据）。
+        # 本窗口是独立进程、又没法跟主程序共用 Qt 对象，所以点按钮走
+        # /api/local_ui 请主程序去开（2026-10-07 重做）。
         self.ctrl_btn = tk.Button(
-            row2, text="🎛 控制面板", command=self.toggle_control_window,
+            row2, text="🎛 控制面板", command=self.open_control_panel,
             bg="#455a64", fg="white", activebackground="#37474f",
             activeforeground="white", relief="flat",
             font=("Microsoft YaHei UI", 9), pady=3, width=11)
         self.ctrl_btn.pack(side="right", fill="y")
-
-        # ---------- 快捷控制：单独一扇窗，不挤在手机屏幕窗口里 ----------
-        self._build_control_window()
 
         self._shown_rec_state = None
         self.phone_locked = None   # 手机亮/灭屏（None=未知），窗口标题要用
@@ -711,98 +710,26 @@ class LiveWindow:
                 pass
         threading.Thread(target=_send, daemon=True).start()
 
-    # ==================== 控制面板窗口（快捷控制单独一扇窗）====================
+    # ==================== 控制面板 ====================
 
-    def _build_control_window(self):
-        """把音量 + 静音 + 锁屏/唤起/返回/… 单独放一扇窗。
+    def open_control_panel(self):
+        """请主程序打开 Qt 控制面板（三栏：快捷操作 / 播放器 / 通知 / 应用启动器）。
 
-        原先这些按钮全挤在「手机屏幕」窗口底部，把画面挤得很小；
-        挪到独立窗口后主窗口只剩画面 + 声音/录制/两点滑动三行。
-        关掉这扇窗不影响主窗口，点主窗口的「🎛 控制面板」可以再打开。
+        面板在**主程序**里（只有那边有通知、媒体、应用列表这些数据），而本窗口是
+        独立进程、没法创建主程序的 Qt 对象，所以走 /api/local_ui 让主程序自己去开。
         """
-        win = tk.Toplevel(self.root)
-        win.title("PhoneHub 控制面板")
-        win.configure(bg=BG)
-        win.attributes("-topmost", False)
-        win.protocol("WM_DELETE_WINDOW", self.hide_control_window)
-        self.ctrl_win = win
+        def _go():
+            try:
+                r = requests.post(MAIN_BASE + "/api/local_ui",
+                                  json={"action": "open_control_panel"},
+                                  timeout=3, headers=AUTH_HDR)
+                ok = r.status_code == 200
+            except Exception:
+                ok = False
+            self.root.after(0, lambda: self._show_toast(
+                "已打开控制面板" if ok else "打开失败（桌面端未运行？）", 2.5))
+        threading.Thread(target=_go, daemon=True).start()
 
-        vol_row = tk.Frame(win, bg=BG)
-        vol_row.pack(side="top", fill="x", padx=10, pady=(10, 4))
-        tk.Label(vol_row, text="音量", bg=BG, fg=FG, width=5, anchor="w",
-                 font=("Microsoft YaHei UI", 9)).pack(side="left")
-        self.vol_var = tk.IntVar(value=7)
-        self.vol_scale = tk.Scale(
-            vol_row, from_=0, to=15, orient="horizontal", showvalue=False,
-            variable=self.vol_var, bg=BG, fg=FG, troughcolor="#333333",
-            highlightthickness=0, bd=0, length=150,
-            command=lambda v: self._on_volume_change())
-        self.vol_scale.pack(side="left", fill="x", expand=True)
-        self.vol_value_label = tk.Label(vol_row, text="7", bg=BG, fg=FG, width=3,
-                                        font=("Microsoft YaHei UI", 9))
-        self.vol_value_label.pack(side="left")
-        self._vol_from_phone = False     # 手机端同步过来的值，不要再发回去
-
-        self.mute_btn = tk.Button(
-            win, text="静音", command=self._toggle_mute,
-            bg="#37474f", fg="white", activebackground="#263238",
-            activeforeground="white", relief="flat",
-            font=("Microsoft YaHei UI", 9), pady=3)
-        self.mute_btn.pack(side="top", fill="x", padx=10, pady=2)
-
-        # 与电脑端投屏页「快捷控制」同一组指令
-        self._quick_buttons = {}
-        for _text, _cmd in (("锁屏", "lock"), ("唤起", "wake"), ("返回", "back"),
-                            ("主屏", "home"), ("最近任务", "recents"),
-                            ("通知栏", "open_notifications_panel"),
-                            ("控制中心", "control_center"),
-                            ("手机截图", "pc_screenshot")):
-            _b = tk.Button(
-                win, text=_text, command=lambda c=_cmd: self._send_cmd(c),
-                bg="#37474f", fg="white", activebackground="#263238",
-                activeforeground="white", relief="flat",
-                font=("Microsoft YaHei UI", 9), pady=3)
-            _b.pack(side="top", fill="x", padx=10, pady=2)
-            self._quick_buttons[_cmd] = _b
-
-        # 切换手机输入法：**来回切** —— 再点一次切回默认输入法（见 switch_phone_ime）。
-        self.ime_btn = tk.Button(
-            win, text="⌨ 切换输入法（默认 ⇄ PhoneHub）", command=self.switch_phone_ime,
-            bg="#2196f3", fg="white", activebackground="#1976d2",
-            activeforeground="white", relief="flat",
-            font=("Microsoft YaHei UI", 9), pady=3)
-        self.ime_btn.pack(side="top", fill="x", padx=10, pady=(6, 2))
-
-        self._place_control_window()
-
-    def _place_control_window(self):
-        """默认贴在「手机屏幕」窗口左边；左边放不下就放右边。"""
-        try:
-            self.root.update_idletasks()
-            w = max(self.ctrl_win.winfo_reqwidth(), 180)
-            x = self.root.winfo_x() - w - 12
-            if x < 0:
-                x = self.root.winfo_x() + self.root.winfo_width() + 12
-            self.ctrl_win.geometry("+%d+%d" % (x, self.root.winfo_y()))
-        except Exception:
-            pass
-
-    def toggle_control_window(self):
-        try:
-            if self.ctrl_win.winfo_viewable():
-                self.hide_control_window()
-            else:
-                self.ctrl_win.deiconify()
-                self.ctrl_win.lift()
-        except Exception:
-            pass
-
-    def hide_control_window(self):
-        """只是藏起来，不销毁 —— 下次点「控制面板」还能原样打开。"""
-        try:
-            self.ctrl_win.withdraw()
-        except Exception:
-            pass
 
     # ==================== 快捷控制（经桌面端主服务 58627 下发）====================
 
@@ -824,41 +751,19 @@ class LiveWindow:
                 f"已发送：{cmd}" if ok else "发送失败（桌面端未运行？）", 2.0))
         threading.Thread(target=_send, daemon=True).start()
 
-    def _on_volume_change(self):
-        """音量滑块：拖动即下发（手机端同步回来的值不再回发，避免抖动）"""
-        if self._vol_from_phone:
-            return
-        v = int(self.vol_var.get())
-        self.vol_value_label.configure(text=str(v))
-        now = time.time()
-        if now - getattr(self, "_last_vol_send", 0.0) < 0.05:
-            return
-        self._last_vol_send = now
-        threading.Thread(target=self._main_cmd, args=("set_volume", {"volume": v}),
-                         daemon=True).start()
-
-    def _toggle_mute(self):
-        self._phone_muted = not getattr(self, "_phone_muted", False)
-        self.mute_btn.configure(text="取消静音" if self._phone_muted else "静音")
-        threading.Thread(target=self._main_cmd, args=("vol_mute",), daemon=True).start()
-
     def _poll_main_status(self):
-        """问主服务要手机状态：亮/灭屏 + 音量/静音（窗口标题与音量滑块要用）"""
+        """问主服务要手机状态：亮/灭屏（窗口标题要用）。
+
+        2026-10-07：音量和静音的控件已经随旧控制面板一起删掉了 —— 那些控件现在在
+        Qt 控制面板里（它自己连 phone_volume_received / phone_mute_received）。
+        这里只留亮/灭屏，别再去碰已经不存在的控件。
+        """
         try:
             d = requests.get(MAIN_BASE + "/api/status", timeout=2, headers=AUTH_HDR).json()
         except Exception:
             return
         locked = d.get("phone_locked")
         self.phone_locked = None if locked is None else bool(locked)
-        vol, muted = d.get("phone_volume"), d.get("phone_muted")
-        if isinstance(vol, int):
-            self._vol_from_phone = True
-            self.vol_var.set(vol)
-            self.vol_value_label.configure(text=str(vol))
-            self._vol_from_phone = False
-        if isinstance(muted, bool) and muted != getattr(self, "_phone_muted", None):
-            self._phone_muted = muted
-            self.mute_btn.configure(text="取消静音" if muted else "静音")
 
     def _place_right(self):
         """默认贴在屏幕右侧，像个立在旁边的手机"""
@@ -963,11 +868,6 @@ class LiveWindow:
         RUNNING = False
         try:
             self.audio.stop()
-        except Exception:
-            pass
-        # 控制面板是独立顶层窗口，不跟着 root 一起销毁，得手动收掉
-        try:
-            self.ctrl_win.destroy()
         except Exception:
             pass
         try:

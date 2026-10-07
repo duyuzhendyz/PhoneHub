@@ -60,10 +60,40 @@ class MainWindow(PhoneHubWindow):
         # 启动服务器
         self.manager.start_server()
 
+        # 控制面板（Qt 三栏）：单例，第一次打开才创建
+        self._control_panel = None
+        try:
+            self.manager.ui_command.connect(self._on_ui_command)
+        except Exception:
+            pass
+
         # F3 截图热键监听（已禁用，保留代码不做删除）
         # self._f3_thread = None
         # self._f3_running = False
         # self._start_f3_listener()
+
+    # ==================== 控制面板 ====================
+
+    def open_control_panel(self):
+        """打开 Qt 控制面板（单例：已开着就前置，不重复创建）。"""
+        try:
+            if self._control_panel is None:
+                from control_panel import ControlPanel
+                self._control_panel = ControlPanel(self.manager)
+            self._control_panel.show()
+            self._control_panel.raise_()
+            self._control_panel.activateWindow()
+        except Exception as e:
+            try:
+                InfoBar.error("打开控制面板失败", str(e), parent=self,
+                              duration=5000, position=InfoBarPosition.TOP)
+            except Exception:
+                pass
+
+    def _on_ui_command(self, action):
+        """本机其它进程（「手机屏幕」窗口）经 /api/local_ui 请求开界面。"""
+        if action == "open_control_panel":
+            self.open_control_panel()
 
     def _create_pages(self):
         """创建所有页面并添加到导航"""

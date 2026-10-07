@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+"""控制面板构造 + 数据流自检（桩 manager，离屏，不弹窗）。
+
+验的是「逻辑代码没问题」：
+  · 面板能否构造（抓 AttributeError / 导入错 / 信号签名错）
+  · 三条数据流（通知 / 正在播放 / 应用列表）灌进去会不会炸
+  · 通知为空时整块是否真的隐藏
+  · 播放器封面（base64）解码路径
+  · 应用启动器只列 launchable 的应用
+
+用法：
+    cd F:/PhoneHub/desktop && "F:/Program Files/python38/python.exe" _smoke_control_panel.py
+"""
+import os
+import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")   # 只要逻辑，不要窗口
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+from PyQt5.QtCore import QObject, pyqtSignal            # noqa: E402
+from PyQt5.QtWidgets import QApplication                # noqa: E402
+
+app = QApplication.instance() or QApplication([])
+
+fails = []
+
+
+def check(cond, msg):
+    print(("  PASS  " if cond else "  FAIL  ") + msg)
+    if not cond:
+        fails.append(msg)
+
+
+class StubManager(QObject):
+    """页面/面板只用到这几个信号和两个方法。"""
+    notification_received = pyqtSignal(dict)
+    now_playing_received = pyqtSignal(dict)
+    app_list_received = pyqtSignal(list)
+    phone_volume_received = pyqtSignal(int)
+    phone_mute_received = pyqtSignal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    def send_command(self, cmd, extra=None):
+        self.sent.append((cmd, extra))
+
+    def send_action(self, action, extra=None):
+        self.sent.append((action, extra))
+
+
+from control_panel import ControlPanel, NOTIF_COLLAPSED_MAX   # noqa: E402
+
+print("=== 1) 构造 ===")
+m = StubManager()
+try:
+    p = ControlPanel(m)
+    check(True, "ControlPanel 构造成功")
+except Exception as e:
+    check(False, "ControlPanel 构造失败: %r" % (e,))
+    raise SystemExit(1)
+
+print("\n=== 2) 通知为空 → 整块隐藏 ===")
+p.notifs._rebuild()
+# ⚠️ 用 isHidden() 而不是 isVisible()：面板没 show() 时，isVisible() 对整条祖先链
+# 都返回 False（Qt 的定义），那样测出来的"隐藏"是假的 —— 第一次就被这个骗过。
+check(p.notifs.isHidden(), "无通知时通知块被显式隐藏")
+
+print("\n=== 3) 通知流入 ===")
+m.notification_received.emit({"key": "k1", "app_name": "微信", "title": "张工",
+                              "text": "方案我改完了", "package": "com.tencent.mm"})
+check(len(p.notifs.active) == 1, "收到 1 条通知")
+check(p.notifs.head_label.text() == "通知（1）", "标题计数正确：%s" % p.notifs.head_label.text())
+check(p.notifs.toggle_btn.isHidden(), "未超阈值时不显示「展开」")
+
+print("\n=== 4) 超过阈值 → 折叠，展开可滚动 ===")
+for i in range(6):
+    m.notification_received.emit({"key": "k%d" % (10 + i), "app_name": "App%d" % i,
+                                  "title": "T%d" % i, "text": "x" * 200})
+n = len(p.notifs.active)
+check(n == 7, "共 %d 条通知" % n)
+check(not p.notifs.toggle_btn.isHidden(),
+      "超过 %d 条 → 显示「展开」" % NOTIF_COLLAPSED_MAX)
+check(p.notifs.body_lay.count() - 1 == NOTIF_COLLAPSED_MAX,
+      "折叠时只渲染 %d 张卡片（实际 %d）" % (NOTIF_COLLAPSED_MAX, p.notifs.body_lay.count() - 1))
+p.notifs._toggle()
+check(p.notifs._expanded and p.notifs.toggle_btn.text() == "收起", "点开后变成「收起」")
+check(p.notifs.body_lay.count() - 1 == 7, "展开后渲染全部 7 张卡片")
+
+print("\n=== 5) 正在播放（含 base64 封面）===")
+import base64                                             # noqa: E402
+import io                                                 # noqa: E402
+from PIL import Image                                     # noqa: E402
+buf = io.BytesIO()
+Image.new("RGB", (64, 64), (200, 40, 40)).save(buf, format="JPEG")
+cover_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+m.now_playing_received.emit({"title": "十年人间", "artist": "盗墓笔记", "album": "十年人间",
+                             "playing": True, "thumbnail": cover_b64})
+check(p.player.title.text() == "十年人间", "歌名显示：%s" % p.player.title.text())
+check("盗墓笔记" in p.player.sub.text(), "歌手显示：%s" % p.player.sub.text())
+check(p.player.btn_play.text() == "⏸", "播放中显示暂停符号：%s" % p.player.btn_play.text())
+check(p.player._cover_src is not None, "封面解码成功")
+
+print("\n=== 6) 播放器按钮下发的是手机的媒体键 ===")
+p.player._send("media_prev")
+p.player._send("media_play_pause")
+p.player._send("media_next")
+got = [c for c, _ in m.sent[-3:]]
+check(got == ["media_prev", "media_play_pause", "media_next"], "下发指令：%s" % got)
+
+print("\n=== 7) 无歌曲时不留残影 ===")
+m.now_playing_received.emit({})
+check(p.player.title.text() == "未在播放", "清空后显示「未在播放」")
+check(p.player._cover_src is None, "封面已清空")
+
+print("\n=== 8) 应用启动器只列可启动的应用 ===")
+m.app_list_received.emit([
+    {"name": "微信", "package": "com.tencent.mm", "launchable": True},
+    {"name": "浏览器", "package": "com.android.browser", "launchable": True},
+    {"name": "系统服务", "package": "com.android.foo", "launchable": False},
+])
+check(len(p.launcher.apps) == 2, "过滤掉不可启动的：剩 %d 个" % len(p.launcher.apps))
+check(p.launcher.list.count() == 2, "列表项 %d 个" % p.launcher.list.count())
+p.launcher.search.setText("微信")
+check(p.launcher.list.count() == 1, "搜索过滤后 %d 个" % p.launcher.list.count())
+p.launcher.search.setText("")
+p.launcher._on_item(p.launcher.list.item(0))
+cmd, extra = m.sent[-1]
+check(cmd == "open_app" and extra and extra.get("package"), "点击启动下发 open_app：%s" % (extra,))
+
+print("\n=== 9) 快捷操作下发手机指令 ===")
+p.quick._send("lock")
+p.quick._send_volume()
+check(m.sent[-2][0] == "lock", "锁屏指令 OK")
+check(m.sent[-1][0] == "set_volume" and "volume" in (m.sent[-1][1] or {}), "音量指令带 volume 参数")
+
+print("\n=== 10) 手机音量同步不会打断拖动 ===")
+p.quick.set_phone_volume(11)
+check(p.quick.vol_slider.value() == 11, "同步到滑块：%d" % p.quick.vol_slider.value())
+p.quick.set_phone_muted(True)
+check(p.quick.mute_btn.text() == "取消静音", "静音态按钮文案：%s" % p.quick.mute_btn.text())
+
+print("\n" + "=" * 60)
+if fails:
+    print("FAILED %d 项：" % len(fails))
+    for f in fails:
+        print("  - " + f)
+    sys.exit(1)
+print("ALL PASS")

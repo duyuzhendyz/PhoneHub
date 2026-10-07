@@ -145,6 +145,9 @@ class ScreenMirrorPage(QWidget):
         #     已合并 —— 窗口打不开时 _open_live_window() 会自动退回浏览器。
         self.btn_live_window = _flat(PushButton("打开手机屏幕窗口"))
         svc_btn_flow.addWidget(self.btn_live_window)
+        # 控制面板（Qt 三栏：快捷操作 / 播放器 / 通知 / 应用启动器）
+        self.btn_control_panel = _flat(PushButton("控制面板"))
+        svc_btn_flow.addWidget(self.btn_control_panel)
         svc_layout.addLayout(svc_btn_flow)
         layout.addWidget(svc_frame)
 
@@ -252,6 +255,7 @@ class ScreenMirrorPage(QWidget):
 
     def _connect_signals(self):
         self.btn_live_window.clicked.connect(self._open_live_window)
+        self.btn_control_panel.clicked.connect(self._open_control_panel)
         self.phone_to_pc_btn.clicked.connect(self._toggle_phone_mirror)
         self.rec_btn.clicked.connect(self._toggle_record)
         self.btn_open_output.clicked.connect(self._open_output_dir)
@@ -404,6 +408,22 @@ class ScreenMirrorPage(QWidget):
             except Exception as e2:
                 dark_msg_box(self, QMessageBox.Warning, "打开失败",
                              f"手机屏幕窗口和浏览器都没能打开:\n{e}\n{e2}")
+
+    def _open_control_panel(self):
+        """打开 Qt 控制面板（三栏：快捷操作 / 播放器 / 通知 / 应用启动器）。
+
+        面板属于主窗口，页面自己开不了，所以向上找 window() 上的方法。
+        """
+        try:
+            win = self.window()
+            if win is not None and hasattr(win, "open_control_panel"):
+                win.open_control_panel()
+            else:
+                InfoBar.warning("无法打开控制面板", "主窗口尚未就绪",
+                                parent=self, duration=3000, position=InfoBarPosition.TOP)
+        except Exception as e:
+            InfoBar.error("打开控制面板失败", str(e),
+                          parent=self, duration=4000, position=InfoBarPosition.TOP)
 
     def _open_output_dir(self):
         out_dir = getattr(self._svc_module, "OUTPUT_DIR", "")
