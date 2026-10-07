@@ -801,7 +801,9 @@ class ConnectionManager(QObject):
             elif action == 'notification':
                 self.notification_received.emit(body)
             elif action == 'now_playing':
-                # 手机在放什么（曲名/歌手/封面 base64/播放中）
+                # 手机在放什么（曲名/歌手/封面 base64/播放中）。
+                # 存一份最近值：控制面板可能是后打开的，靠它回填（否则要等下一次上报）。
+                self.last_now_playing = body
                 self.now_playing_received.emit(body)
             elif action == 'location':
                 point = {

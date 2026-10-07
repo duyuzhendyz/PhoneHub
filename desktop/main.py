@@ -110,7 +110,16 @@ def main():
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
     app = QApplication(sys.argv)
     t_app = time.time()
-    
+
+    # ⚠️⚠️ 必须关掉「最后一个窗口关闭就退出」——本程序是**托盘常驻**的：
+    # 主窗口启动后就 hide() 进托盘，所以任何时刻可见窗口都可能只有一个。
+    # 不关的话，用户一关掉那个窗口（比如控制面板），Qt 就判定"最后一个窗口没了"
+    # → 整个程序退出：音频服务的 asyncio 循环被关掉，日志里会出现
+    #   RuntimeError('cannot schedule new futures after shutdown')，
+    # 表现是"关掉面板之后程序就没法用了"（2026-10-07 实测踩到）。
+    # 退出只走托盘菜单的「退出」，那里有完整的清理逻辑。
+    app.setQuitOnLastWindowClosed(False)
+
     # ⭐ 添加：设置消息过滤器，屏蔽不需要的 Qt 警告输出
     qInstallMessageHandler(message_handler)
     

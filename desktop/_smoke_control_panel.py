@@ -48,6 +48,10 @@ class StubManager(QObject):
     def __init__(self):
         super().__init__()
         self.sent = []
+        self.logs = []
+
+    def log(self, msg):
+        self.logs.append(msg)
 
     def send_command(self, cmd, extra=None):
         self.sent.append((cmd, extra))
@@ -113,11 +117,13 @@ check(p.player.btn_prev.icon_name() == "prev" and p.player.btn_next.icon_name() 
 check(p.player._cover_src is not None, "封面解码成功")
 
 print("\n=== 6) 播放器按钮下发的是手机的媒体键 ===")
-p.player._send("media_prev")
-p.player._send("media_play_pause")
-p.player._send("media_next")
+# ⚠️ 用 .click() 而不是直接调 _send()：要验的是**按钮→信号→槽**这条接线，
+# 直接调方法会把"按钮根本没接上"这类问题漏掉。
+p.player.btn_prev.click()
+p.player.btn_play.click()
+p.player.btn_next.click()
 got = [c for c, _ in m.sent[-3:]]
-check(got == ["media_prev", "media_play_pause", "media_next"], "下发指令：%s" % got)
+check(got == ["media_prev", "media_play_pause", "media_next"], "点击按钮下发指令：%s" % got)
 
 print("\n=== 7) 无歌曲时不留残影 ===")
 m.now_playing_received.emit({})

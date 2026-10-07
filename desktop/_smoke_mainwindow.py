@@ -112,6 +112,18 @@ try:
 except Exception as e:
     check(False, "close() 异常: %r" % (e,))
 
+print("\n=== 9) 关掉最后一个可见窗口不能退出程序（托盘常驻）===")
+# 源码级检查（main.py 不归本脚本构造，只能读源码断言）。
+# ⚠️ 这是 2026-10-07 实测踩到的坑：主窗口启动就 hide() 进托盘，所以**控制面板是唯一
+# 可见窗口**；没关 quitOnLastWindowClosed 的话，用户一关面板 → Qt 判定"最后一个窗口没了"
+# → 整个程序退出（音频服务的 asyncio 循环被关，日志出现
+# RuntimeError('cannot schedule new futures after shutdown')），
+# 表现是"关掉面板之后程序就没法用了"。
+_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
+            encoding="utf-8").read()
+check("setQuitOnLastWindowClosed(False)" in _src,
+      "main.py 已设 setQuitOnLastWindowClosed(False)")
+
 print("\n" + "=" * 60)
 if fails:
     print("FAILED %d 项：" % len(fails))

@@ -310,6 +310,12 @@ class NowPlayingCard(QWidget):
     def _send(self, cmd):
         try:
             self.manager.send_command(cmd)
+            # 留一条桌面侧痕迹：手机端日志只在"真的收到并执行"时才有记录，
+            # 出问题时要能区分「没发出去」和「发出去手机没执行」。
+            try:
+                self.manager.log("[控制面板] 下发媒体键: %s" % cmd)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -341,7 +347,13 @@ class NowPlayingCard(QWidget):
             self.cover.setText("")
             self.cover.setPixmap(pm.scaled(72, 72, Qt.KeepAspectRatioByExpanding,
                                            Qt.SmoothTransformation))
+        elif not thumb:
+            # 手机只在**换曲目**时才发封面（同曲目的播放/暂停/进度变化不发，省流量）。
+            # 所以这里收到空 thumbnail 时**必须保留上一张**，不能清掉 ——
+            # 否则每次暂停/继续都会把封面弄没。
+            pass
         else:
+            # 有 thumbnail 但解不出来 → 当作没有封面
             self._cover_src = None
             self.cover.setPixmap(QPixmap())
             self.cover.setText("♪")
@@ -684,6 +696,14 @@ class ControlPanel(QWidget):
 
     def showEvent(self, ev):
         super().showEvent(ev)
+        # 回填最近一次「正在播放」：面板可能是后打开的，不等下一次上报（手机只在
+        # 曲目/播放态变化时才发，可能几十秒都没有新消息）
+        last = getattr(self.manager, "last_now_playing", None)
+        if last:
+            try:
+                self.player.set_now_playing(last)
+            except Exception:
+                pass
         # 打开时拉一次应用列表（没连手机就什么也不做，别报错）
         if not self.launcher._loaded:
             QTimer.singleShot(300, self.launcher.request)
