@@ -115,16 +115,91 @@ class NotificationListener : NotificationListenerService() {
         }
         // 不启动周期轮询：onNotificationPosted 事件驱动已足够，
         // 轮询会让所有活动通知每秒重复上报（HTTP + 本地落盘），是流量/电量/磁盘放大器
+
+        // 顺便开始盯「正在播放」：控制面板的播放器组件要显示手机的曲目/封面。
+        // 用 MediaSessionManager 的活跃会话（本服务是 NotificationListenerService，
+        // 天然持有"通知使用权"，而这正是 getActiveSessions 需要的权限）。
+        startMediaWatch()
     }
 
     override fun onListenerDisconnected() {
+        stopMediaWatch()
         instance = null
         Log.i(TAG, "NotificationListener disconnected - 停止监听通知")
         super.onListenerDisconnected()
     }
 
+    // ==================== 正在播放（控制面板播放器组件的数据源）====================
+    //
+    // 为什么要轮询：会话内容变了（换歌）会触发 onActiveSessionsChanged，
+    // 但**播放/暂停**和进度不会 —— 只靠事件会让面板上的 ▶/⏸ 一直不动。
+    // 所以事件 + 3 秒兜底轮询；上报前先比对 key，没变就不发（不产生流量）。
+
+    private var mediaSessionManager: android.media.session.MediaSessionManager? = null
+    private var mediaHandler: android.os.Handler? = null
+    private var mediaPoll: Runnable? = null
+    private var lastMediaKey: String = ""
+
+    private fun startMediaWatch() {
+        try {
+            val msm = getSystemService(Context.MEDIA_SESSION_SERVICE)
+                    as? android.media.session.MediaSessionManager ?: return
+            mediaSessionManager = msm
+            val h = android.os.Handler(android.os.Looper.getMainLooper())
+            mediaHandler = h
+            msm.addOnActiveSessionsChangedListener({ reportNowPlaying() }, null, h)
+            val poll = object : Runnable {
+                override fun run() {
+                    reportNowPlaying()
+                    h.postDelayed(this, 3000)
+                }
+            }
+            mediaPoll = poll
+            h.postDelayed(poll, 1500)
+            reportNowPlaying()
+        } catch (e: Exception) {
+            // 拿不到媒体会话（部分 ROM 限制）不算致命，面板显示"未在播放"即可
+            Log.w(TAG, "启动媒体会话监听失败", e)
+        }
+    }
+
+    private fun stopMediaWatch() {
+        try {
+            mediaPoll?.let { mediaHandler?.removeCallbacks(it) }
+        } catch (_: Exception) {
+        }
+        mediaPoll = null
+        mediaSessionManager = null
+        mediaHandler = null
+    }
+
+    private fun reportNowPlaying() {
+        try {
+            val msm = mediaSessionManager ?: return
+            val sessions = msm.getActiveSessions(null)
+            // 优先挑真的有曲名的会话（有些播放器会话元数据是空的）
+            val s = sessions.firstOrNull {
+                !it.metadata?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+            } ?: sessions.firstOrNull()
+            val md = s?.metadata
+            val title = md?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+            val artist = md?.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
+            val album = md?.getString(android.media.MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
+            val playing = s?.playbackState?.state == android.media.session.PlaybackState.STATE_PLAYING
+            val art = md?.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: md?.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART)
+            val key = "$title|$artist|$album|$playing|${System.identityHashCode(art)}"
+            if (key == lastMediaKey) return
+            lastMediaKey = key
+            ConnectionManager.reportNowPlaying(title, artist, album, playing, art)
+        } catch (e: Exception) {
+            Log.w(TAG, "读取媒体会话失败", e)
+        }
+    }
+
     override fun onDestroy() {
         instance = null
+        stopMediaWatch()
         // 取消协程作用域，防止服务销毁后轮询/上报协程继续存活
         try {
             notificationScope.cancel()

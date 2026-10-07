@@ -4230,6 +4230,11 @@ object ConnectionManager {
                             put("name", pm.getApplicationLabel(info).toString())
                             put("package", info.packageName)
                             put("system", (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0)
+                            // 有没有启动入口。控制面板的「应用启动器」只列能启动的 ——
+                            // getInstalledApplications 会把没有 Activity 的系统服务也带出来，
+                            // 那些点了没反应。电脑端据此过滤（2026-10-07 加）。
+                            put("launchable",
+                                pm.getLaunchIntentForPackage(info.packageName) != null)
                             put("version", try {
                                 pm.getPackageInfo(info.packageName, 0).versionName ?: ""
                             } catch (e: Exception) { "" })
@@ -5320,6 +5325,56 @@ object ConnectionManager {
                     put("sbn_id", item.sbnId)
                     put("sbn_tag", item.sbnTag)
                     put("key", item.key)
+                }
+            }
+            sendRaw(msg.toString())
+        }
+    }
+
+    // ============================== 正在播放上报 ==============================
+
+    /**
+     * 把手机当前在放的音乐报给电脑（Qt 控制面板的播放器组件用）。
+     *
+     * ⚠️ 与 media_info 方向相反：media_info 是**电脑**把自己的媒体会话推给手机；
+     * 这个是**手机**把自己在放什么告诉电脑 —— 控制面板上的 ⏮⏯⏭ 也是下发给手机的，
+     * 所以显示的就该是手机的曲目。
+     *
+     * 封面必须压缩后再传：原图动辄几百 KB，而这个会上报得比较频繁。
+     * 缩到 300px 宽 + JPEG80，几十 KB 量级。
+     */
+    fun reportNowPlaying(title: String, artist: String, album: String,
+                         playing: Boolean, art: android.graphics.Bitmap?) {
+        scope.launch {
+            val b64 = try {
+                if (art == null) {
+                    ""
+                } else {
+                    val maxW = 300
+                    val scaled = if (art.width > maxW) {
+                        android.graphics.Bitmap.createScaledBitmap(
+                            art, maxW,
+                            (art.height.toLong() * maxW / art.width).toInt().coerceAtLeast(1),
+                            true)
+                    } else art
+                    val bos = java.io.ByteArrayOutputStream()
+                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bos)
+                    android.util.Base64.encodeToString(bos.toByteArray(),
+                        android.util.Base64.NO_WRAP)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "封面编码失败", e)
+                ""
+            }
+            val msg = buildJsonMessage {
+                put("source", "phone")
+                putJsonObject("data") {
+                    put("action", "now_playing")
+                    put("title", title)
+                    put("artist", artist)
+                    put("album", album)
+                    put("playing", playing)
+                    put("thumbnail", b64)
                 }
             }
             sendRaw(msg.toString())
