@@ -35,15 +35,16 @@
   导致**测试根本不跑却报 BUILD SUCCESSFUL**（实测踩过）。`build.gradle.kts` 里已用
   `tasks.withType<Test>().configureEach { inputs.files(...) }` 声明，新增此类测试时**必须一并加进去**。
 - 沙箱 shell 开头：`export PATH="/c/Users/Administrator/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin:/c/Windows/System32:/c/Windows:$PATH"`
-- ⚠️⚠️ **Python 只有一个：`F:/Program Files/python38/python.exe`（PyQt5 装在这）。**
-  **裸 `python` 一律是 WorkBuddy 自带的 3.13，没装 PyQt5 → 跑 GUI 自验必然
-  `ModuleNotFoundError: No module named 'PyQt5'`。**（PATH 里 python38 排在第 5 位，永远解析不到它。）
-  2026-10-05 我拿裸 `python` 跑失败后，自己换成 `py -3` 就当结论汇报，被你当场揪出环境不对
-  —— **验证必须用项目真实环境，不许「换个能跑的解释器」凑数**。
-  ⚠️ 但注意：**`py -3` 指向的就是同一个 python38**（`py -0` 只有 3.8 + Astral 3.12），
-  所以 `py -3` 与绝对路径是**同一个解释器**、结果完全一致 —— 别再把它当成「另一个环境」。
-  **最省心写法：`"F:/Program Files/python38/python.exe" xxx.py`**（带全路径，不受 PATH 影响）。
-  `desktop/ui/_smoke_titlebar.py` 开头已加**版本闸门**：非 3.8 直接 exit 2 并提示正确命令。
+- ⚠️⚠️ **Python 版本差异只存在于「我的沙箱」和「用户的 shell」之间**（2026-10-07 用户纠正）：
+  - **我的沙箱**：PATH 被 WorkBuddy 插了它自带的 python 到最前面 → **裸 `python` = 3.13，没装 PyQt5**，
+    跑 GUI 必然 `ModuleNotFoundError: No module named 'PyQt5'`。
+    → **我自己执行脚本一律写全路径：`"F:/Program Files/python38/python.exe" xxx.py`。**
+  - **用户的 cmd / PowerShell**：裸 `python` **就是** `F:\Program Files\python38`（注册表 3.8 装在这）。
+    → **给用户写的操作指令可以直接用 `python xxx.py`，别塞一堆全路径**（那是我环境的问题，不是他的）。
+  - `py -3` 指向的也是同一个 python38（`py -0` 只有 3.8 + Astral 3.12），与绝对路径是同一解释器。
+  - 2026-10-05 我拿裸 `python` 跑失败后自己换成 `py -3` 就当结论汇报，被当场揪出环境不对
+    —— **验证必须用项目真实环境，不许「换个能跑的解释器」凑数**。
+  - `desktop/ui/_smoke_titlebar.py` 开头有**版本闸门**：非 3.8 直接 exit 2 并提示正确命令。
 - **Python 用系统 3.8**：`F:/Program Files/python38/python.exe`，`py_compile` 查语法。ffmpeg 在 `desktop/ffmpeg/bin/ffmpeg.exe`。`desktop/settings.json` 只有 `secret_token`（默认 `541881452418845`），两端一致。
 - **桌面端改动必须重启程序才生效**。外网 `curl` 必须 `--ssl-no-revoke`；内嵌网页兼容 **Chromium 83**（`inset:0` 87+ / `flex gap` 84+ 失效）。
 - ⚠️ **桌面端启动后不弹窗口，直接进系统托盘**（`main.py` 里 `window.hide()` + `QSystemTrayIcon`，**双击托盘图标**才显示主窗口）。

@@ -52,11 +52,17 @@ pip install -r desktop\requirements.txt
 python desktop\main.py
 ```
 
-**⚠️ On this machine PyQt5 is installed only in `F:/Program Files/python38/python.exe`.** A bare `python`
-resolves to a different interpreter (3.13) that has no PyQt5, so GUI self-checks fail with
-`ModuleNotFoundError: No module named 'PyQt5'`. Always use the absolute path. Also note the desktop app must be
-**restarted** for code changes to take effect, and its embedded web views target **Chromium 83** — avoid
-`inset:0` (87+) and `flex gap` (84+).
+**⚠️ PyQt5 lives only in `F:/Program Files/python38/python.exe` — and the interpreter a bare `python`
+resolves to depends on *whose* shell you are in** (corrected 2026-10-07 after the user pushed back):
+- **In the user's own cmd / PowerShell**, a bare `python` **is** that 3.8 install (it's registered in
+  `HKLM\SOFTWARE\Python\PythonCore\3.8\InstallPath`). `python desktop\main.py` just works — write
+  user-facing instructions that way, don't litter them with absolute paths.
+- **In an agent sandbox**, the managed runtime is prepended to `PATH`, so a bare `python` resolves to a
+  3.13 build with no PyQt5 → GUI self-checks die with `ModuleNotFoundError: No module named 'PyQt5'`.
+  **When you run scripts yourself, always use the absolute path.**
+
+Also note the desktop app must be **restarted** for code changes to take effect, and its embedded web
+views target **Chromium 83** — avoid `inset:0` (87+) and `flex gap` (84+).
 
 ### Tests
 
@@ -203,8 +209,9 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
 2. **`desktop/requirements.txt` pins are deliberate — do not upgrade them.** Its header lists 5 hard constraints
    (werkzeug `==2.2.3`, winsdk `==1.0.0b10`, opencv `4.11.0.86` with numpy `1.24.4`, and the real PyPI
    distribution name `PyQt-Fluent-Widgets`, not `qfluentwidgets`). Bumping any of them breaks the install or the app.
-   Do not add PySide6 imports — the GUI is PyQt5. On this machine PyQt5 lives in
-   `F:/Program Files/python38/python.exe`, so a bare `python` may resolve to a different interpreter without it.
+   Do not add PySide6 imports — the GUI is PyQt5. PyQt5 lives only in
+   `F:/Program Files/python38/python.exe`; whether a bare `python` reaches it depends on the shell
+   (see the Build & Run note above) — in an agent sandbox, use the absolute path.
 3. **端口**：桌面 app 自有的手机通道是 **58627**（`connection_manager.py`，硬编码）；**手机→电脑投屏是 5423**
    （`mirror_server.py`，端口与协议照搬 `cs_apps/Screen_mirroring`，可用 `PHONEHUB_MIRROR_PORT` 覆盖）；
    另有 `web_pcscreen.py` 的 1845（电脑→浏览器）、`livemap/` 的 5678（路线图网页）、
