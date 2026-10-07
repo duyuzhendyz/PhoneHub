@@ -257,6 +257,64 @@ settle()
 check(card_map() == before_same, "内容未变的重复上报不重建任何卡片")
 
 
+print("\n=== 4c) 清除同步 + 单击打开 / 右键删除 ===")
+# cleared 通路：手机端 NotificationListener.onNotificationRemoved 以前**只打日志**
+# 什么也没发，桌面端一直在等这个永远不会来的字段 -> 手机上清掉了面板里还在。
+_n = p.notifs
+_n.active.clear()
+_n.on_notification({"key": "K1", "sbn_id": 7, "sbn_tag": "t",
+                    "package": "com.tencent.mm", "app_name": "微信",
+                    "title": "张工", "text": "方案改完了"})
+settle()
+check(list(_n.active.keys()) == ["K1"], "手机上报一条通知")
+
+# 手机端移除通告（reportNotificationRemoved 发的格式）
+_n.on_notification({"key": "K1", "sbn_id": 7, "sbn_tag": "t",
+                    "package": "com.tencent.mm", "cleared": True})
+settle()
+check(not _n.active, "收到 cleared 后卡片被删掉（手机划掉 → 电脑同步消失）")
+check(len(_n._cards()) == 0, "界面上也没剩卡片")
+
+# 清一条列表里没有的：不该报错、不该动界面
+before = len(_n.active)
+_n.on_notification({"key": "ZZZ", "package": "com.y", "cleared": True})
+settle()
+check(len(_n.active) == before, "删除不在列表里的通知：忽略且不报错")
+
+# 单击 → open_notification；右键 → cancel_notification
+from PyQt5.QtCore import QPoint, QEvent                    # noqa: E402
+from PyQt5.QtGui import QMouseEvent# noqa: E402
+from PyQt5.QtWidgets import QLabel                          # noqa: E402
+
+_n.active.clear()
+_n.on_notification({"key": "K2", "sbn_id": 9, "sbn_tag": "tg",
+                    "package": "com.tencent.mm", "app_name": "微信",
+                    "title": "李四", "text": "在吗"})
+settle()
+_card = _n._cards()[0]
+
+
+def _mouse(btn):
+    return QMouseEvent(QEvent.MouseButtonPress, QPoint(6, 6), btn, btn, Qt.NoModifier)
+
+
+m.sent.clear()
+_card.mousePressEvent(_mouse(Qt.LeftButton))
+check(("open_notification", {"pkg": "com.tencent.mm", "key": "K2"}) in m.sent,
+      "单击卡片 -> 下发 open_notification")
+
+m.sent.clear()
+_labels = _card.findChildren(QLabel)
+_labels[0].mousePressEvent(_mouse(Qt.RightButton))
+sent = [x for x in m.sent if x[0] == "cancel_notification"]
+check(bool(sent), "右键（在 label 上也生效）-> 下发 cancel_notification")
+if sent:
+    _cmd, extra = sent[0]
+    check(extra.get("key") == "K2" and extra.get("id") == 9 and extra.get("pkg"),
+          "删除指令带齐key/id/pkg（手机端要靠它们定位）%s" % extra)
+check("已在手机上删除" in _n.head_label.text() or _n.head_label.text().startswith("通知"),
+      "删除后标题行给反馈：%r" % _n.head_label.text())
+
 print("\n=== 5) 正在播放（含 base64 封面）===")
 import base64                                             # noqa: E402
 import io                                                 # noqa: E402

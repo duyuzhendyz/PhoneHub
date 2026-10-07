@@ -675,7 +675,76 @@ class NotifPanel(QWidget):
             b = BodyLabel(text, card)
             b.setWordWrap(True)
             cl.addWidget(b)
+
+        # ---- 交互：左键打开、右键删除（2026-10-07 用户要求，对齐手机原生通知）----
+        #需求原话：「支持单击进入，右键删除，就和手机上原本的通知一样」。
+        # 用 Qt 的标准交互约定（QContextMenuEvent / 右键），不要自造手势。
+        card.setCursor(Qt.PointingHandCursor)
+        card.setToolTip("左键打开这条通知 · 右键在手机上删除")
+        # 整个卡片（含里面的 label）都要能点：label 默认会吃掉鼠标事件
+        for child in card.findChildren(QWidget):
+            child.setCursor(Qt.PointingHandCursor)
+            child.mousePressEvent = self._make_card_click(nf, child)
+        card.mousePressEvent = self._make_card_click(nf, card)
         return card
+
+    def _make_card_click(self, nf, target):
+        """给卡片（或其子控件）装一个「左键打开 / 右键删除」的事件处理器。
+
+        返回一个可赋给 `mousePressEvent` 的函数：Qt 只看签名 `ev`，
+        闭包带上这条通知的数据。两个手势：
+          · 左键 → `open_notification`（手机端优先展开通知，退回打开应用）
+          · 右键 → **立刻在手机上删掉**（不是只删面板里的卡片），
+            否则会出现"面板没了、手机上还在"的错觉。
+        """
+        def _on_press(ev):
+            if ev.button() == Qt.RightButton:
+                key = nf.get("key") or ""
+                pkg = nf.get("package") or ""
+                if key or pkg:
+                    try:
+                        self.manager.send_command("cancel_notification", {
+                            "key": key, "pkg": pkg,
+                            "tag": nf.get("sbn_tag") or "",
+                            "id": int(nf.get("sbn_id") or 0),
+                        })
+                        self._flash("已在手机上删除")
+                    except Exception:
+                        pass
+                ev.accept()
+                return
+            if ev.button() == Qt.LeftButton:
+                try:
+                    self.manager.send_command("open_notification", {
+                        "pkg": nf.get("package") or "",
+                        "key": nf.get("key") or "",
+                    })
+                except Exception:
+                    pass
+                ev.accept()
+                return
+            # 中键等：什么都不做，显式 accept 掉（别往下传，避免误触发卡片默认行为）
+            ev.accept()
+        return _on_press
+
+    def _flash(self, msg, secs=2.0):
+        """在标题行闪一下提示（通知区没有别的提示通道）。
+
+        借用 head_label 显示 N 秒后改回"通知（N）"—— 不引入新的浮层，
+        免得为一个提示多写一套生命周期。
+        """
+        try:
+            self.head_label.setText(msg)
+            QTimer.singleShot(int(secs * 1000), self._restore_head)
+        except Exception:
+            pass
+
+    def _restore_head(self):
+        try:
+            n = len(self.active)
+            self.head_label.setText("通知（%d）" % n if n else "通知")
+        except Exception:
+            pass
 
 
 # ==================================================================== 右侧：应用启动器

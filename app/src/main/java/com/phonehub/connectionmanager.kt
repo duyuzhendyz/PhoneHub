@@ -524,7 +524,16 @@ object ConnectionManager {
         val actions: List<NotificationAction> = emptyList(),
         val sbnId: Int = 0,
         val sbnTag: String = "",
-        val key: String = ""
+        val key: String = "",
+        /**
+         * true = 这条是「通知被移除」的通告（用户在手机上下拉清掉、或应用自己 cancel）。
+         *
+         * ⚠️ 2026-10-07 加：电脑端 `NotifPanel.on_notification` 一直在等`cleared`
+         * 标记来决定删卡片，但手机端从来没发过这个字段 —— 表现为「手机上清掉了、
+         * 电脑上面板里还在」。`NotificationListener.onNotificationRemoved` 以前
+         * 只打了个日志就完事，现在会走 `reportNotificationRemoved` 发这条通告。
+         */
+        val cleared: Boolean = false
     )
 
     data class NotificationAction(
@@ -1404,6 +1413,14 @@ object ConnectionManager {
                     // 回退：用 pkg|tag|id 组合 key
                     NotificationListener.instance?.cancelNotificationByKey("$pkg|$tag|$id")
                 }
+            }
+            "open_notification" -> {
+                // 2026-10-07 新增：电脑端点通知卡片 = 打开手机上的这条通知。
+                // 语义和手机上下拉点通知一致：**优先展开通知**（走它的
+                // contentIntent 跳到对应页面），没有就退回「打开该应用」。
+                val pkg = data["pkg"]?.jsonPrimitive?.contentOrNull ?: ""
+                val key = data["key"]?.jsonPrimitive?.contentOrNull ?: ""
+                NotificationListener.instance?.openNotification(pkg, key)
             }
             "screenshot_saved" -> {
                 val screenshotMsg = data["message"]?.jsonPrimitive?.contentOrNull ?: "截图已保存到电脑"
@@ -5344,6 +5361,42 @@ object ConnectionManager {
                     put("sbn_id", item.sbnId)
                     put("sbn_tag", item.sbnTag)
                     put("key", item.key)
+                    // 移除通告：电脑端据此删掉面板里那张卡片。
+                    // ⚠️ 必须显式带上（哪怕是 false）—— 电脑端要能区分
+                    // "这是一条新通知" 和 "这是某条通知被删了"。
+                    put("cleared", item.cleared)
+                }
+            }
+            sendRaw(msg.toString())
+        }
+    }
+
+    /**
+     * 通知被移除时给电脑发一条删除通告（2026-10-07 新增）。
+     *
+     * 以前 `NotificationListener.onNotificationRemoved` 只打了个日志就完事，
+     * 电脑端的面板永远收不到"这条没了"的通知 —— 用户在手机上清掉通知后，
+     * 面板里的卡片还挂着。现在补上这条通路。
+     *
+     * @param key `StatusBarNotification.key`，与上报时用的同一个，电脑端据此对号入座
+     */
+    fun reportNotificationRemoved(sbnKey: String, pkg: String, sbnId: Int, sbnTag: String) {
+        scope.launch {
+            val msg = buildJsonMessage {
+                put("source", "phone")
+                putJsonObject("data") {
+                    put("action", "notification")
+                    put("package", pkg)
+                    put("app_name", appLabel(pkg))
+                    put("cleared", true)
+                    // 这三个字段是电脑端匹配 key 的依据，必须和上报时完全一致
+                    put("key", sbnKey)
+                    put("sbn_id", sbnId)
+                    put("sbn_tag", sbnTag)
+                    // title/text 留空：电脑端按 key 删卡片，不需要内容
+                    put("title", "")
+                    put("text", "")
+                    put("timestamp", System.currentTimeMillis())
                 }
             }
             sendRaw(msg.toString())

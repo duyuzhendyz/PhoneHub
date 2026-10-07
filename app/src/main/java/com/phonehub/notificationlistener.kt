@@ -146,7 +146,16 @@ class NotificationListener : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         super.onNotificationRemoved(sbn)
-        Log.d(TAG, "通知移除: ${sbn?.packageName}")
+        val pkg = sbn?.packageName
+        if (pkg == null || pkg == "com.phonehub") return
+        if (!isNotBlacklisted(pkg)) return
+        Log.d(TAG, "通知移除: $pkg -> 通知电脑端删除对应卡片")
+        // ⚠️ 2026-10-07 之前这里只有一句日志，电脑端永远收不到"删除"通知 ——
+        // 表现为「用户在手机上把通知划掉了，控制面板里那张卡片还在」。
+        // key 必须和上报时用的同一个（sbn.key），电脑端靠它对号入座。
+        ConnectionManager.reportNotificationRemoved(
+            sbn.key, pkg, sbn.id, sbn.tag?.toString() ?: ""
+        )
     }
 
     /**
@@ -272,6 +281,47 @@ class NotificationListener : NotificationListenerService() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "reportAllActiveNotifications failed", e)
+        }
+    }
+
+    /**
+     * 打开指定通知（2026-10-07 新增：电脑端单击通知卡片）。
+     *
+     * 语义对齐手机上下拉点通知：**优先走通知自己的 contentIntent**（跳到它
+     * 指向的页面，比如某个聊天窗口）；通知已失效/没有 intent 时退回「打开应用」。
+     *
+     * @param key StatusBarNotification.key；传空则只按 pkg 打开应用
+     */
+    fun openNotification(pkg: String, key: String) {
+        val ctx = applicationContext ?: return
+        if (pkg.isEmpty()) return
+        var handled = false
+        if (key.isNotEmpty()) {
+            try {
+                val active = getActiveNotifications()
+                val hit = active?.firstOrNull { it.key == key }
+                val contentIntent = hit?.notification?.contentIntent
+                if (contentIntent != null) {
+                    contentIntent.send()
+                    handled = true
+                    Log.i(TAG, "已展开通知: $pkg")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "展开通知失败，回退打开应用: ${e.message}")
+            }
+        }
+        if (!handled) {
+            // 回退：打开应用（和 notification_action 的回退逻辑一致）
+            try {
+                val li = ctx.packageManager.getLaunchIntentForPackage(pkg)
+                if (li != null) {
+                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(li)
+                    Log.i(TAG, "已打开应用: $pkg")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "打开应用失败: $pkg ${e.message}")
+            }
         }
     }
 
