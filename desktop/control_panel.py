@@ -714,6 +714,13 @@ class ControlPanel(QWidget):
 
     def showEvent(self, ev):
         super().showEvent(ev)
+        # 标题栏跟着主题走（深色主题下要是白底黑字会非常刺眼）。
+        # 每次显示都重设一遍：主题可能在面板隐藏期间被改过。
+        try:
+            from styles import apply_dark_title_bar
+            apply_dark_title_bar(self)
+        except Exception:
+            pass
         # 回填最近一次「正在播放」：面板可能是后打开的，先用手上这份立刻显示
         last = getattr(self.manager, "last_now_playing", None)
         if last:

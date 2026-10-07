@@ -368,6 +368,15 @@ class SettingsPage(QWidget):
         window = self.window()
         if window:
             apply_dark_title_bar(window)
+        # ⚠️ 还要刷**所有顶层窗口**：控制面板等是独立的顶层窗口，不跟着主窗口走。
+        # 只刷主窗口的话，主题切到深色时控制面板的标题栏还是白底黑字（用户 2026-10-07 提的）。
+        try:
+            from PyQt5.QtWidgets import QApplication
+            for w in QApplication.topLevelWidgets():
+                if w is not window and w.isWindow() and w.isVisible():
+                    apply_dark_title_bar(w)
+        except Exception:
+            pass
 
         # 关键：让已建好的页面按新主题重算样式，否则旧主题的内联配色会留在界面上
         self._repolish_all()

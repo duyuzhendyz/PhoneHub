@@ -1,31 +1,34 @@
 # -*- coding: utf-8 -*-
-"""用桩对象调真实的 LiveWindow.render()，验证分支 + 新旧逻辑同台对比。
+"""用桩对象调真实的 LiveWindow.render()，验证缩放分支 + 新旧逻辑同台对比。
 
 项目的惯用手法（见 phonehub-build-verify skill：测纯逻辑用桩对象调未绑定方法）。
 不需要 5423 服务、不需要手机。
 
-⚠️ 两个坑（都踩过，别再犯）：
-  1. Tk 窗口必须 deiconify + update()，withdraw 状态下不参与布局，
-     winfo_width() 拿不到真实尺寸 → 缩放目标变成 1x2，测出来的耗时全是假的。
+⚠️ 三个坑（都踩过，别再犯）：
+  1. Qt 窗口必须 show() + processEvents()，未 show 时不参与布局，
+     view.width()/height() 拿不到真实尺寸 → 缩放目标变成 1x2，测出来的耗时全是假的。
   2. 本机屏幕只有 1366x768，**高过 ~740 的窗口会被裁** —— 想构造"放大"场景
      必须把源图做小（用 200x433 这种），否则裁完还是缩小。
+  3. Qt 版 render() 走 `view` 控件 + QPixmap（不是 Tk 的 ImageTk），
+     桩对象必须同时具备这两者。
 """
 import io
 import os
 import sys
 import time
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:
     pass
 
-sys.path.insert(0, r"F:/PhoneHub/desktop")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import tkinter as tk                      # noqa: E402
-from PIL import Image, ImageDraw, ImageTk  # noqa: E402
-
-from live_window import LiveWindow        # noqa: E402
+from PIL import Image, ImageDraw              # noqa: E402
+from PyQt5.QtGui import QPixmap               # noqa: E402
+import live_window                            # noqa: E402
+from live_window import LiveWindow            # noqa: E402
 
 REAL_W, REAL_H = 1080, 2340
 
@@ -46,22 +49,23 @@ def make_jpeg(w, q):
 def old_render(self, jpeg):
     """**旧逻辑**（2026-10-07 之前）：全尺寸解码 + 每帧 LANCZOS。仅用于对比。"""
     img = Image.open(io.BytesIO(jpeg))
-    avail_w = max(self.screen.winfo_width(), 1)
-    avail_h = max(self.screen.winfo_height(), 1)
+    avail_w = max(self.view.width(), 1)
+    avail_h = max(self.view.height(), 1)
     ratio = min(avail_w / float(img.width), avail_h / float(img.height))
     tw = max(int(img.width * ratio), 1)
     th = max(int(img.height * ratio), 1)
     if (tw, th) == img.size:
-        self.photo = ImageTk.PhotoImage(img)
+        pix = _pil_to_pixmap(img)
     else:
-        self.photo = ImageTk.PhotoImage(img.resize((tw, th), Image.LANCZOS))
-    self.screen.configure(image=self.photo, text="")
-    self.screen.image = self.photo
+        pix = _pil_to_pixmap(img.resize((tw, th), Image.LANCZOS))
+    self.view.set_pixmap(pix)
 
 
 class Stub:
-    def __init__(self, label):
-        self.screen = label
+    """render() 用到的字段全集（真实窗口的同名字段，值填桩）。"""
+
+    def __init__(self, view):
+        self.view = view
         self.photo = None
         self.first_frame = True
         self.frame_size = (0, 0)
@@ -85,14 +89,15 @@ def timeit(fn, st, jpeg, n=40):
     return (time.perf_counter() - t0) / n * 1000.0
 
 
-def run_case(root, label, src_w, q, win_w, win_h, expect=None, n=40):
-    root.deiconify()
-    root.geometry("%dx%d+3000+3000" % (win_w, win_h))     # 挪到屏幕外，不打扰
-    root.update()
-    lw, lh = label.winfo_width(), label.winfo_height()
+def run_case(win, view, src_w, q, win_w, win_h, expect=None, n=40):
+    win.setFixedSize(win_w, win_h)
+    win.show()
+    win.view.resize(win_w, win_h)
+    QAPP.processEvents()
+    lw, lh = view.width(), view.height()
 
     jpeg = make_jpeg(src_w, q)
-    st = Stub(label)
+    st = Stub(view)
     LiveWindow.render(st, jpeg)
     branch = st._last_resize
     src = st.frame_size
@@ -110,11 +115,11 @@ def run_case(root, label, src_w, q, win_w, win_h, expect=None, n=40):
 
 
 def main():
-    root = tk.Tk()
-    label = tk.Label(root, bg="#000000")
-    label.pack(fill="both", expand=True)
-    root.geometry("+3000+3000")
-    root.update()
+    global QAPP
+    QAPP = live_window._init_qt_app()
+    # 借 LiveWindow 的真实控件做画面区（它就是一块 QLabel + set_pixmap）
+    win = LiveWindow()
+    view = win.view
 
     print("=" * 96)
     print("真实 render() 验证 + 新旧对比（桩对象，无服务/无手机；每项 40 帧）")
@@ -137,15 +142,17 @@ def main():
     for title, rows in cases:
         print("— %s —" % title)
         for src_w, q, w, h, exp in rows:
-            o, n = run_case(root, label, src_w, q, w, h, expect=exp)
+            o, n = run_case(win, view, src_w, q, w, h, expect=exp)
             tot_old += o
             tot_new += n
-    root.destroy()
+    win.close()
     print("=" * 96)
     print("合计：旧 %.2f ms → 新 %.2f ms，平均提速 %.1fx"
           % (tot_old, tot_new, tot_old / tot_new if tot_new else 0))
     print("三种分支都按预期走到，无异常")
 
+
+_pil_to_pixmap = live_window._pil_to_pixmap
 
 if __name__ == "__main__":
     main()

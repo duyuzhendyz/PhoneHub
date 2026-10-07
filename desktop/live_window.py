@@ -16,6 +16,25 @@
     「两点滑动」按钮 = 左键依次点两个位置；方向键微调注入偏移、Home 归零
   · Esc 关闭；F 切换全屏；T 切换置顶
   · 帧是直接从 PC 端服务的 /stream 拿的原始 JPEG，不解码重编码，延迟很低
+
+## 2026-10-07：窗口层从 Tkinter 迁到 PyQt5
+
+迁移原因：主程序（main.py / 控制面板）已经是 Qt + 全局 QSS，投屏窗口还留在 Tk →
+同一个软件里两套皮，两边的浅色/深色、字体、标题栏全对不上。
+
+保留不动的部分（**别在迁移时顺手改这些**）：
+  · `AudioMonitor`（环形缓冲 / 预填充 / 淡入淡出 / 重采样）—— 音频链路与 UI 无关；
+  · `reader_thread` / `parse_mpjpeg` 收流逻辑；
+  · 所有 HTTP 端点、`PHONEHUB_MIRROR_TOKEN` / `PHONEHUB_MIRROR_PORT` 环境变量契约、
+    命令行第一个参数=端口 —— mirror_server.py 靠这些拉起本进程；
+  · 每帧的 draft() + BOX/BILINEAR 缩放策略（耗时实测见 _smoke_mirror_render.py：
+    这台 i5-4210U 上 LANCZOS 是每帧大头，BOX 快 2~4 倍）。
+
+Qt 侧的纪律：
+  · **后台线程一律不碰控件**。音频/网络线程只发信号（`_toast_msg` / `_audio_msg`），
+    由 Qt 主线程在事件循环里落地 —— 直接跨线程 setText 会随机崩。
+  · 明暗只有一个入口：`ui.palette.is_dark()`，本文件不判断主题名字符串。
+  · 系统标题栏不吃 QSS，必须单独 `apply_dark_title_bar()`（走 DWM）。
 """
 
 import io
@@ -27,11 +46,9 @@ import threading
 import time
 import subprocess
 
-import tkinter as tk
-
 import numpy as np
 import requests
-from PIL import Image, ImageTk
+from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import win_priority                                   # noqa: E402
@@ -50,6 +67,21 @@ PHONE_IME_ID = "com.phonehub/.PhoneHubIME"
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(
     os.environ.get("PHONEHUB_MIRROR_PORT", "5423"))
 BASE = "http://127.0.0.1:%d" % PORT
+
+
+def _log(msg):
+    """安全日志：pythonw.exe 下 sys.stdout 是 None，直接 print 会炸。
+
+    ⚠️ 为什么这条在 Qt 版里格外要紧：mirror_server 优先用 pythonw.exe 拉起本进程
+    （不闪黑色控制台），此时 `print()` → AttributeError。而本文件的日志点大多在
+    QTimer 槽函数里 —— PyQt5 里槽函数抛异常会**直接 abort 整个进程**
+    （tkinter 时代只是往 stderr 打一行），窗口会毫无征兆地消失。
+    """
+    try:
+        if sys.stdout is not None:
+            print(msg, flush=True)
+    except Exception:
+        pass
 
 
 def _secret_token():
@@ -75,14 +107,8 @@ AUTH_HDR = {"Authorization": "Bearer " + _secret_token()}
 # 本窗口是独立进程，只连 5423 拿画面；控制手机得走主服务的 /api/local_cmd（同一份令牌鉴权）。
 MAIN_BASE = "http://127.0.0.1:%s" % os.environ.get("PHONEHUB_MAIN_PORT", "58627")
 
-BG = "#0d0d0d"
-BG_BAR = "#161616"
-FG = "#d0d0d0"
-FG_DIM = "#8a8a8a"
-FG_OK = "#00e676"
-FG_BAD = "#ff5252"
 
-# 采集线程和界面线程共享的状态
+# ── 采集线程和界面线程共享的状态 ─────────────────────────────
 LOCK = threading.Lock()
 SHARED = {
     "jpeg": None,        # 最新一帧的原始 JPEG 字节
@@ -387,96 +413,255 @@ class AudioMonitor:
 
 
 # ── 界面 ─────────────────────────────────────────────────
-class LiveWindow:
+def _pil_to_pixmap(img):
+    """PIL 图 → QPixmap。
+
+    QImage 不持有 Python bytes 的所有权，直接包一层会在下一次 GC 后花屏，
+    所以这里必须 .copy() 一次（多一次 memcpy，1920 宽也就几百微秒）。
+    """
+    from PyQt5.QtGui import QImage, QPixmap
+    img = img.convert("RGB")
+    data = img.tobytes("raw", "RGB")
+    qimg = QImage(data, img.width, img.height, img.width * 3, QImage.Format_RGB888)
+    return QPixmap.fromImage(qimg.copy())
+
+
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QRect   # noqa: E402
+from PyQt5.QtGui import QFont, QGuiApplication            # noqa: E402
+from PyQt5.QtWidgets import (QApplication, QFrame, QHBoxLayout,  # noqa: E402
+                             QLabel, QPushButton, QSizePolicy,
+                             QVBoxLayout, QWidget)
+
+from styles import _c, apply_dark_title_bar               # noqa: E402
+
+
+def _local_qss():
+    """本窗口专用的局部 QSS，颜色全部取自调色板（`_c()`）。
+
+    ⚠️ 为什么不给这些 objectName 加进 `ui/palette.py` 的全局 QSS：
+    那套模板是主程序所有页面共用的，投屏窗口是**独立进程**、主题可能与主程序
+    不同步。这里按当前调色板现算一小段，主题一变（`_poll_theme`）就重刷一次，
+    色源仍然只有 `_c()`，不写死任何颜色。
+    """
+    c = _c()
+    return """
+QFrame#liveBar { background: %(track)s; border: none; }
+QLabel#liveBarText { background: transparent; }
+QLabel#liveHint { background: transparent; color: %(dim)s; }
+QPushButton#liveBtn {
+    background: %(btn)s; border: 1px solid %(btn_border)s;
+    border-radius: %(r)dpx; padding: 3px 10px; color: %(text)s;
+}
+QPushButton#liveBtn:hover { background: %(btn_hover)s; border-color: %(accent)s; }
+QPushButton#liveBtn:pressed { background: %(btn_press)s; }
+QPushButton#liveFlat {
+    background: transparent; border: none; color: %(dim)s; padding: 2px 8px;
+}
+QPushButton#liveFlat:hover { color: %(accent)s; }
+QPushButton#liveAccent {
+    background: %(select)s; border: 1px solid %(accent)s;
+    border-radius: %(r)dpx; padding: 3px 10px; color: %(select_text)s;
+}
+QPushButton#liveRec {
+    background: %(ok)s; border: 1px solid %(ok)s;
+    border-radius: %(r)dpx; padding: 3px 10px; color: #FFFFFF; font-weight: 600;
+}
+QPushButton#liveRec:hover { background: %(ok)s; }
+QPushButton#liveStop {
+    background: %(danger)s; border: 1px solid %(danger)s;
+    border-radius: %(r)dpx; padding: 3px 10px; color: %(danger_text)s; font-weight: 600;
+}
+QPushButton#liveStop:hover { background: %(danger_hover)s; }
+QPushButton#liveSwipeArm {
+    background: %(select)s; border: 1px solid %(accent)s;
+    border-radius: %(r)dpx; padding: 3px 10px; color: %(select_text)s; font-weight: 600;
+}
+QPushButton#liveSwipeArm:hover { background: %(select)s; }
+""" % dict(
+        track=c.get("track", c.get("trough", "#161616")),
+        dim=c.get("text_dim", "#8a8a8a"),
+        btn=c["btn"], btn_border=c["btn_border"], btn_hover=c["btn_hover"],
+        btn_press=c["btn_press"], accent=c["accent"],
+        text=c["text"], select=c["select"], select_text=c["select_text"],
+        ok=c.get("success", "#107C10"),
+        danger=c["danger"], danger_hover=c["danger_hover"], danger_text=c["danger_text"],
+        r=c.get("r_sm", 2),
+    )
+
+
+class _Button(QPushButton):
+    """本窗口统一用原生 QPushButton + 手型光标。
+
+    不用 compat.PushButton：那个是给页面用的（带图标参数、Fluent 行为），
+    这里只需要一个朴素按钮 + 指向光标。
+    """
+
+    def __init__(self, text, slot=None):
+        super().__init__(text)
+        self.setCursor(Qt.PointingHandCursor)
+        if slot is not None:
+            self.clicked.connect(slot)
+
+
+class _FlatButton(_Button):
+    """标题栏里的文字按钮（透明底、无边框，只留文字）。"""
+
+    def __init__(self, text, slot=None):
+        super().__init__(text, slot)
+        self.setObjectName("liveFlat")
+        self.setFlat(True)
+
+
+class MirrorView(QLabel):
+    """画面区：居中显示 pixmap，并把鼠标事件转给窗口。
+
+    为什么自己重写而不用 QLabel 的默认行为：
+      · QLabel 不发 mousePressEvent 给外部，需要自己接；
+      · 坐标换算（窗口坐标 → 归一化坐标）要按**实际贴图区域**算，
+        而 QLabel 是把 pixmap 居中放进自己的矩形里的，正好符合需求。
+    """
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.setAlignment(Qt.AlignCenter)
+        self.setWordWrap(True)
+        self.setText("等待手机画面\n\n请在手机上点「② 开始投屏录制」")
+        self.setObjectName("liveHint")
+        self.setMinimumSize(240, 360)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._pix = None
+        self._down = None           # (x, y, t) 鼠标按下状态，用于判定点击 vs 拖动
+
+    def set_pixmap(self, pix):
+        self._pix = pix
+        self.setPixmap(pix)         # 顺带让 QLabel 缓存住尺寸/绘制
+        # QLabel 同时有 pixmap 和 text 时**只画 pixmap**，所以占位文案不会盖在画面上；
+        # 这里把 text 清掉是为了让 QSS 的 dim 色不再对它生效（画面区的底色归 window）。
+
+    def pix_size(self):
+        if self._pix is not None and not self._pix.isNull():
+            return self._pix.width(), self._pix.height()
+        return 0, 0
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self._down = (ev.x(), ev.y(), time.time())
+        elif ev.button() == Qt.RightButton:
+            self.owner.on_right_press(ev.x(), ev.y())
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        p, self._down = self._down, None
+        self.owner.on_release(p, ev.x(), ev.y())
+
+
+class LiveWindow(QWidget):
+
+    # 后台线程 → 主线程的唯一通道。**不要**在子线程里直接 setText/改几何。
+    toast_msg = pyqtSignal(str, float)
+    audio_msg = pyqtSignal(str)
+
+    # ── 实体键盘转发（2026-10-05 加）──────────────────────────────
+    # Qt 的 keyPressEvent **只在窗口有焦点时**才收到 —— 天然满足
+    # 「焦点在投屏窗口才生效，平常死后台」，不需要任何全局钩子包/常驻进程。
+    # 是否真正转发由 _kb_enabled 控制（_poll_status 按 /status 的
+    # session + mirror_mode 更新：投屏中 且 模式为 音视频/仅画面 才开）。
+    # 开启时 f/t/Escape 三个单键快捷键让位给打字（否则没法正常输入），
+    # 按钮仍可切换全屏/置顶；关闭时快捷键恢复。
+    _KB_KEYMAP = {
+        Qt.Key_Return: "enter", Qt.Key_Enter: "enter",
+        Qt.Key_Backspace: "backspace", Qt.Key_Tab: "tab",
+        Qt.Key_Escape: "esc", Qt.Key_Space: "space",
+        Qt.Key_Up: "up", Qt.Key_Down: "down",
+        Qt.Key_Left: "left", Qt.Key_Right: "right",
+        Qt.Key_Home: "home", Qt.Key_End: "end", Qt.Key_Delete: "delete",
+    }
+    _KB_FKEYS = {getattr(Qt, "Key_F%d" % i): "f%d" % i for i in range(1, 13)}
 
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("手机屏幕 · 无信号")
-        self.root.configure(bg=BG)
-        self.root.attributes("-topmost", False)   # 默认不置顶（按 T 可切换置顶）
-        self.root.minsize(240, 360)
-        self.root.geometry("420x920")
-        self._place_right()
-
-        self.root.bind("<Escape>", lambda e: self.close())
-        self.root.bind("f", lambda e: self.toggle_fullscreen())
-        self.root.bind("t", lambda e: self.toggle_topmost())
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-
-        # ── 实体键盘转发（2026-10-05 加）──────────────────────────────
-        # tkinter 的 bind('<Key>') **只在窗口有焦点时**才收到事件 —— 天然满足
-        # 「焦点在投屏窗口才生效，平常死后台」，不需要任何全局钩子包/常驻进程。
-        # 是否真正转发由 _kb_enabled 控制（_poll_status 按 /status 的
-        # session + mirror_mode 更新：投屏中 且 模式为 音视频/仅画面 才开）。
-        # 开启时 f/t/Escape 三个单键快捷键让位给打字（否则没法正常输入），
-        # 按钮仍可切换全屏/置顶；关闭时快捷键恢复。
+        super().__init__()
+        self.setWindowTitle("手机屏幕 · 无信号")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+        self.setMinimumSize(240, 360)
+        self.resize(420, 920)
+        self._topmost = False
+        self._fullscreen = False
         self._kb_enabled = False
-        self._kb_keymap = {
-            "Return": "enter", "BackSpace": "backspace", "Tab": "tab",
-            "Escape": "esc", "space": "space",
-            "Up": "up", "Down": "down", "Left": "left", "Right": "right",
-            "Home": "home", "End": "end", "Delete": "delete",
-        }
-        for i in range(1, 13):
-            self._kb_keymap["F%d" % i] = "f%d" % i
-        self.root.bind("<Key>", self._on_key)
+        self._mirror_mode = "0"
+        self._toast = ("", 0.0)    # (文本, 到期时间)：临时提示，避免被状态栏刷新冲掉
+        self._theme_sig = None     # theme.json 的 (mtime, size)，用来发现主程序切了主题
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
         # 标题栏行：状态文字（左）+ 📌 置顶开关（右，点击切换，永久置顶/取消）
-        # tkinter 用系统标题栏没法往上面加按钮，所以放在紧贴标题栏下面的状态条里
-        bar_row = tk.Frame(self.root, bg=BG_BAR)
-        bar_row.pack(side="top", fill="x")
-        self.bar = tk.Label(
-            bar_row, text="正在连接...", bg=BG_BAR, fg=FG_DIM,
-            anchor="w", padx=10, pady=4, font=("Consolas", 9))
-        self.bar.pack(side="left", fill="x", expand=True)
-        self.pin_btn = tk.Label(
-            bar_row, text="📌 置顶", bg=BG_BAR, fg=FG_DIM, cursor="hand2",
-            padx=10, pady=4, font=("Microsoft YaHei UI", 9))
-        self.pin_btn.pack(side="right", fill="y")
-        self.pin_btn.bind("<Button-1>", lambda e: self.toggle_topmost())
+        # 系统标题栏没法往上面加按钮，所以放在紧贴标题栏下面的状态条里
+        bar_row = QFrame()
+        bar_row.setObjectName("liveBar")
+        bar_row.setFixedHeight(26)
+        bar_lay = QHBoxLayout(bar_row)
+        bar_lay.setContentsMargins(8, 0, 0, 0)
+        bar_lay.setSpacing(0)
+        self.bar = QLabel("正在连接...")
+        self.bar.setObjectName("liveBarText")
+        self.bar.setStyleSheet("font-family: Consolas, monospace;")
+        bar_lay.addWidget(self.bar, 1)
+        self.pin_btn = _FlatButton("📌 置顶", self.toggle_topmost)
+        self.pin_btn.setObjectName("liveFlat")
+        bar_lay.addWidget(self.pin_btn, 0)
+        root.addWidget(bar_row, 0)
+
+        # 画面区（吃掉所有剩余空间）
+        self.view = MirrorView(self)
+        root.addWidget(self.view, 1)
 
         # 底部两行：上行=试听开关 + 录制开关；下行=两点滑动
-        self.audio = AudioMonitor(BASE, lambda t: self.root.after(0, self._audio_state, t))
-        bottom = tk.Frame(self.root, bg=BG)
-        bottom.pack(side="bottom", fill="x")
-        row1 = tk.Frame(bottom, bg=BG)
-        row1.pack(side="top", fill="x")
-        row2 = tk.Frame(bottom, bg=BG)
-        row2.pack(side="top", fill="x")
-        self.audio_btn = tk.Button(
-            row1,
-            text="🔊 声音:关" if sd is not None else "声音不可用(缺 sounddevice)",
-            command=self.toggle_audio, bg="#2196f3", fg="white",
-            activebackground="#1976d2", activeforeground="white",
-            relief="flat", font=("Microsoft YaHei UI", 10), pady=4)
-        self.audio_btn.pack(side="left", fill="x", expand=True)
-        self.rec_btn = tk.Button(
-            row1, text="● 开始录制", command=self.toggle_record,
-            bg="#2e7d32", fg="white", activebackground="#1b5e20",
-            activeforeground="white", relief="flat",
-            font=("Microsoft YaHei UI", 10), pady=4, width=10)
-        self.rec_btn.pack(side="right", fill="y")
-        self.swipe_btn = tk.Button(
-            row2, text="⟺ 两点滑动（按钮 或 右键点两个位置）", command=self.toggle_swipe_mode,
-            bg="#607d8b", fg="white", activebackground="#455a64",
-            activeforeground="white", relief="flat",
-            font=("Microsoft YaHei UI", 9), pady=3)
-        self.swipe_btn.pack(side="left", fill="x", expand=True)
+        bottom = QFrame()
+        bottom.setObjectName("liveBar")
+        bl = QVBoxLayout(bottom)
+        bl.setContentsMargins(6, 4, 6, 5)
+        bl.setSpacing(4)
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        bl.addLayout(row1)
+        bl.addLayout(row2)
+
+        self.audio = AudioMonitor(BASE, lambda t: self.audio_msg.emit(t))
+        self.audio_btn = _Button(
+            "🔊 声音:关" if sd is not None else "声音不可用(缺 sounddevice)",
+            self.toggle_audio)
+        self.audio_btn.setObjectName("liveAccent")
+        row1.addWidget(self.audio_btn, 1)
+        self.rec_btn = _Button("● 开始录制", self.toggle_record)
+        self.rec_btn.setObjectName("liveRec")
+        row1.addWidget(self.rec_btn, 0)
+
         # 控制面板已重做成 Qt 三栏窗口，跑在**主程序**里（那边才有通知/媒体/应用数据）。
         # 本窗口是独立进程、又没法跟主程序共用 Qt 对象，所以点按钮走
         # /api/local_ui 请主程序去开（2026-10-07 重做）。
-        self.ctrl_btn = tk.Button(
-            row2, text="🎛 控制面板", command=self.open_control_panel,
-            bg="#455a64", fg="white", activebackground="#37474f",
-            activeforeground="white", relief="flat",
-            font=("Microsoft YaHei UI", 9), pady=3, width=11)
-        self.ctrl_btn.pack(side="right", fill="y")
+        self.ctrl_btn = _Button("🎛 控制面板", self.open_control_panel)
+        self.ctrl_btn.setObjectName("liveFlat")
+        row2.addWidget(self.ctrl_btn, 0)
+        self.swipe_btn = _Button(self.SWIPE_IDLE, self.toggle_swipe_mode)
+        self.swipe_btn.setObjectName("liveBtn")
+        row2.addWidget(self.swipe_btn, 1)
+        root.addWidget(bottom, 0)
+
+        self.setStyleSheet(_local_qss())     # 本窗口专用配色（色源 = 调色板）
+
+        # 信号接线（子线程 emit → 主线程槽）
+        self.toast_msg.connect(self._apply_toast)
+        self.audio_msg.connect(self._audio_state)
 
         self._shown_rec_state = None
         self.phone_locked = None   # 手机亮/灭屏（None=未知），窗口标题要用
         self._phone_muted = False
         self.rclick_p1 = None      # 右键两点滑动的起点
-        self._toast = ("", 0.0)    # (文本, 到期时间)：临时提示，避免被状态栏刷新冲掉
 
         # 注入偏移校准：绿圈落点不对时用方向键微调（手机像素），Home 归零
         # ⚠️ 它同时加到「绿圈位置」和「实际注入点」上（两者用的是同一组坐标），
@@ -493,23 +678,9 @@ class LiveWindow:
             pass
         self.swipe_arm = 0     # 0=未启用 1=等起点 2=等终点
         self.swipe_p1 = None
-        self.root.bind("<Left>", lambda e: self._nudge(-15, 0))
-        self.root.bind("<Right>", lambda e: self._nudge(15, 0))
-        self.root.bind("<Up>", lambda e: self._nudge(0, -15))
-        self.root.bind("<Down>", lambda e: self._nudge(0, 15))
-        self.root.bind("<Home>", lambda e: self._nudge(0, 0, reset=True))
 
-        self.screen = tk.Label(
-            self.root,
-            text="等待手机画面\n\n请在手机上点「② 开始投屏录制」",
-            bg=BG, fg=FG_DIM, font=("Microsoft YaHei UI", 11), justify="center")
-        self.screen.pack(side="top", fill="both", expand=True)
-        self.screen.bind("<ButtonPress-1>", self._on_press)
-        self.screen.bind("<ButtonRelease-1>", self._on_release)
-        self.screen.bind("<ButtonPress-3>", self._on_right_press)   # 右键两点滑动
-
-        self.last_seq = -1
         self.photo = None
+        self.last_seq = -1
         self.shown = 0
         self.fps_win_start = time.time()
         self.fps = 0.0
@@ -522,47 +693,74 @@ class LiveWindow:
         self.ctrl_ready = False     # 手机端反向控制就绪（无障碍+悬浮窗）
         self.rec_state = False
         self._last_status_poll = 0.0
-        self._press = None          # (x, y, t) 鼠标按下状态，用于判定点击 vs 拖动
+        self._last_theme_poll = 0.0
 
-    # ── 实体键盘转发（2026-10-05 加）──────────────────────────────
+        self.setContextMenuPolicy(Qt.NoContextMenu)
+        self._place_right()
+
+    # ── 通用小工具 ──
+    def _c(self, key, default=None):
+        try:
+            return _c().get(key, default)
+        except Exception:
+            return default
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        # 系统标题栏不吃 QSS，必须单独走 DWM（深色主题下否则是白底黑字）。
+        # 每次显示都重设一遍：主题可能在窗口隐藏期间被改过。
+        try:
+            apply_dark_title_bar(self)
+        except Exception:
+            pass
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        if self._kb_enabled:
+            # 转发优先：把按键吃掉，别再走下面的快捷键 / 校准方向键
+            key = None
+            txt = ev.text()
+            if txt and txt.isprintable():
+                key = txt
+            else:
+                key = self._KB_KEYMAP.get(k) or self._KB_FKEYS.get(k)
+            if key:
+                self._main_cmd("key", {"key": key, "mods": []})
+                ev.accept()
+                return
+        else:
+            if k == Qt.Key_Escape:
+                self.close()
+                return
+            if k == Qt.Key_F and not (ev.modifiers() & ~Qt.KeypadModifier):
+                self.toggle_fullscreen()
+                return
+            if k == Qt.Key_T and not (ev.modifiers() & ~Qt.KeypadModifier):
+                self.toggle_topmost()
+                return
+            # 注入偏移校准：方向键微调、Home 归零
+            if k == Qt.Key_Left:
+                self._nudge(-15, 0); return
+            if k == Qt.Key_Right:
+                self._nudge(15, 0); return
+            if k == Qt.Key_Up:
+                self._nudge(0, -15); return
+            if k == Qt.Key_Down:
+                self._nudge(0, 15); return
+            if k == Qt.Key_Home:
+                self._nudge(0, 0, reset=True); return
+        super().keyPressEvent(ev)
+
+    # ── 实体键盘转发 ──
     def _set_kb_enabled(self, on):
         """开关键盘转发。开启时 f/t/Escape 单键快捷键让位给打字（按钮仍可切换）。
 
-        ⚠️ 这两个方法必须在 __init__ **之外**：上一版把它们插进了 __init__ 中间，
-        把 __init__ 的后半段（bar/Canvas/按钮/reader 线程）切到了 _on_key 的
-        return 之后，成了永远执行不到的死代码 → 窗口只剩空壳、黑屏、啥也没有
-        （2026-10-05 用户实报"窗口还是啥也没有"，就是它）。
+        ⚠️ Qt 版没有 unbind：快捷键的让位直接写在 keyPressEvent 里 ——
+        _kb_enabled 为真就先进转发分支并 return，f/t/Escape/方向键根本走不到。
         """
         if on == self._kb_enabled:
             return
-        self._kb_enabled = on
-        if on:
-            # 快捷键让位：f/t 不再切全屏/置顶，Escape 不再关窗口
-            self.root.unbind("f")
-            self.root.unbind("t")
-            self.root.unbind("<Escape>")
-        else:
-            self.root.bind("f", lambda e: self.toggle_fullscreen())
-            self.root.bind("t", lambda e: self.toggle_topmost())
-            self.root.bind("<Escape>", lambda e: self.close())
-
-    def _on_key(self, ev):
-        """窗口有焦点时的按键 → 转发给手机（走桌面端主服务 58627）。
-
-        普通字符（含大小写）原样发 key 字段，手机端 ACTION_SET_TEXT 直写焦点框；
-        特殊键按 _kb_keymap 映射成手机端 performKeyInput 认的名字。
-        """
-        if not self._kb_enabled:
-            return None
-        key = None
-        if ev.char and ev.char.isprintable():
-            key = ev.char
-        else:
-            key = self._kb_keymap.get(ev.keysym)
-        if not key:
-            return None
-        self._main_cmd("key", {"key": key, "mods": []})
-        return "break"      # 拦住，避免再触发 f/t/Escape 等其它绑定
+        self._kb_enabled = bool(on)
 
     def _poll_status(self):
         try:
@@ -572,41 +770,35 @@ class LiveWindow:
             self._mirror_mode = str(d.get("mirror_mode", "0"))
             session = bool(d.get("session"))
             # 键盘转发启用条件（用户要求）：投屏进行中 且 模式为 音视频(0)/仅画面(2)。
-            # 仅音频(1)没有画面、通常没有输入场景，不启用。tkinter 的 <Key> 绑定
-            # 只在窗口有焦点时收到事件，所以「焦点在投屏窗口」也天然满足 ——
-            # 不满足这两条时这里就是死的，不装钩子、不抢键盘、零常驻开销。
+            # 仅音频(1)没有画面、通常没有输入场景，不启用。
+            # 「焦点在投屏窗口」由 Qt 的 keyPressEvent 天然满足（无全局钩子）。
             self._set_kb_enabled(session and self._mirror_mode in ("0", "2"))
         except Exception:
             pass
 
+    # ── 坐标换算 ──
     def _norm(self, x, y):
         """窗口坐标 → 镜像画面的归一化坐标 (0..1)；不在画面上返回 None"""
-        if self.photo is None:
-            return None
-        lw = max(self.screen.winfo_width(), 1)
-        lh = max(self.screen.winfo_height(), 1)
-        iw, ih = self.photo.width(), self.photo.height()
+        iw, ih = self.view.pix_size()
         if iw <= 0 or ih <= 0:
             return None
+        lw = max(self.view.width(), 1)
+        lh = max(self.view.height(), 1)
         fx = (x - (lw - iw) / 2.0) / iw
         fy = (y - (lh - ih) / 2.0) / ih
         if fx < 0 or fx > 1 or fy < 0 or fy > 1:
             return None
         return fx, fy
 
-    def _on_press(self, ev):
-        self._press = (ev.x, ev.y, time.time())
-
-    def _on_release(self, ev):
-        p = self._press
-        self._press = None
-        end = self._norm(ev.x, ev.y)
+    # ── 鼠标（由 MirrorView 转发进来）──
+    def on_release(self, p, ex, ey):
+        end = self._norm(ex, ey)
         if p is None or end is None:
             return
         if self.swipe_arm > 0:
             self._two_point_click(end)
             return
-        dist = ((ev.x - p[0]) ** 2 + (ev.y - p[1]) ** 2) ** 0.5
+        dist = ((ex - p[0]) ** 2 + (ey - p[1]) ** 2) ** 0.5
         if dist < 12:
             # 位移很小 → 当作点击（异步发送，别冻住界面）
             self._post_async("/remote_tap",
@@ -625,38 +817,9 @@ class LiveWindow:
                               "fx2": round(end[0], 4), "fy2": round(end[1], 4),
                               "ms": ms, "offx": self.off_x, "offy": self.off_y})
 
-    # ── 两点滑动模式：点按钮激活，依次点两个位置，自动从第1点滑到第2点 ──
-    #    也可以不按按钮：右键点第一个位置、再右键点第二个位置，直接完成滑动
-    SWIPE_IDLE = "⟺ 两点滑动（按钮 或 右键点两个位置）"
-
-    def toggle_swipe_mode(self):
-        if self.swipe_arm == 0:
-            self.swipe_arm = 1
-            self.swipe_btn.configure(text="⟺ 点起点（左键）", bg="#ff9800")
-            self._show_toast("两点滑动：请点第一个位置（起点）")
-        else:
-            self.swipe_arm = 0
-            self.rclick_p1 = None
-            self.swipe_btn.configure(text=self.SWIPE_IDLE, bg="#607d8b")
-
-    def _two_point_click(self, pt):
-        if self.swipe_arm == 1:
-            self.swipe_p1 = pt
-            self.swipe_arm = 2
-            self.swipe_btn.configure(text="⟺ 点终点（左键）", bg="#ff9800")
-            self._show_toast("两点滑动：起点已记下，请点终点")
-        else:
-            self._post_async("/remote_swipe",
-                             {"fx1": round(self.swipe_p1[0], 4), "fy1": round(self.swipe_p1[1], 4),
-                              "fx2": round(pt[0], 4), "fy2": round(pt[1], 4),
-                              "ms": 500, "offx": self.off_x, "offy": self.off_y})
-            self.swipe_arm = 0
-            self.swipe_btn.configure(text=self.SWIPE_IDLE, bg="#607d8b")
-            self._show_toast("两点滑动已发送")
-
-    def _on_right_press(self, ev):
+    def on_right_press(self, x, y):
         """右键：第一次记起点，第二次直接滑动（等于按钮+两次左键，但不用按按钮）"""
-        pt = self._norm(ev.x, ev.y)
+        pt = self._norm(x, y)
         if pt is None:
             return
         if self.rclick_p1 is None:
@@ -671,6 +834,43 @@ class LiveWindow:
                               "ms": 500, "offx": self.off_x, "offy": self.off_y})
             self._show_toast("右键两点滑动已发送")
 
+    # ── 两点滑动模式：点按钮激活，依次点两个位置，自动从第1点滑到第2点 ──
+    #    也可以不按按钮：右键点第一个位置、再右键点第二个位置，直接完成滑动
+    SWIPE_IDLE = "⟺ 两点滑动（按钮 或 右键点两个位置）"
+
+    def toggle_swipe_mode(self):
+        if self.swipe_arm == 0:
+            self.swipe_arm = 1
+            self.swipe_btn.setText("⟺ 点起点（左键）")
+            self.swipe_btn.setObjectName("liveSwipeArm")
+            self._restyle(self.swipe_btn)
+            self._show_toast("两点滑动：请点第一个位置（起点）")
+        else:
+            self.swipe_arm = 0
+            self.rclick_p1 = None
+            self.swipe_btn.setText(self.SWIPE_IDLE)
+            self.swipe_btn.setObjectName("liveBtn")
+            self._restyle(self.swipe_btn)
+
+    def _two_point_click(self, pt):
+        if self.swipe_arm == 1:
+            self.swipe_p1 = pt
+            self.swipe_arm = 2
+            self.swipe_btn.setText("⟺ 点终点（左键）")
+            self.swipe_btn.setObjectName("liveSwipeArm")
+            self._restyle(self.swipe_btn)
+            self._show_toast("两点滑动：起点已记下，请点终点")
+        else:
+            self._post_async("/remote_swipe",
+                             {"fx1": round(self.swipe_p1[0], 4), "fy1": round(self.swipe_p1[1], 4),
+                              "fx2": round(pt[0], 4), "fy2": round(pt[1], 4),
+                              "ms": 500, "offx": self.off_x, "offy": self.off_y})
+            self.swipe_arm = 0
+            self.swipe_btn.setText(self.SWIPE_IDLE)
+            self.swipe_btn.setObjectName("liveBtn")
+            self._restyle(self.swipe_btn)
+            self._show_toast("两点滑动已发送")
+
     # ── 录制开关（控制 PC 端开始/停止录制，与手机推流解耦）──
     def toggle_record(self):
         if self.rec_state:
@@ -681,7 +881,14 @@ class LiveWindow:
             self._show_toast("已请求开始录制")
 
     def _show_toast(self, msg, secs=3.0):
-        """状态栏临时提示：update_bar 每 20ms 重写状态栏，提示要单独存一份带过期时间"""
+        """状态栏临时提示：update_bar 每 20ms 重写状态栏，提示要单独存一份带过期时间。
+
+        主线程直接调用就本地落地；子线程调请走 toast_msg 信号。
+        """
+        self._toast = (msg, time.time() + secs)
+
+    def _apply_toast(self, msg, secs):
+        """子线程 → 主线程的提示落地入口。"""
         self._toast = (msg, time.time() + secs)
 
     # ── 注入偏移校准 ──
@@ -726,10 +933,9 @@ class LiveWindow:
                 ok = r.status_code == 200
             except Exception:
                 ok = False
-            self.root.after(0, lambda: self._show_toast(
-                "已打开控制面板" if ok else "打开失败（桌面端未运行？）", 2.5))
+            self.toast_msg.emit(
+                "已打开控制面板" if ok else "打开失败（桌面端未运行？）", 2.5)
         threading.Thread(target=_go, daemon=True).start()
-
 
     # ==================== 快捷控制（经桌面端主服务 58627 下发）====================
 
@@ -747,8 +953,8 @@ class LiveWindow:
     def _send_cmd(self, cmd):
         def _send():
             ok = self._main_cmd(cmd)
-            self.root.after(0, lambda: self._show_toast(
-                f"已发送：{cmd}" if ok else "发送失败（桌面端未运行？）", 2.0))
+            self.toast_msg.emit(
+                f"已发送：{cmd}" if ok else "发送失败（桌面端未运行？）", 2.0)
         threading.Thread(target=_send, daemon=True).start()
 
     def _poll_main_status(self):
@@ -765,24 +971,54 @@ class LiveWindow:
         locked = d.get("phone_locked")
         self.phone_locked = None if locked is None else bool(locked)
 
+    # ── 主题跟随（本进程是独立的，主程序切主题它收不到信号）──
+    def _poll_theme(self):
+        """盯 theme.json 的 mtime：主程序那边切了主题，这边跟着重刷。
+
+        只 stat 不读内容，2s 一次，开销可以忽略。不这样做的话，投屏窗口会一直
+        停在启动时的那套配色，主程序切了深色它还是浅色。
+        """
+        from ui import palette
+        try:
+            st = os.stat(palette._THEME_FILE)
+            sig = (st.st_mtime, st.st_size)
+        except Exception:
+            return
+        if self._theme_sig is None:
+            self._theme_sig = sig
+            return
+        if sig == self._theme_sig:
+            return
+        self._theme_sig = sig
+        try:
+            with open(palette._THEME_FILE, "r", encoding="utf-8") as f:
+                name = palette.resolve(json.load(f).get("theme") or palette.current_name())
+            palette.set_palette(name, save=False)
+            palette.apply(QApplication.instance())
+            # 全局 QSS 只管通用控件；本窗口的条/按钮配色在 _local_qss() 里，
+            # 主题一换必须自己重刷，否则还是旧配色。
+            self.setStyleSheet(_local_qss())
+            apply_dark_title_bar(self)
+            self.update()
+        except Exception:
+            pass
+
     def _place_right(self):
         """默认贴在屏幕右侧，像个立在旁边的手机"""
-        self.root.update_idletasks()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        geo = QGuiApplication.primaryScreen().availableGeometry()
+        sw, sh = geo.width(), geo.height()
         w, h = 420, min(920, int(sh * 0.88))
-        self.root.geometry("%dx%d+%d+%d" % (w, h, max(sw - w - 40, 0), max((sh - h) // 2, 0)))
+        self.setGeometry(QRect(max(sw - w - 40, 0), max((sh - h) // 2, 0), w, h))
 
     def toggle_topmost(self):
         """📌 置顶开关：点击永久置顶，再次点击取消（t 快捷键同走这里）。"""
-        cur = bool(self.root.attributes("-topmost"))
-        new = not cur
-        self.root.attributes("-topmost", new)
-        if new:
-            self.pin_btn.configure(fg=FG_OK, text="📌 已置顶")
-        else:
-            self.pin_btn.configure(fg=FG_DIM, text="📌 置顶")
-        if new:
+        self._topmost = not self._topmost
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, self._topmost)
+        # setWindowFlag 会把窗口隐藏掉（Qt 内部重建 native handle），必须重新 show
+        self.show()
+        self.raise_()
+        self.pin_btn.setText("📌 已置顶" if self._topmost else "📌 置顶")
+        if self._topmost:
             self._show_toast("窗口已置顶", 1.5)
 
     def switch_phone_ime(self):
@@ -822,31 +1058,32 @@ class LiveWindow:
                         others = [x.strip() for x in _sh("ime", "list", "-s").splitlines()
                                   if x.strip() and x.strip() != PHONE_IME_ID]
                         if not others:
-                            self.root.after(0, lambda: self._show_toast(
-                                "手机上没有别的输入法可切回", 3.0))
+                            self.toast_msg.emit("手机上没有别的输入法可切回", 3.0)
                             return
                         _sh("ime", "set", others[0])
-                        self.root.after(0, lambda n=others[0]: self._show_toast(
-                            "已切回默认输入法（%s）" % n, 2.5))
+                        self.toast_msg.emit("已切回默认输入法（%s）" % others[0], 2.5)
                         return
                     # 当前不是 → 切到 PhoneHub 输入法（没启用过就先启用）
                     _sh("ime", "enable", PHONE_IME_ID)
                     _sh("ime", "set", PHONE_IME_ID)
-                    self.root.after(0, lambda: self._show_toast(
-                        "已切到 PhoneHub 输入法（电脑打字）", 2.5))
+                    self.toast_msg.emit("已切到 PhoneHub 输入法（电脑打字）", 2.5)
                     return
                 except Exception:
                     pass      # adb 这条路不通，落到下面的选择器兜底
             # adb 不通 → 让手机自己弹选择器
             if self._main_cmd("ime_switch"):
-                self.root.after(0, lambda: self._show_toast(
-                    "adb 不可用，已在手机弹出选择器，请点「PhoneHub 输入法」", 4.0))
+                self.toast_msg.emit(
+                    "adb 不可用，已在手机弹出选择器，请点「PhoneHub 输入法」", 4.0)
             else:
-                self.root.after(0, lambda: self._show_toast("发送失败（桌面端未运行？）", 2.5))
+                self.toast_msg.emit("发送失败（桌面端未运行？）", 2.5)
         threading.Thread(target=_try, daemon=True).start()
 
     def toggle_fullscreen(self):
-        self.root.attributes("-fullscreen", not bool(self.root.attributes("-fullscreen")))
+        self._fullscreen = not self._fullscreen
+        if self._fullscreen:
+            self.showFullScreen()
+        else:
+            self.showNormal()
 
     def toggle_audio(self):
         if sd is None:
@@ -858,8 +1095,9 @@ class LiveWindow:
             self.audio.start()
 
     def _audio_state(self, txt):
+        """音频状态落地（信号在主线程触发，可直接改控件）。"""
         try:
-            self.audio_btn.configure(text="🔊 声音:" + txt)
+            self.audio_btn.setText("🔊 声音:" + txt)
         except Exception:
             pass
 
@@ -871,9 +1109,23 @@ class LiveWindow:
         except Exception:
             pass
         try:
-            self.root.destroy()
+            super().close()
         except Exception:
             pass
+
+    def run(self):
+        t = threading.Thread(target=reader_thread, daemon=True)
+        t.start()
+        # 默认开启实时试听（连上就听；手机还没推流时安静待着，不报错）
+        try:
+            self.audio.start()
+        except Exception:
+            pass
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(20)
+        self.show()
+        QApplication.instance().exec_()
 
     def tick(self):
         if not RUNNING:
@@ -884,21 +1136,37 @@ class LiveWindow:
             self.last_seq = snap["seq"]
             self.render(snap["jpeg"])
 
-        if time.time() - self._last_status_poll > 1.0:
-            self._last_status_poll = time.time()
+        now = time.time()
+        if now - self._last_status_poll > 1.0:
+            self._last_status_poll = now
             threading.Thread(target=self._poll_status, daemon=True).start()
             threading.Thread(target=self._poll_main_status, daemon=True).start()
+        if now - self._last_theme_poll > 2.0:
+            self._last_theme_poll = now
+            self._poll_theme()
 
-        # 录制按钮状态跟随服务端（在主线程改控件）
+        # 录制按钮状态跟随服务端
         if self.rec_state != self._shown_rec_state:
             self._shown_rec_state = self.rec_state
             if self.rec_state:
-                self.rec_btn.configure(text="■ 停止录制", bg="#d32f2f")
+                self.rec_btn.setText("■ 停止录制")
+                self.rec_btn.setObjectName("liveStop")
             else:
-                self.rec_btn.configure(text="● 开始录制", bg="#2e7d32")
+                self.rec_btn.setText("● 开始录制")
+                self.rec_btn.setObjectName("liveRec")
+            self._restyle(self.rec_btn)
 
         self.update_bar(snap)
-        self.root.after(20, self.tick)
+
+    @staticmethod
+    def _restyle(w):
+        """改完 objectName 要重刷一次 QSS 匹配（QSS 是按选择器匹配的）。"""
+        try:
+            w.style().unpolish(w)
+            w.style().polish(w)
+            w.update()
+        except Exception:
+            pass
 
     def render(self, jpeg):
         t_dec = time.perf_counter()
@@ -914,15 +1182,19 @@ class LiveWindow:
             first = self.first_frame
             self.first_frame = False
             self._fit_window_to(src_w, src_h)
-            # 打一条到 stdout，方便自动化验证（pythonw 下无处输出，无影响）
+            # 打一条日志，方便自动化验证。
+            # ⚠️ 必须走 _log() 不能直接 print：mirror_server 优先用 pythonw.exe 拉起本进程，
+            #    那种情况下 sys.stdout **是 None**。而 render() 是 QTimer 槽函数，
+            #    PyQt5 里槽函数抛异常会直接 abort 掉整个进程（tkinter 只是打印报错）——
+            #    一个"想打条日志"的 print 会把投屏窗口整个搞没。
             if first:
-                print("[窗口] 已显示第一帧 %dx%d" % (src_w, src_h), flush=True)
+                _log("[窗口] 已显示第一帧 %dx%d" % (src_w, src_h))
             else:
-                print("[窗口] 画面尺寸变化 %dx%d → %dx%d（手机横竖屏切换）" % (
-                    self.frame_size[0], self.frame_size[1], src_w, src_h), flush=True)
+                _log("[窗口] 画面尺寸变化 %dx%d → %dx%d（手机横竖屏切换）" % (
+                    self.frame_size[0], self.frame_size[1], src_w, src_h))
 
-        avail_w = max(self.screen.winfo_width(), 1)
-        avail_h = max(self.screen.winfo_height(), 1)
+        avail_w = max(self.view.width(), 1)
+        avail_h = max(self.view.height(), 1)
         ratio = min(avail_w / float(src_w), avail_h / float(src_h))
         tw = max(int(src_w * ratio), 1)
         th = max(int(src_h * ratio), 1)
@@ -937,19 +1209,19 @@ class LiveWindow:
         #   ③ 放大用 BILINEAR：BOX 放大是块状马赛克，不能用
         #   ④ 尺寸差 <3% 就干脆不缩：省掉整次 resample（肉眼也看不出来）
         if abs(ratio - 1.0) <= 0.03:
-            self.photo = ImageTk.PhotoImage(img)
+            pix = _pil_to_pixmap(img)
             self._last_resize = "跳过"
         else:
             img.draft("RGB", (tw, th))          # 会改 img.size，所以下面用它重新判断
             if (tw, th) == img.size:
-                self.photo = ImageTk.PhotoImage(img)
+                pix = _pil_to_pixmap(img)
                 self._last_resize = "draft命中"
             else:
                 filt = Image.BOX if (tw, th) < img.size else Image.BILINEAR
-                self.photo = ImageTk.PhotoImage(img.resize((tw, th), filt))
+                pix = _pil_to_pixmap(img.resize((tw, th), filt))
                 self._last_resize = "BOX" if filt is Image.BOX else "BILINEAR"
-        self.screen.configure(image=self.photo, text="")
-        self.screen.image = self.photo       # 必须留引用，否则会被回收
+        self.photo = pix
+        self.view.set_pixmap(pix)
         # 每帧渲染耗时（滑动平均）—— 卡顿时用来判断是不是卡在 PC 端解码
         dt = (time.perf_counter() - t_dec) * 1000.0
         self.render_ms = dt if self.render_ms is None else (self.render_ms * 0.8 + dt * 0.2)
@@ -967,8 +1239,8 @@ class LiveWindow:
 
     def _fit_window_to(self, fw, fh):
         """按画面比例调整窗口：竖屏→窄高窗，横屏→宽窗（并贴合屏幕范围）"""
-        sh = self.root.winfo_screenheight()
-        sw = self.root.winfo_screenwidth()
+        geo = QGuiApplication.primaryScreen().availableGeometry()
+        sh, sw = geo.height(), geo.width()
         if fw <= 0 or fh <= 0:
             return
         max_h = min(int(sh * 0.88), 1000)
@@ -981,7 +1253,7 @@ class LiveWindow:
         target_w = max(target_w, 240)
         x = max(sw - target_w - 40, 0)
         y = max((sh - target_h - 30) // 2, 0)
-        self.root.geometry("%dx%d+%d+%d" % (target_w, target_h + 24, x, y))
+        self.setGeometry(QRect(x, y, target_w, target_h + 46))
 
     def update_bar(self, snap):
         parts = []
@@ -993,18 +1265,22 @@ class LiveWindow:
             if self.render_ms is not None:
                 parts.append("渲染%.1fms" % self.render_ms)
 
+        ok_c = self._c("success", "#00e676")
+        bad_c = self._c("danger", "#ff5252")
+        dim_c = self._c("text_dim", "#8a8a8a")
+
         age = time.time() - self.blank_since if self.frame_size[0] else None
         if not snap["connected"]:
             # 带上具体原因：以前只写"PC 服务未连接"，看不出是 401 还是连接被拒
             err = (snap.get("error") or "").strip()
             status = f"PC 服务未连接（{err}）" if err else "PC 服务未连接"
-            color = FG_BAD
+            color = bad_c
         elif self.frame_size[0] == 0:
-            status, color = "等待手机画面...", FG_DIM
+            status, color = "等待手机画面...", dim_c
         elif age is not None and age > 2.0:
-            status, color = "画面静止", FG_DIM
+            status, color = "画面静止", dim_c
         else:
-            status, color = "接收中", FG_OK
+            status, color = "接收中", ok_c
 
         text = "  ".join(parts + [status])
         if self.rec_state and not self.ctrl_ready and self.frame_size[0]:
@@ -1012,30 +1288,53 @@ class LiveWindow:
         text += "  [键盘:%s]" % ("开" if self._kb_enabled else "关")
         if time.time() < self._toast[1]:          # 临时提示优先显示
             text = self._toast[0]
-        self.bar.configure(text=text, fg=color)
+        self.bar.setText(text)
+        self.bar.setStyleSheet("font-family: Consolas, monospace; color: %s;" % color)
         # 标题只留两句有用的：手机当前状态 + 画面分辨率
         if not snap["connected"] or self.frame_size[0] == 0:
             state = "锁屏" if self.phone_locked else "无信号"
         else:
             state = "锁屏" if self.phone_locked else "正常"
         reso = "%dx%d" % self.frame_size if self.frame_size[0] else ""
-        self.root.title(" · ".join([s for s in ("手机屏幕", state, reso) if s]))
+        self.setWindowTitle(" · ".join([s for s in ("手机屏幕", state, reso) if s]))
 
-    def run(self):
-        t = threading.Thread(target=reader_thread, daemon=True)
-        t.start()
-        # 默认开启实时试听（连上就听；手机还没推流时安静待着，不报错）
-        try:
-            self.audio.start()
-        except Exception:
-            pass
-        self.root.after(20, self.tick)
-        self.root.mainloop()
+
+def _init_qt_app():
+    """建 QApplication 并套上主程序那套调色板。
+
+    关键点：主题不在本进程里选，而是从 `~/PhoneHub/data/theme.json` 读
+    （palette.current_name() 首次调用就会读）——主程序切主题写的就是这个文件，
+    两边因此天然一致。QSS + QPalette 一起套，缺 QPalette 的话交替行底色
+    之类仍走系统浅色（见 palette.build_palette 的说明）。
+    """
+    # Qt 在 Windows 上从 Qt5Core.dll 的位置推导插件目录时走 ANSI 8 位路径，
+    # 安装路径含非 ASCII（用户名是中文）就推不出来 → 直接报
+    # "Could not find the Qt platform plugin"。主程序 main.py 里有同一个补丁，
+    # 这里必须同样调用 —— 本进程也是 PyQt5 客户端，路径条件完全一样。
+    try:
+        from main import _fix_qt_plugin_path
+        _fix_qt_plugin_path()
+    except Exception:
+        pass
+    try:
+        from main import _install_crash_logger
+        _install_crash_logger()
+    except Exception:
+        pass
+
+    from ui import palette
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("PhoneHub")
+    app.setOrganizationName("PhoneHub")
+    app.setFont(QFont("Microsoft YaHei UI", 9))
+    palette.apply(app)
+    return app
 
 
 if __name__ == "__main__":
     # 画面窗口是「显示 + 音频回放」进程，延迟最敏感、体量又小 ——
     # 提到 ABOVE_NORMAL，CPU 被别的程序占满时优先保住它（见 win_priority 的说明）。
     win_priority.boost_process_priority()
-    print("[启动] %s" % win_priority.describe(), flush=True)
+    _log("[启动] %s" % win_priority.describe())
+    _app = _init_qt_app()
     LiveWindow().run()

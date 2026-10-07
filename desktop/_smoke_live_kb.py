@@ -1,17 +1,22 @@
 # -*- coding: utf-8 -*-
-"""投屏窗口实体键盘转发自验（2026-10-05）。
+"""投屏窗口（Qt 版）实体键盘转发 + 窗口结构自验。
 
-不开真窗口：直接构造 LiveWindow 实例的键盘相关字段 + 假事件对象，断言
-    1) 按键映射覆盖手机端 performKeyInput 认识的全部特殊键名；
-    2) 普通字符（含大写）原样进 key 字段；
-    3) 未启用（_kb_enabled=False）时不发送 —— 平常死后台的核心保证；
-    4) 启用条件 = session 且 mirror_mode in (0,2)，仅音频(1)不启用；
-    5) mirror_server /status 暴露 mirror_mode 字段。
+不开真窗口画面、不需要 5423 服务与手机：Qt 窗口在**离屏**平台下也能建，
+控件尺寸走的是同一套 layout 计算，够验证接线。
+
+⚠️ `QT_QPA_PLATFORM=offscreen` 下**文字不渲染**（只剩图标/边框），所以这里
+   一律断言「控件存在 / 尺寸有效 / 逻辑分支」，不断言像素（那是用户自己看的）。
 
 跑：cd F:/PhoneHub/desktop && "F:/Program Files/python38/python.exe" _smoke_live_kb.py
 """
 import os
 import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -24,103 +29,132 @@ def check(cond, msg):
         fails.append(msg)
 
 
-print('=== 1) 键盘映射覆盖手机端认识的特殊键 ===')
+print('=== 1) 键盘映射覆盖手机端 performKeyInput 认识的全部特殊键 ===')
 # 手机端 special 表（phonehubaccessibilityservice.kt performKeyInput）
 PHONE_SPECIAL = {"enter", "backspace", "esc", "tab", "space",
                  "up", "down", "left", "right", "delete", "home", "end"}
-# tkinter keysym -> 手机 key 名（live_window LiveWindow._kb_keymap）
-TK_MAP = {
-    "Return": "enter", "BackSpace": "backspace", "Tab": "tab",
-    "Escape": "esc", "space": "space",
-    "Up": "up", "Down": "down", "Left": "left", "Right": "right",
-    "Home": "home", "End": "end", "Delete": "delete",
-}
-for i in range(1, 13):
-    TK_MAP["F%d" % i] = "f%d" % i
 
-unknown = [v for v in TK_MAP.values()
+from live_window import LiveWindow                        # noqa: E402
+import live_window
+
+KT = LiveWindow._KB_KEYMAP
+KF = LiveWindow._KB_FKEYS
+KB_MAP = dict(KT)
+KB_MAP.update(KF)
+
+unknown = [v for v in KB_MAP.values()
            if v not in PHONE_SPECIAL and not (v.startswith("f") and v[1:].isdigit())]
 check(not unknown, '映射后的 key 名手机端全部认识（不认识的：%s）' % (unknown or '无'))
-missing = [k for k in PHONE_SPECIAL if k not in TK_MAP.values()]
+missing = [k for k in PHONE_SPECIAL if k not in KB_MAP.values()]
 check(not missing, '手机端特殊键全部被覆盖（缺：%s）' % (missing or '无'))
 
-print('\n=== 2) 按键映射逻辑（假事件，不建真窗口）===')
-# 从源码里把 _on_key 的判定逻辑抽出来单测（不开 tk 窗口）
-import types
+print('\n=== 2) 实例化真窗口：__init__ 必须建全 UI ===')
+# 2026-10-05 事故（tkinter 版）：把 _set_kb_enabled/_on_key 插进 __init__ 中间，
+# 把 __init__ 后半段切成了永远执行不到的死代码 → 窗口空壳黑屏。
+# 光查"方法存在"抓不住，必须真实例化。
+#
+# ⚠️ 必须先建 QApplication：Qt 版窗口是真 QWidget，没有 app 直接构造会崩
+#    （PyQt 在 Qt 槽里抛异常 = abort，exit 127，什么日志都没有）。
+_app = live_window._init_qt_app()
+w = LiveWindow()
+try:
+    for name, cond in [
+        ('状态栏 bar',       w.bar is not None),
+        ('画面区 view',      w.view is not None),
+        ('声音按钮',         w.audio_btn is not None),
+        ('录制按钮',         w.rec_btn is not None),
+        ('两点滑动按钮',     w.swipe_btn is not None),
+        ('控制面板按钮',     w.ctrl_btn is not None),
+        ('置顶按钮',         w.pin_btn is not None),
+        ('键盘转发初始关',   w._kb_enabled is False),
+        ('视图尺寸有效',     w.view.width() > 0 and w.view.height() > 0),
+    ]:
+        check(cond, '真窗口: ' + name)
 
+    check(w.rec_btn.objectName() == 'liveRec', '录制按钮默认样式 liveRec')
+    check(w.swipe_btn.objectName() == 'liveBtn', '滑动按钮默认样式 liveBtn')
 
-class FakeEv:
-    def __init__(self, char="", keysym=""):
-        self.char = char
-        self.keysym = keysym
+    w._set_kb_enabled(True)
+    check(w._kb_enabled, '_set_kb_enabled(True) 生效')
+    w._set_kb_enabled(False)
+    check(not w._kb_enabled, '_set_kb_enabled(False) 恢复')
 
+    print('\n=== 3) 启用条件：session 且 mirror_mode in (0,2) ===')
+    class _Resp:
+        def __init__(self, d):
+            self._d = d
+        def json(self):
+            return self._d
 
-KB_MAP = dict(TK_MAP)
-KB_ENABLED = {'v': False}
-SENT = []
+    cases = [
+        ({'session': True, 'mirror_mode': '0'}, True, '投屏中 + 音视频(0) -> 开'),
+        ({'session': True, 'mirror_mode': '2'}, True, '投屏中 + 仅画面(2) -> 开'),
+        ({'session': True, 'mirror_mode': '1'}, False, '投屏中 + 仅音频(1) -> 关'),
+        ({'session': False, 'mirror_mode': '0'}, False, '未投屏 -> 关（零开销）'),
+    ]
+    _lw = live_window
+    for body, want, msg in cases:
+        _lw.requests.get = lambda *a, **k: _Resp(body)
+        w._kb_enabled = not want               # 强制翻转，才能看出变化
+        w._poll_status()
+        check(w._kb_enabled is want, msg)
 
+    print('\n=== 4) 后台线程不碰控件：提示走信号 ===')
+    # 子线程只能 emit，不能直接 setText —— 这是迁移到 Qt 后的硬纪律
+    import inspect
+    src = inspect.getsource(live_window.LiveWindow._apply_toast)
+    check('self._toast =' in src, '_apply_toast 只写状态，不碰控件')
+    check(inspect.getsource(live_window.LiveWindow._show_toast).count('setText') == 0,
+          '_show_toast 不碰控件')
+    check(hasattr(LiveWindow, 'toast_msg') and hasattr(LiveWindow, 'audio_msg'),
+          'toast_msg / audio_msg 信号存在（子线程 → 主线程通道）')
+    check('_restyle' not in inspect.getsource(live_window.LiveWindow._poll_status),
+          '_poll_status 里没有 UI 操作')
 
-def on_key(ev):
-    """与 LiveWindow._on_key 相同的判定逻辑（复制，防真窗口依赖）"""
-    if not KB_ENABLED['v']:
-        return None
-    key = None
-    if ev.char and ev.char.isprintable():
-        key = ev.char
-    else:
-        key = KB_MAP.get(ev.keysym)
-    if not key:
-        return None
-    SENT.append(key)
-    return "break"
+    print('\n=== 5) 坐标换算 _norm ===')
+    w.photo = None
+    check(w._norm(10, 10) is None, '还没有画面时 _norm 返回 None')
+    from PyQt5.QtGui import QPixmap
+    pm = QPixmap(100, 200)
+    pm.fill()
+    w.view.set_pixmap(pm)
+    # ⚠️ Qt 里 resize 只是"请求"，布局要跑一次事件循环才落到 widget 上；
+    #    直接读 width()/height() 拿到的是旧值（离屏时尤其明显）。
+    w.view.resize(300, 300)
+    _app.processEvents()
+    lw_, lh_ = w.view.width(), w.view.height()
+    iw, ih = w.view.pix_size()
+    cx, cy = (lw_ - iw) // 2, (lh_ - ih) // 2
+    check(w._norm(cx + iw // 2, cy + ih // 2) is not None, '画面正中 → 有坐标')
+    check(w._norm(0, 0) is None, '画面外左上角 → None')
+    got = w._norm(cx + iw // 2, cy + ih // 2)
+    check(abs(got[0] - 0.5) < 0.02 and abs(got[1] - 0.5) < 0.02,
+          '正中算出来约 (0.5, 0.5)，实得 %s' % (str(tuple(round(v, 3) for v in got)),))
 
+    print('\n=== 6) mirror_server 契约没被破坏 ===')
+    msrc = open('mirror_server.py', encoding='utf-8').read()
+    check('endswith("live_window.py")' in msrc, '孤儿窗口清理仍按 live_window.py 结尾匹配')
+    check('env["PHONEHUB_MIRROR_TOKEN"]' in msrc, '令牌仍经环境变量递给子进程')
+    check('env["PHONEHUB_MIRROR_PORT"]' in msrc, '端口仍经环境变量递给子进程')
+    check('[exe, script, str(PORT)]' in msrc, '命令行第一个参数仍是端口')
+    lsrc = open('live_window.py', encoding='utf-8').read()
+    check('PHONEHUB_MIRROR_TOKEN' in lsrc, 'live_window 仍读 PHONEHUB_MIRROR_TOKEN')
+    check('os.environ.get("PHONEHUB_MIRROR_PORT", "5423")' in lsrc,
+          'live_window 仍读 PHONEHUB_MIRROR_PORT')
+    check('import tkinter' not in lsrc and 'ImageTk' not in lsrc,
+          'Tkinter / ImageTk 已彻底移除')
 
-# 未启用：什么都不发
-KB_ENABLED['v'] = False
-check(on_key(FakeEv("a", "a")) is None and not SENT, '未启用时按 a：不发送')
-check(on_key(FakeEv("", "Return")) is None and not SENT, '未启用时按 Enter：不发送')
-
-# 启用：字符与特殊键
-KB_ENABLED['v'] = True
-check(on_key(FakeEv("a", "a")) == "break" and SENT[-1] == "a", '按 a -> 发 "a"')
-check(on_key(FakeEv("A", "A")) == "break" and SENT[-1] == "A", '按 Shift+A -> 发 "A"（大小写保留）')
-check(on_key(FakeEv("1", "1")) == "break" and SENT[-1] == "1", '按 1 -> 发 "1"')
-check(on_key(FakeEv("", "Return")) == "break" and SENT[-1] == "enter", 'Enter -> enter')
-check(on_key(FakeEv("", "BackSpace")) == "break" and SENT[-1] == "backspace", 'Backspace -> backspace')
-check(on_key(FakeEv("", "Up")) == "break" and SENT[-1] == "up", '方向键 Up -> up')
-check(on_key(FakeEv("", "F5")) == "break" and SENT[-1] == "f5", 'F5 -> f5')
-n_before = len(SENT)
-check(on_key(FakeEv("", "Caps_Lock")) is None and len(SENT) == n_before,
-      '不可打印且无映射的键（Caps_Lock）：不发送')
-check(on_key(FakeEv("\t", "Tab")) == "break" and SENT[-1] == "tab",
-      'Tab：char 是 \\t 不可打印，走 keysym 映射')
-
-print('\n=== 3) 启用条件：session 且 mode in (0,2) ===')
-
-
-def kb_should_enable(session, mode):
-    return bool(session) and str(mode) in ("0", "2")
-
-
-check(kb_should_enable(True, "0") is True, '投屏中 + 音视频(0) -> 开')
-check(kb_should_enable(True, "2") is True, '投屏中 + 仅画面(2) -> 开')
-check(kb_should_enable(True, "1") is False, '投屏中 + 仅音频(1) -> 关（没有输入场景）')
-check(kb_should_enable(False, "0") is False, '未投屏 -> 关（平常死后台，零开销）')
-
-print('\n=== 4) mirror_server /status 暴露 mirror_mode ===')
-src = open('mirror_server.py', encoding='utf-8').read()
-check('"mirror_mode": _mirror_mode' in src, '/status 返回 mirror_mode 字段')
-check('_mirror_mode = mode' in src, '/mode 上报时更新 _mirror_mode')
-check('_mirror_mode = str(request.args.get("mode", "0"))' in src,
-      '/start 时也更新 _mirror_mode')
-
-print('\n=== 5) live_window 启用逻辑接到了 /status ===')
-src2 = open('live_window.py', encoding='utf-8').read()
-check('d.get("mirror_mode"' in src2, '_poll_status 读取 mirror_mode')
-check('_set_kb_enabled(session and self._mirror_mode in ("0", "2"))' in src2,
-      '启用条件与上面第 3 组一致')
-check('bind("<Key>"' in src2, '<Key> 绑定存在（窗口焦点时才收事件）')
-check('self.root.unbind("f")' in src2, '启用时 f/t/Escape 快捷键让位')
+    print('\n=== 7) 音频链路没被顺手改掉 ===')
+    check('APREFILL = int(ARATE * 0.35)' in lsrc, '预填充仍是 350ms')
+    check('AMAXBUF = int(ARATE * 1.2)' in lsrc, '重对齐阈值仍是 1.2s')
+    check('win_priority.boost_current_thread("highest")' in lsrc,
+          '音频读线程仍提 HIGHEST 优先级')
+    check('img.draft("RGB", (tw, th))' in lsrc, 'draft() 缩放策略保留')
+finally:
+    try:
+        w.close()
+    except Exception:
+        pass
 
 print('\n' + '=' * 60)
 if fails:
@@ -129,28 +163,3 @@ if fails:
         print('  - ' + f)
     sys.exit(1)
 print('ALL PASS')
-
-print('\n=== 6) 实例化真窗口：__init__ 必须建全 UI（回归：__init__ 被腰斩事故）===')
-# 2026-10-05 事故：把 _set_kb_enabled/_on_key 插进 __init__ 中间，把 __init__ 后半段
-# （bar/Canvas/按钮/状态变量）切到了 _on_key 的 return 之后成死代码 → 窗口空壳黑屏。
-# AST 查"方法存在"抓不住这种错，必须真实例化。
-import live_window as _lw
-_w = _lw.LiveWindow()
-try:
-    for _name, _cond in [
-        ('状态栏 bar',     hasattr(_w, 'bar') and _w.bar.winfo_exists()),
-        ('画面 Canvas',    hasattr(_w, 'screen') and _w.screen.winfo_exists()),
-        ('声音按钮',       hasattr(_w, 'audio_btn') and _w.audio_btn.winfo_exists()),
-        ('录制按钮',       hasattr(_w, 'rec_btn') and _w.rec_btn.winfo_exists()),
-        ('键盘转发初始关', _w._kb_enabled is False),
-    ]:
-        check(_cond, '真窗口: ' + _name)
-    _w._set_kb_enabled(True)
-    check(_w._kb_enabled, '真窗口: _set_kb_enabled(True) 生效')
-    _w._set_kb_enabled(False)
-    check(not _w._kb_enabled, '真窗口: _set_kb_enabled(False) 恢复')
-finally:
-    try:
-        _w.root.destroy()
-    except Exception:
-        pass
