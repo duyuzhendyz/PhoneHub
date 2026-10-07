@@ -834,6 +834,14 @@ class ConnectionManager(QObject):
                 # 手机在放什么（曲名/歌手/封面 base64/播放中）。
                 # 存一份最近值：控制面板可能是后打开的，靠它回填（否则要等下一次上报）。
                 self.last_now_playing = body
+                # 落一条日志：面板不显示时，靠它区分「没收到」和「收到了没渲染」
+                # （手机只在曲目/播放态变化时上报，所以这条不会刷屏）
+                try:
+                    self.log("[正在播放] 收到: %s / %s（封面 %d 字节, playing=%s）" % (
+                        body.get('title', ''), body.get('artist', ''),
+                        len(body.get('thumbnail') or ''), body.get('playing')))
+                except Exception:
+                    pass
                 self.now_playing_received.emit(body)
             elif action == 'location':
                 point = {
