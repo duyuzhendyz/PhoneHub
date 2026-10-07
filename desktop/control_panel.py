@@ -27,9 +27,9 @@
 import base64
 import re
 
-from PyQt5.QtCore import Qt, QSize, QTimer, QRectF, pyqtSignal
-from PyQt5.QtGui import (QColor, QFont, QImage, QPainter, QPainterPath, QPixmap,
-                         QLinearGradient)
+from PyQt5.QtCore import Qt, QSize, QTimer, QRectF, QEvent, pyqtSignal
+from PyQt5.QtGui import (QColor, QFont, QImage, QPainter,
+                         QPainterPath, QPixmap, QLinearGradient)
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
                              QSizePolicy, QListWidgetItem, QFrame, QSlider,
                              QScrollArea, QGraphicsDropShadowEffect)
@@ -46,6 +46,9 @@ QUICK_CMDS = [
 ]
 
 # 通知折叠时最多显示几条
+# ⚠️ 已废弃（2026-10-07）：改成按窗口实际高度动态算，见 NotifPanel._fit_count()。
+# 写死条数没法适应「通知正文有长有短」——3 条可能只占半屏，也可能把面板撑爆。
+# 保留这个名字只为兼容可能的外部引用，新代码别用。
 NOTIF_COLLAPSED_MAX = 3
 
 # ---------------------------------------------------------------- 播放器图标
@@ -446,7 +449,19 @@ class NowPlayingCard(QWidget):
 
 # ==================================================================== 中下：通知
 class NotifPanel(QWidget):
-    """手机当前通知：实时全部；超出 NOTIF_COLLAPSED_MAX 就折叠，展开后可滚动。
+    """手机当前通知：实时全部。
+
+    ## 显示多少条由**窗口实际高度**决定，不是写死的条数（2026-10-07 用户要求）
+
+    需求原话：「始终显示，往下放，直到再下一条将超出窗口边界，才开始折叠」。
+    早先这里是 `NOTIF_COLLAPSED_MAX = 3` 写死 —— 通知正文有长有短，3 条可能
+    只占半屏（显得空），也可能每条正文很长直接把面板撑爆（显得"全堆一块"）。
+
+    现在的做法：
+      · 折叠态按**实测卡片高度**逐条累加，装不下下一条就停；
+      · 剩余高度即使还塞得下，也留一点余量，别贴着窗口底边；
+      · 一条都放不下时至少显示 1 条（否则用户以为通知丢了）；
+      · 高度是布局算出来的，窗口缩放时要重算 → `resizeEvent` 里触发 `_rebuild`。
 
     没有通知时**整块隐藏**（需求明确不要显示"无"）。
     """
@@ -456,6 +471,8 @@ class NotifPanel(QWidget):
         self.manager = manager
         self.active = {}                 # key -> notif
         self._expanded = False
+        self._fit_shown = 0         # 折叠态实测能显示几条（_apply_fit算出来的）
+        self._last_budget = -1        # 上次算折叠时的可用高度（用来跳过无谓重算）
         self._notif_access = None        # None=还不知道；False=手机没开通知使用权
 
         lay = QVBoxLayout(self)
@@ -500,6 +517,9 @@ class NotifPanel(QWidget):
 
         self.setVisible(False)           # 没通知就不显示
 
+        # 盯住父容器尺寸：显示条数是按高度算的，而高度预算来自父容器
+        QTimer.singleShot(0, self._install_host_watch)
+
     # ---------- 数据 ----------
     def on_notification(self, n):
         n = n or {}
@@ -536,18 +556,57 @@ class NotifPanel(QWidget):
         n = len(self.active)
         self.perm_row.setVisible(denied)
         self.scroll.setVisible(not denied)
-        self.toggle_btn.setVisible((not denied) and n > NOTIF_COLLAPSED_MAX)
+        # ⚠️ 「展开/收起」按钮的显隐**不在这里管**：它取决于「实测折叠后剩几条」，
+        #    只有 _rebuild() 算得出来。这里再 setVisible 会把它覆盖掉（曾导致
+        #    明明折叠了却不出现按钮）。_rebuild 末尾会调本方法，所以顺序无害。
         # 没权限 → 整块留着（要显示提示条）；有权限但没通知 → 整块隐藏
         self.setVisible(denied or n > 0)
 
+    # 折叠时底部留的余量：别让最后一张卡贴着窗口底边。
+    # 12px ≈ 一行小字的高度，肉眼看就是"还有一点没显示完"的暗示。
+    _BOTTOM_GAP = 12
+
+    def _avail_height(self):
+        """折叠态能给通知卡片用的高度。
+
+        ⚠️ **不能用 self.height()**：本控件在布局里跟着内容走高，
+        用自己的高度会自我循环（显示几条 → 控件变高 → 能显示更多 → …）。
+
+        预算 =外层 `notif_host`（占剩余空间那个容器）的高度
+              − 上面钉着的播放器卡片高度 − 中间间距 − 本块标题行 − 底部余量。
+        实测 860x500 面板：host 368 − player 104 − 间距 8 − 标题 25 − 余量 12 ≈ 219。
+        """
+        host = self.parentWidget()
+        if host is None:
+            return max(self.height(), 0)
+        # 同一个 layout 里、排在 NotifPanel 前面的兄弟控件 = 固定高度的播放器卡片
+        player_h = 0
+        lay = host.layout()
+        if lay is not None:
+            for i in range(lay.count()):
+                it = lay.itemAt(i)
+                w = it.widget()
+                if w is self:
+                    break                 # 到自己了，前面那些就是要让位的
+                if isinstance(w, NowPlayingCard):
+                    player_h = w.sizeHint().height()
+                    break
+        head = self.head_label.sizeHint().height() + 8      # 标题行 + 间距
+        used = player_h + head + self._BOTTOM_GAP
+        if lay is not None and lay.spacing():
+            used += lay.spacing()
+        return max(host.height() - used, 0)
+
     def _rebuild(self):
+        """按实测卡片高度决定折叠态显示几条。
+
+        **全部卡片都真建出来、让 Qt 自己算高度**，然后从第 N+1 条起隐藏 ——
+        比估算文本行数可靠得多（通知正文的行数取决于字体、宽度、换行位置）。
+        所以这里不返回"该显示几条"，而是把状态记在 `self._fit_shown`。
+        """
         items = list(self.active.values())
         n = len(items)
         self.head_label.setText("通知（%d）" % n if n else "通知")
-        need_toggle = n > NOTIF_COLLAPSED_MAX
-        if need_toggle:
-            self.toggle_btn.setText("收起" if self._expanded else "展开")
-        show = items if (self._expanded or not need_toggle) else items[:NOTIF_COLLAPSED_MAX]
 
         # 清掉旧卡片（保留末尾的 stretch）
         while self.body_lay.count() > 1:
@@ -556,9 +615,120 @@ class NotifPanel(QWidget):
             if w is not None:
                 w.deleteLater()
 
-        for nf in show:
-            self.body_lay.insertWidget(self.body_lay.count() - 1, self._make_card(nf))
+        cards = [self._make_card(nf) for nf in items]
+        for c in cards:
+            self.body_lay.insertWidget(self.body_lay.count() - 1, c)
+
+        if self._expanded or n == 0:
+            for c in cards:
+                c.setVisible(True)
+            self._fit_shown = n
+        else:
+            self._fit_shown = self._apply_fit(cards)
+
+        # 折叠时按「装得下几条」决定还剩多少要展开；
+        # 展开态 `_fit_shown == n`，按钮就只剩「收起」这一个作用 ——
+        # 所以两种状态都要显示按钮，只有文案/剩余数不同。
+        need_toggle = n > self._fit_shown or self._expanded
+        self.toggle_btn.setVisible(need_toggle and self._notif_access is not False)
+        if need_toggle:
+            self.toggle_btn.setText("收起" if self._expanded
+                                    else "展开（剩 %d 条）" % (n - self._fit_shown))
+
+        self.scroll.verticalScrollBar().setValue(0)
         self._apply_visibility()
+
+    def _apply_fit(self, cards):
+        """把装不下的卡片隐藏，返回实际显示了几条。
+
+        逐条累加 `card.sizeHint().height()`，下一条会超出预算就停。
+        **至少留 1 条** —— 一条都不显示会被用户当成"通知丢了"。
+        """
+        budget = self._avail_height()
+        self._last_budget = budget          # 记下来给 _rebuild_settled 判断要不要重算
+        if budget <= 0:
+            # 高度还没算出来（首帧/还没布局）：先全显示，下一次 resizeEvent 会重算
+            for c in cards:
+                c.setVisible(True)
+            return len(cards)
+        used = 0.0
+        shown = 0
+        for c in cards:
+            h = c.sizeHint().height()
+            if shown and used + h > budget:
+                c.setVisible(False)          # 这条及以后的都藏起来
+                continue
+            c.setVisible(True)
+            used += h
+            shown += 1
+        return max(shown, 1) if cards else 0
+
+    def resizeEvent(self, ev):
+        """自身尺寸变了要重算显示几条。
+
+        ⚠️ 只监听自己**不够**：本控件在布局里跟着内容走高，真正变的是外层
+        `notif_host`（它占剩余空间）。窗口拉高时 host 变高、NotifPanel 尺寸
+        可能不变 → 收不到自己的 resizeEvent，显示条数就不会跟着变
+        （实测 860x500 显示 3 条，860x900 仍只显示 3 条）。
+        所以由外层 ControlPanel 在自己的 resizeEvent 里调 `on_panel_resized()`
+        （见 ControlPanel.resizeEvent）；这里只兜底处理"通知块自身被拉高"的情况。
+        """
+        super().resizeEvent(ev)
+        # 延到布局更新完再算：resizeEvent 里 layout 还没跑完，尺寸是旧的
+        QTimer.singleShot(0, self._on_resized)
+
+    def on_panel_resized(self):
+        """由 ControlPanel.resizeEvent 调用（那里才知道窗口真的变了）。"""
+        QTimer.singleShot(0, self._on_resized)
+
+    def _install_host_watch(self):
+        """监听父容器（notif_host）的尺寸变化 —— 那里才是高度预算的来源。"""
+        try:
+            host = self.parentWidget()
+            if host is not None:
+                host.installEventFilter(self)
+        except Exception:
+            pass
+
+    def eventFilter(self, obj, ev):
+        """父容器尺寸变了 → 重算能显示几条。"""
+        try:
+            if ev.type() == QEvent.Resize and obj is not self.parentWidget():
+                QTimer.singleShot(0, self._on_resized)
+        except Exception:
+            pass
+        return super().eventFilter(obj, ev)
+
+    def _on_resized(self):
+        """高度变化后重算。
+
+        ⚠️ 这里**必须延迟到布局稳定后再算**，而且要多算一轮：
+        窗口刚 resize 的那一刻，父容器高度还没更新（实测 resize 到 700 时
+        host 还是旧的 368），这时算出来的条数是错的。
+        所以：第一轮 `_rebuild` 用旧高度→ 让布局跑完 → 再 `_rebuild` 一次，
+        这时 `_avail_height()` 才是新高度。
+
+        （事件过滤器 `installEventFilter` 在这里当兜底，但离屏/部分平台下
+        收不到 Resize 事件，不能只指望它。）
+        """
+        try:
+            if not self.isVisible() or self._expanded or not self.active:
+                return
+            self._rebuild()
+            QTimer.singleShot(60, self._rebuild_settled)
+        except Exception:
+            pass
+
+    def _rebuild_settled(self):
+        """布局稳定后的第二轮：只在「高度确实变了」时才真重算，避免无谓闪烁。"""
+        try:
+            if not self.isVisible() or self._expanded or not self.active:
+                return
+            if self._avail_height() == self._last_budget:
+                return                     # 高度没变，_fit_shown 已经是对的
+            self._rebuild()
+        except Exception:
+            pass
 
     def _make_card(self, nf):
         card = CardWidget(self.body)
@@ -735,6 +905,19 @@ class ControlPanel(QWidget):
         try:
             if "notif_access" in (body or {}):
                 self.notifs.set_notif_access(body.get("notif_access"))
+        except Exception:
+            pass
+
+    def resizeEvent(self, ev):
+        """窗口尺寸变了 → 通知区要重算能显示几条。
+
+        为什么必须在这里：通知区是「跟着内容走高」的，它的尺寸通常不变，
+        只监听它自己收不到 resize；真正的高度预算来自 `notif_host`
+        （占剩余空间的容器），而它的高度由本窗口决定。所以只能从窗口这一层通知。
+        """
+        super().resizeEvent(ev)
+        try:
+            self.notifs.on_panel_resized()
         except Exception:
             pass
 

@@ -71,6 +71,14 @@ except Exception as e:
     check(False, "ControlPanel 构造失败: %r" % (e,))
     raise SystemExit(1)
 
+# ⚠️ 必须 show()：通知区「显示几条」是按窗口实际高度算的，
+#    而高度来自 `notif_host`（占剩余空间的容器）—— 面板没 show 时它高度为 0，
+#    _avail_height() 返回 0 会走「先全显示」的兜底分支，测不出按高度折叠的行为。
+#    （离屏平台下 show() 也能拿到真实布局尺寸，这点和真机一致。）
+p.resize(860, 500)
+p.show()
+app.processEvents()
+
 print("\n=== 2) 通知为空 → 整块隐藏 ===")
 p.notifs._rebuild()
 # ⚠️ 用 isHidden() 而不是 isVisible()：面板没 show() 时，isVisible() 对整条祖先链
@@ -84,19 +92,61 @@ check(len(p.notifs.active) == 1, "收到 1 条通知")
 check(p.notifs.head_label.text() == "通知（1）", "标题计数正确：%s" % p.notifs.head_label.text())
 check(p.notifs.toggle_btn.isHidden(), "未超阈值时不显示「展开」")
 
-print("\n=== 4) 超过阈值 → 折叠，展开可滚动 ===")
+print("\n=== 4) 按高度折叠（不再写死条数） ===")
 for i in range(6):
     m.notification_received.emit({"key": "k%d" % (10 + i), "app_name": "App%d" % i,
                                   "title": "T%d" % i, "text": "x" * 200})
 n = len(p.notifs.active)
 check(n == 7, "共 %d 条通知" % n)
+
+
+def visible_cards():
+    """折叠态**可见**的卡片数（新逻辑是全部建出来、装不下的隐藏）。
+
+    ⚠️ 必须用 `isVisibleTo(parent)` 而不是 `isVisible()`：
+    后者在窗口没 show() 时恒为 False（自检全程离屏/未 show），
+    会把所有卡片都算成不可见 —— 那不是逻辑错，是测量方式错。
+    """
+    cnt = 0
+    for i in range(p.notifs.body_lay.count()):
+        it = p.notifs.body_lay.itemAt(i)
+        w = it.widget()
+        if w is not None and not w.isHidden() and w.isVisibleTo(p.notifs.body):
+            cnt += 1
+    return cnt
+
+
+vis = visible_cards()
+check(p.notifs.body_lay.count() - 1 == 7, "全部 7 张卡片都建出来了（实测高度用）")
+check(1 <= vis < 7, "折叠态可见 %d 张（按窗口高度算，不是写死的 3）" % vis)
 check(not p.notifs.toggle_btn.isHidden(),
-      "超过 %d 条 → 显示「展开」" % NOTIF_COLLAPSED_MAX)
-check(p.notifs.body_lay.count() - 1 == NOTIF_COLLAPSED_MAX,
-      "折叠时只渲染 %d 张卡片（实际 %d）" % (NOTIF_COLLAPSED_MAX, p.notifs.body_lay.count() - 1))
+      "有折叠 → 「展开」按钮没被隐藏")
+check(p.notifs._fit_shown == vis, "_fit_shown(%d) 与实际可见数(%d) 一致"
+      % (p.notifs._fit_shown, vis))
+
+# 折叠态不该撑出窗口：可见卡片总高要 ≤ 可用高度（除非只显示1 条）
+if vis > 1:
+    total = sum(p.notifs.body_lay.itemAt(i).widget().sizeHint().height()
+                for i in range(p.notifs.body_lay.count())
+                if p.notifs.body_lay.itemAt(i).widget() is not None
+                and p.notifs.body_lay.itemAt(i).widget().isVisibleTo(p.notifs.body))
+    check(total <= p.notifs._avail_height(),
+          "可见卡片总高 %d <= 可用高度 %d（没超出窗口边界）"
+          % (total, p.notifs._avail_height()))
+
 p.notifs._toggle()
 check(p.notifs._expanded and p.notifs.toggle_btn.text() == "收起", "点开后变成「收起」")
-check(p.notifs.body_lay.count() - 1 == 7, "展开后渲染全部 7 张卡片")
+check(visible_cards() == 7, "展开后 7 张全部可见（实际 %d）" % visible_cards())
+
+# 窗口变矮 → 能显示的条数应该变少（这是「按高度算」的核心）
+p.notifs._toggle()                # 收回折叠态
+p.resize(720, 400)                # 最小尺寸，更矮
+app.processEvents()
+short = visible_cards()
+p.resize(860, 500)
+app.processEvents()
+tall = visible_cards()
+check(short <= tall, "窗口更矮时显示得不多于更高时（矮 %d / 高 %d）" % (short, tall))
 
 print("\n=== 5) 正在播放（含 base64 封面）===")
 import base64                                             # noqa: E402
