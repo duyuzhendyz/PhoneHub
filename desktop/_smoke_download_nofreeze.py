@@ -248,6 +248,63 @@ check("timeout=0" in _asrc, "adb_push 也传timeout=0（不限时）")
 check("def _adb_push_worker" in _src, "上传有后台线程 worker")
 check("target=self._adb_push_worker" in _src, "_upload 起后台线程而不是直接 push")
 
+print("\n=== 7) 下载/上传有真进度动画（用户反馈「都没动画」）===")
+# 之前只有一行文字，传输过程中**文案不变** → 看起来就是"没动画"。
+# 现在加了两样：QProgressBar 进度条 + 百分比/速度文字；总量拿不到时用忙碌动画。
+check(hasattr(page, "_dlg_prog"), "有进度条控件")
+check(hasattr(page, "_dlg_pct"), "有百分比标签")
+check(page._dlg_prog.parentWidget() is page._dlg_bar,
+      "进度条在状态条面板内（不是顶层窗口）")
+
+# 总量已知 → 确定进度
+page._start_download_progress("正在下载: a.mp4", "a.mp4", 1000)
+check(page._dlg_prog.maximum() == 100 and page._dlg_prog.minimum() == 0,
+      "总量已知 -> 进度条是 0..100 确定模式")
+check(page._dlg_pct.text() == "0%", "初始显示0%%：%r" % page._dlg_pct.text())
+
+page._report_progress(250, 1000)
+check(page._dlg_prog.value() == 25, "上报 25%% -> 进度条 =%d" % page._dlg_prog.value())
+check(page._dlg_pct.text() == "25%", "百分比文字同步：%r" % page._dlg_pct.text())
+check("250" in page._dlg_label.text() or "250 B" in page._dlg_label.text(),
+      "标签显示已传/总量：%r" % page._dlg_label.text())
+page._report_progress(1000, 1000, done=True)
+check(page._dlg_prog.value() == 100, "完成 -> 100%%")
+
+# 总量未知 / 上传 -> 忙碌动画（QProgressBar setRange(0,0)）
+print()
+page._start_download_progress("正在上传: b.mp4", "b.mp4", 0)
+check(page._dlg_prog.minimum() == 0 and page._dlg_prog.maximum() == 0,
+      "总量未知 -> 忙碌动画模式(range 0,0 = 左右滑动那条)")
+check(page._dlg_pct.text() == "", "忙碌模式不显示假百分比")
+
+# 进度不能只出现 0 和 100 —— 那等于没动画
+print()
+vals = [0]
+for w in range(0, 1001, 100):
+    page._report_progress(w, 1000)
+    vals.append(page._dlg_prog.value())
+uniq = len(set(vals))
+check(uniq >= 5,
+      "进度条经过 %d 个不同取值 %s（不是只有 0/100 两种）" % (uniq, sorted(set(vals))))
+
+# 跨线程更新必须走信号，不能靠 QTimer.singleShot（离屏会静默丢）
+print()
+check("_progress_signal" in _src,
+      "用pyqtSignal 跨线程传进度（QTimer.singleShot 在离屏/早期会被丢掉）")
+check("def _on_progress_signal" in _src, "有对应的槽在 UI 线程执行")
+
+# ADB pull 的真实进度来源：监视目标文件大小（adb 自己只在结束时输出一行）
+print()
+check("os.path.getsize(target_file)" in _src,
+      "pull 进度靠监视目标文件大小（实测 adb pull 全程只有 1 行输出）")
+check("def _run_with_progress" in _src, "统一的带进度执行器")
+check("target_file=None" in _src,
+      "push 传 target_file=None（没有可靠真进度 -> 用忙碌动画，不给假百分比）")
+
+page._hide_dl_bar()
+check(page._dlg_prog.value() == 0 and page._dlg_pct.text() == "",
+      "隐藏时进度条复位（下次传输不会带着旧进度显示）")
+
 print("\n" + "=" * 60)
 if fails:
     print('FAILED %d 项：' % len(fails))

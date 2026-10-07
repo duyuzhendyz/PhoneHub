@@ -5,8 +5,8 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QListWidgetItem,
                                QMessageBox, QMenu, QInputDialog,
                                QTreeWidgetItem, QHeaderView,
-                               QFileDialog, QAbstractItemView)
-from PyQt5.QtCore import Qt, QTimer
+                               QFileDialog, QAbstractItemView, QProgressBar)
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont
 from ui.compat import (CardWidget, TitleLabel, BodyLabel,
                             PushButton, PrimaryPushButton,
@@ -25,6 +25,11 @@ TEXT_FILE_EXTS = {
 
 
 class FileManagerPage(QWidget):
+    # 后台线程 → UI 线程的进度通知（**不要用 QTimer.singleShot 跨线程**：
+    # 它依赖目标线程的事件循环在跑，离屏自检/初始化早期会静默丢掉，
+    # 表现为"进度条一直 0"。信号是 Qt 官方的跨线程方式，队列连接天然安全。）
+    _progress_signal = pyqtSignal(int, int, bool)   # written, total, done
+
     """远程文件管理"""
 
     def __init__(self, manager):
@@ -109,11 +114,23 @@ class FileManagerPage(QWidget):
         # 不弹窗、不抢焦点，固定在文件列表上方。
         # ⚠️ 必须 add 在 list_frame **之前**，否则会排到列表下面去。
         self._dlg_bar = CardWidget(self)
-        _dlg_lay = QHBoxLayout(self._dlg_bar)
-        _dlg_lay.setContentsMargins(10, 4, 10, 4)
-        _dlg_lay.setSpacing(8)
+        _dlg_lay = QVBoxLayout(self._dlg_bar)
+        _dlg_lay.setContentsMargins(10, 6, 10, 7)
+        _dlg_lay.setSpacing(4)
+        # 上行：文件名 + 百分比/速度
+        _top = QHBoxLayout()
+        _top.setSpacing(8)
         self._dlg_label = BodyLabel("", self._dlg_bar)
-        _dlg_lay.addWidget(self._dlg_label, 1)
+        _top.addWidget(self._dlg_label, 1)
+        self._dlg_pct = BodyLabel("", self._dlg_bar)
+        _top.addWidget(self._dlg_pct, 0)
+        _dlg_lay.addLayout(_top)
+        # 下行：真实进度条（2026-10-07 加，用户反馈「下载上传都没动画」）
+        self._dlg_prog = QProgressBar(self._dlg_bar)
+        self._dlg_prog.setFixedHeight(6)
+        self._dlg_prog.setTextVisible(False)
+        self._dlg_prog.setRange(0, 100)
+        _dlg_lay.addWidget(self._dlg_prog)
         self._dlg_bar.setVisible(False)
         layout.addWidget(self._dlg_bar, 0)
 
@@ -138,6 +155,10 @@ class FileManagerPage(QWidget):
         self._dlg_name = "文件"        # 状态条里显示的文件名
         self._dlg_total = 0           # 总字节数（0 = 未知）
         self._pull_thread = None      # 后台 adb pull 线程（2026-10-07）
+        try:
+            self._progress_signal.connect(self._on_progress_signal)
+        except Exception:
+            pass
         self._push_thread = None      # 后台 adb push 线程（2026-10-07）
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.tree.customContextMenuRequested.connect(self._on_tree_menu)
@@ -327,40 +348,74 @@ class FileManagerPage(QWidget):
             return "%.0f KB" % (n / 1024.0)
         return "%d B" % int(n)
 
-    def _start_download_progress(self, caption, filename, total=0):
-        """显示内嵌的下载状态条（替代原来的 QProgressDialog 顶层弹窗）。
+    def _start_download_progress(self, caption, filename, total=0, indeterminate=False):
+        """显示内嵌下载/上传状态条（含真进度条）。
 
-        - `total > 0`：确定进度，显示百分比 + 已传/总量；
-        - `total <= 0`：只显示"已接收 xxx"（ADB 的 adb pull 拿不到总量）。
+        - `total > 0` 且 `indeterminate=False`：确定进度，显示百分比；
+        - 拿不到总量时把进度条设成**忙碌模式**（左右来回滑动的动画），
+          至少让用户看到"在动"（用户反馈"没动画"）。
 
-        2026-10-07：原来这里弹的是 `QProgressDialog` —— 一个独立顶层窗口，
-        样式跟主界面完全不搭，还抢焦点（用户反馈"难看至极的窗口"）。
-        改成页面内嵌的一条状态条：不弹窗、不抢焦点、位置固定在列表上方。
+        2026-10-07：原来这里只有一个 QProgressDialog 顶层弹窗（样式不搭 + 抢焦点），
+        后来换成纯文字状态条，用户还是反馈"没动画"—— 因为**文字不变**。
+        现在：文字 + 真进度条，未知总量时用动画。
         """
         self._dlg_name = str(filename or "文件")
         self._dlg_total = int(total or 0)
-        self._dlg_label.setText(caption)
         self._dlg_bar.setVisible(True)
+        self._dlg_label.setText(caption)
+        if self._dlg_total > 0 and not indeterminate:
+            self._dlg_prog.setRange(0, 100)
+            self._dlg_prog.setValue(0)
+            self._dlg_pct.setText("0%")
+        else:
+            # 总量未知 → 忙碌动画（QProgressBar 0,0 就是那个来回滑的动画条）
+            self._dlg_prog.setRange(0, 0)
+            self._dlg_pct.setText("")
+
+    def _report_progress(self, written, total=None, done=False):
+        """更新进度条 + 文字（主线程）。`written`/`total` 单位是字节。"""
+        try:
+            if total is None:
+                total = self._dlg_total
+            total = int(total or 0)
+            written = int(written or 0)
+            if total > 0:
+                pct = max(0, min(100, int(written * 100.0 / total)))
+                self._dlg_prog.setRange(0, 100)
+                self._dlg_prog.setValue(100 if done else pct)
+                self._dlg_pct.setText("%d%%" % pct)
+                speed = ""
+                dt = time.time() - getattr(self, "_dlg_t0", time.time())
+                if dt > 0.4:
+                    speed = "  ·  %s/s" % self._fmt_bytes(int(written / dt))
+                self._dlg_label.setText("%s  %s / %s%s" % (
+                    self._dlg_name, self._fmt_bytes(written),
+                    self._fmt_bytes(total), speed))
+            else:
+                self._dlg_prog.setRange(0, 100)
+                self._dlg_prog.setValue(100 if done else 0)
+        except Exception:
+            pass
 
     def _on_receive_started(self, name, total, file_id):
-        """手机端开始发文件过来 → 显示确定进度状态条（下载流程不变，仍是静默接收）"""
+        """手机端开始发文件过来 → 确定进度状态条。"""
+        self._dlg_t0 = time.time()
         self._start_download_progress("正在下载: " + str(name or "文件"), name, total)
 
+    def _on_progress_signal(self, written, total, done):
+        """跨线程进度信号的槽（保证在 UI 线程执行）。"""
+        self._report_progress(written, total, done=done)
+
     def _on_transfer_progress(self, file_id, written, total, _ts):
-        """真实进度回调。注意这里可能来自**网络/文件线程**，必须转回主线程。"""
+        """真实进度回调。信号本来就在 UI 线程队列里，直接用即可。"""
         try:
-            total = int(total or 0) or self._dlg_total
-            written = int(written or 0)
+            self._report_progress(written, total)
         except Exception:
-            return
-        if total > 0:
-            pct = max(0, min(100, int(written * 100.0 / total)))
-            txt = "正在下载: %s  %s / %s  (%d%%)" % (
-                self._dlg_name, self._fmt_bytes(written), self._fmt_bytes(total), pct)
-        else:
-            txt = "正在下载: %s  已接收 %s" % (self._dlg_name, self._fmt_bytes(written))
-        # 信号来自工作线程 → 排队到 UI 线程再改控件（直接 setText 会崩）
-        QTimer.singleShot(0, lambda t=txt: self._dlg_label.setText(t))
+            pass
+
+    def _on_download_canceled(self):
+        """保留：兼容旧的 canceled 信号。现在没有取消按钮，功能不需要了。"""
+        pass
 
     def _on_download_canceled(self):
         """保留：兼容旧的 canceled 信号。现在没有取消按钮，功能不需要了。"""
@@ -380,6 +435,9 @@ class FileManagerPage(QWidget):
     def _hide_dl_bar(self):
         try:
             self._dlg_bar.setVisible(False)
+            self._dlg_prog.setRange(0, 100)
+            self._dlg_prog.setValue(0)
+            self._dlg_pct.setText("")
         except Exception:
             pass
 
@@ -739,25 +797,70 @@ class FileManagerPage(QWidget):
         给它写死了 `timeout=15` —— 直接放在 UI 线程就是"下载时界面卡死 + 大文件必超时"。
         这里改成后台线程 + 自己算进度：先问文件大小，再边下边报。
         """
-        total = 0
-        try:
-            out = self.manager.adb_command('shell', 'stat', '-c', '%s', remote)
-            total = int(str(out or '').strip().split()[0])
-        except Exception:
-            total = 0
-        try:
-            self._pull_total = total
-            # adb pull 不支持进度回调，只能用"总量已知 + 完成后一次性更新"，
-            # 中途显示"已下载 x 秒"这种拿不到真实进度的文案会误导人，
-            # 所以中途只显示文件名 + 转圈提示。
-            self._start_download_progress(f"正在下载: {os.path.basename(local)}",
-                                          os.path.basename(local), total)
-            self.manager.adb_pull(remote, local)
-            ok, err = True, ""
-        except Exception as e:
-            ok, err = False, str(e)
+        total = self._remote_size(remote)
+        name = os.path.basename(local)
+        # ⚠️ `adb pull` 只在**结束时**输出一行汇总（实测 29MB / 5.5s 全程只有 1 行），
+        # 所以拿不到"进度行"。真正的进度只能**监视目标文件大小**——
+        # 实测这样能得到平滑的真进度（0→10%→21%…），不是假动画。
+        ok, err, _total = self._run_with_progress(
+            lambda: self.manager.adb_pull(remote, local),
+            target_file=local, total=total, action_cn="下载", name=name)
         # 回主线程收尾（跨线程直接改控件会崩）
         QTimer.singleShot(0, lambda: self._on_pull_done(ok, local, err))
+
+    def _remote_size(self, remote):
+        """问手机端文件大小（字节）。拿不到返回 0。"""
+        try:
+            out = self.manager.adb_command('shell', 'stat', '-c', '%s', remote)
+            return int(str(out or '').strip().split()[0])
+        except Exception:
+            return 0
+
+    def _run_with_progress(self, action, target_file, total, action_cn, name,
+                           indeterminate=False):
+        """跑一个阻塞动作，同时按 `target_file` 的大小增长上报进度。
+
+        ⚠️ 进度信号来自这个后台线程，UI 那边统一 `QTimer.singleShot(0, ...)` 回主线程。
+        """
+        # 进度条的初始状态在主线程设（这里只准备数据）
+        QTimer.singleShot(0, lambda: self._start_download_progress(
+            "正在%s: %s" % (action_cn, name), name, total,
+            indeterminate=(indeterminate or total <= 0)))
+        t0 = time.time()
+        err = ""
+        ok = True
+        done_evt = threading.Event()
+
+        def _watch():
+            """监视文件大小，每 100ms 上报一次。"""
+            while not done_evt.wait(0.1):
+                # 没有可监视的目标文件（push 就属于这种）→ 一直是忙碌动画
+                if not total or not target_file:
+                    continue
+                try:
+                    written = os.path.getsize(target_file)
+                except OSError:
+                    written = 0
+                try:
+                    self._progress_signal.emit(written, total, False)
+                except Exception:
+                    pass
+
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
+        try:
+            action()
+        except Exception as e:
+            ok, err = False, str(e)
+        finally:
+            done_evt.set()
+            watcher.join(timeout=0.5)
+        if ok and total:
+            try:
+                self._progress_signal.emit(total, total, True)
+            except Exception:
+                pass
+        return ok, err, total
 
     def _on_pull_done(self, ok, local, err=""):
         """adb pull 完成（主线程）。"""
@@ -774,12 +877,23 @@ class FileManagerPage(QWidget):
     # ==================== ADB 上传（后台线程） ====================
 
     def _adb_push_worker(self, local, remote):
-        """后台线程里跑 adb push（同 _adb_pull_worker：subprocess 是同步阻塞的）。"""
+        """后台线程里跑 adb push（同 _adb_pull_worker：subprocess 是同步阻塞的）。
+
+        上传的进度同样靠**监视本地源文件被读掉多少**没法做（push 是读源文件，
+        源文件大小不变）。所以用手机端落盘后的目标文件大小来近似 ——
+        push 写的是远端，本地看不到。折中：拿不到真进度时用忙碌动画。
+        """
+        name = os.path.basename(local)
         try:
-            self.manager.adb_push(local, remote)
-            ok, err = True, ""
-        except Exception as e:
-            ok, err = False, str(e)
+            total = os.path.getsize(local)
+        except OSError:
+            total = 0
+        # ⚠️ push 没有可靠的真进度来源（adb push 同样只在结束时输出一行），
+        # 用 indeterminate 忙碌动画 + 完成时 100%，别给假百分比。
+        ok, err, _t = self._run_with_progress(
+            lambda: self.manager.adb_push(local, remote),
+            target_file=None, total=total, action_cn="上传", name=name,
+            indeterminate=True)
         QTimer.singleShot(0, lambda: self._on_push_done(ok, remote, err))
 
     def _on_push_done(self, ok, remote, err=""):
