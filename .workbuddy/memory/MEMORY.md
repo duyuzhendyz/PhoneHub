@@ -19,7 +19,7 @@
 - 两个 `main.py` **不能同时跑**（同端口 58627/5423/5678，第二个 bind 失败），切版本先在托盘「退出」。
 - 移植脚本 `desktop/_port_to_legacy.py`（旧片段→新片段替换、标来源 commit、不匹配要报错不静默）。可复用。
 
-**已同步清单（改任一项两边都要动）**：`live_window.py` 的 音频降采样(Hamming)/缩放(draft+BOX)/线程 HIGHEST+win_priority/渲染耗时统计/键盘转发/Tk 版(非 Qt)；`connection_manager.py` adb 超时+封面曲库；`media_library.py`；`win_priority.py`；`main.py` 优先级+`setQuitOnLastWindowClosed(False)`；`file_manager.py` 异步化+真进度条；`notifications.py` 缩略图；`mirror_server.py` 孤儿窗口清理。**不搬**：`ui/` 主题层、`control_panel.py`。
+**已同步清单（改任一项两边都要动）**：`live_window.py`（音频降采样 Hamming / 缩放 draft+BOX / 线程 HIGHEST+win_priority / 渲染耗时统计 / 键盘转发 / **Tk 版非 Qt**）；`connection_manager.py`（adb 超时+封面曲库）；`media_library.py`；`win_priority.py`；`main.py`（优先级 + `setQuitOnLastWindowClosed(False)`）；`file_manager.py`（异步化+真进度条）；`notifications.py`（缩略图）；`mirror_server.py`（孤儿窗口清理）。**不搬**：`ui/` 主题层、`control_panel.py`。
 
 ### 🔴 投屏窗口用 **Tk 版**（2026-10-07 用户明确要求）
 `live_window.py` 曾迁 Qt（`61d0fda`），用户不要；两版都用 Tk 版（继承 10-04 备份 + 后续修复）。
@@ -45,9 +45,7 @@
 - **动手前先确认是不是「当初特意去掉的」**（grep `已按需求\|已移除\|按需求去掉\|已去掉\|暂时禁用\|【禁止删除】`）：远程文件管理多选框、下载通知取消、手机端多选/长按/Tab 栏均已作废，别恢复。`【禁止删除】PAW…` 注释必须保留。已删文档 `优化.md`/`路线图.md` 别再找。
 - **别搞复杂，只要他要的**——给清单就给清单，别附扫描/分析/建议。
 - **真机测试用户自己做**；PC 侧用合成数据/离屏自验。任务完成即止，不写冗长收尾。
-- 🔴 **默认不要跑编译 / 构建，除非用户明确说要**（2026-10-10 用户：「那啥，不要编译啊」——
-  我改完权限没被要求就起了增量 `assembleDebug`，被打断，还得回头 kill 残留 java daemon）。
-  「编译通过即可交付」**不等于**「每次改完都自己 build 一遍」——交付源码改动就行。
+- 🔴 **默认不要跑编译 / 构建，除非用户明确说要**（2026-10-10 用户：「那啥，不要编译啊」——我改完权限没被要求就起了增量 `assembleDebug`，被打断，还得回头 kill 残留 java daemon）。「编译通过即可交付」**不等于**「每次改完都自己 build 一遍」——交付源码改动就行。
 - **UI 改动做完就交，别反复跑渲染验证**（2026-10-06 用户：「我自己测吧」）。
 - **拿到现象再动手，别靠猜**：闪退先取堆栈（`adb logcat -d -b crash` / `dumpsys dropbox --print`）；**抓不到证据就直说**，别拿推测连改几版。
 - **做组件先 grep 同类页面照抄**。
@@ -58,9 +56,14 @@
 - **绝不手写 `.git/packed-refs`**。**提交不用 `git add -A`**（`cs_apps/` 只本地保留），用显式路径 add。
 - **工作区会被外部整目录删除** → 大改动尽早提交；恢复用 `git diff --name-only --diff-filter=D -z` 分批 `git checkout --`，**禁止 `git checkout -- .`**。
 - `.workbuddy-ai` 是指向 `.workbuddy` 的 junction；已进 `.gitignore`，别删这行。
+- ⚠️ **`.git/logs/HEAD` 末尾可能与 `.git/refs/heads/master` 不同步** → 查真实 HEAD 一律 `git rev-parse HEAD`，别信 `logs/HEAD` 最后一行。
 
 ## 三、构建 / 运行环境
 - **gradle 必须从 `F:\PhoneHub` 跑**（`C:` 是 junction，报 `assembleDebug not found`）。Kotlin daemon 被杀加 `-Pkotlin.compiler.execution.strategy=in-process`。编译失败别连着 install。
+- 🔴 **构建必须「前台」跑，不能后台**（2026-10-10 实测）：后台任务在 **~2 分钟被硬杀**（连纯 `Start-Sleep` 循环都死在 2 分整），表现是日志停住、无 FAILURE、收尾语句没执行。前台有 10 分钟窗口。
+- 🔴 **PowerShell 会把「带点号的裸参数」按第一个点拆开**：`-Pfoo.bar=baz` → `-Pfoo` + `.bar=baz`。**带点的参数一律加双引号**。
+- 能跑通的完整命令（前台、`F:\PhoneHub` 下）：
+  `$env:JAVA_HOME="F:\PhoneHub\jdk17"; $env:ANDROID_HOME="C:\PhoneHub\android-sdk"; $env:ANDROID_SDK_ROOT="C:\PhoneHub\android-sdk"; Set-Location F:\PhoneHub; & "F:\PhoneHub\jdk17\bin\java.exe" "-Dorg.gradle.appname=gradle" -Xmx2048m -Xms64m "-javaagent:F:/PhoneHub/gradle-dist/gradle-8.9/lib/agents/gradle-instrumentation-agent-8.9.jar" -classpath "F:/PhoneHub/gradle-dist/gradle-8.9/lib/gradle-gradle-cli-main-8.9.jar" org.gradle.launcher.GradleMain assembleDebug --no-daemon --console=plain --offline "-Pkotlin.compiler.execution.strategy=in-process"`
 - **改了 `public.xml`（增删 id）必须 `gradle clean assembleDebug`**（缓存 R 类 → `NoSuchFieldError`）。
 - **改完资源/主题先跑单元测试**（别直接 clean）：`cd F:/PhoneHub && "gradle-dist/gradle-8.9/bin/gradle.bat" :app:testDebugUnitTest --offline -Pkotlin.compiler.execution.strategy=in-process`（15 测试约 2 分钟；报告 `app/build/reports/tests/testDebugUnitTest/index.html`）。**第一次必须联网**。
 - **本机无硬件虚拟化 → AVD/雷电/夜神都起不来**，别装模拟器；测试走纯 JVM（JUnit + Robolectric）。
@@ -96,3 +99,29 @@
 - ⚠️ **`mainContainer.getChildAt(1)` 是 `pageContainer` 不是 tab 条**，隐藏/恢复顶栏用 `getChildAt(0)`。
 - 图标统一线性矢量 `ic_ph_*.xml`，布局不留 emoji。**`map.html` 有两份要同步**（`app/src/main/assets/` + `desktop/livemap/`）。
 - 本机 Bash 小坑：`md5sum` 会 SIGTERM（用 `stat -c%s` + `diff -q`）；`arp -a`/`ipconfig` 是 GBK。**验证 UI 颜色用 screencap + PIL 采样，别肉眼猜**。别用 `adb shell input tap` 乱点真机。
+
+## 六、副屏（SecondScreen / VirtualDisplay）与「电脑抓屏」性能 —— 2026-10-10
+- **测试程序在 `cs_apps/`**（用户要求先只写测试程序，不碰主工程；源码已写完，**未编译**）。
+  `cs_apps/SecondScreen/`（镜像版，抓主屏给手机看）**方向错了，作废保留**；
+  **正解在 `cs_apps/VirtualDisplay/`**（自带开源 VDD 虚拟显示器驱动 → 真·扩展桌面）。
+- 🔴 **这台机器「抓电脑屏幕」只有一条快路：ffmpeg `gdigrab`**（实测稳定 ~30fps @1024 宽）。
+  - mss + cv2 纯 Python 只有 ~10fps；**dxcam / ffmpeg ddagrab 不可用**（`DXGI_ERROR_UNSUPPORTED`，双显卡 Optimus）；
+    **QSV 硬编不可用**（`Error creating a MFX session: -9`）。
+  - ffmpeg 在 **PATH**：`D:\Program Files\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe`。
+    ⚠️ 旧记录说的 `desktop/ffmpeg/bin/ffmpeg.exe` **已不存在**。
+- 抓屏细节：mss 用 `shot.raw`（bytearray）别用 `shot.bgra`（多拷 4MB/帧）；MJPEG 判新帧用**帧序号**（`time.time()` 在 Windows 只有 ~15.6ms 粒度）。
+- 本机 IP 实测 **192.168.3.62**（旧文档 192.168.3.9 已过时）；手机 192.168.3.60:5555。`F:\spacedesk` 只是残留文件、没注册服务。
+- **虚拟显示现状**：`Root\OrayIddDriver`（向日葵 IDD，微软签名，IddCx 1.2）注册了 10 个虚拟屏槽但**一个都没启用**，且**向日葵软件已卸载** → 孤儿驱动，别走逆向 IOCTL 这条路。
+- **VDD 关键事实**：release 资源名 `VirtualDisplayDriver-x86.Driver.Only.zip`（里面是 **x64**）；
+  INF 里 `UmdfExtensions = IddCx0102` → **Win10 19045 可用**；安装走 **nefcon**：`nefconc.exe install <inf> "Root\MttVDD"`；
+  控制 = 写 `C:\VirtualDisplayDriver\vdd_settings.xml`（monitors/count + resolutions）+ 重启设备。
+  官方警告：装/卸大版本显卡驱动前先卸 VDD，否则可能开机黑屏（恢复：`Win+P` / 安全模式 / uninstall）。
+- **枚举显示器要拿「名字」**：ctypes `EnumDisplayMonitors` + `EnumDisplayDevicesW`，名字含 `virtual/idd/indirect/mtt/oray/spacedesk/parsec` 判为虚拟屏。
+  ⚠️ 判「VDD 是否已装」只能认 `mttvdd`/`virtual display driver`，否则被 Oray 孤儿驱动误判。
+- GitHub 拉文件走 `https://gh-proxy.com/https://raw.githubusercontent.com/...`；release 资源 `https://gh-proxy.com/https://github.com/<repo>/releases/download/<tag>/<asset>`。
+- 🔴🔴 **装 VDD 驱动踩的大坑（务必先看）**：
+  - **nefcon 返回 3010 = 成功但必须重启**（别当失败）。
+  - **不重启就继续折腾 → 虚拟屏会把物理屏顶掉**（`\\.\DISPLAY1` 从 `0x5` 掉到 `0x0`，整机只剩一块 800×600 虚拟屏当主屏）。
+  - **挂起安装状态下显示子系统半坏，什么都修不动**（`SetDisplayConfig`→31、`QueryDisplayConfig`→87、`pnputil` 报「等待重启」、`ChangeDisplaySettingsExW`→-2）—— **只能重启**。
+  - **安全网**：`HKLM\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\0001\ConfigFlags=1`（开机禁用）→ 重启后物理屏必回；启用 `enable_vdd.bat`，恢复 `disable_vdd.bat`。
+  - ⚠️ **`.ps1` 必须存 UTF-8 with BOM、`.bat` 存 GBK 且不要 chcp 65001**（Write 工具写的 `.ps1` 是无 BOM UTF-8，PS 5.1 按 ANSI 读会乱码报「字符串缺少终止符」）。转换脚本 `cs_apps/_fix_enc.py`（可重复运行）。

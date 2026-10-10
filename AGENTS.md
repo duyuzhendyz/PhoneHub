@@ -15,6 +15,26 @@ History of changes: `HISTORY.md`. Working notes and pitfalls: `.workbuddy/memory
 
 ---
 
+## ⚠️ There Are TWO Desktop Versions — change BOTH
+
+| Version | Path | UI layer |
+|---|---|---|
+| **Main project** | `F:\PhoneHub\desktop` | Native Qt widgets + the self-written `ui/` theme layer (`ui/palette.py` QSS template, `ui/compat.py` forwarding to the real qfluentwidgets controls, `ui/window_shell.py` hand-drawn sidebar) + `control_panel.py` three-pane panel |
+| **Legacy copy** | `F:\PhoneHub_backups\PhoneHub_legacy\desktop` | **Plain qfluentwidgets**, no `ui/` directory. Comes from the 2026-10-04 20:32 backup (git HEAD `0d040d9`). See its `README_移植说明.md` for which commit each port came from |
+
+The 2026-10-04 rewrite of the main project's UI layer was not what the user wanted, so the original UI was kept side by side. **Rules:**
+
+- **Any desktop logic / bug fix must be applied to BOTH copies.** Fixing only the main project means "the bug is still there" when the user switches — that's on me, not the user.
+- **Verify by launching both** (`main.py` in each dir; check the logs for exceptions).
+- **Port logic only — never the UI layer.** Do not copy `ui/` or `control_panel.py` into the legacy copy; it uses qfluentwidgets natively and must not have them.
+- Shared modules (`media_library.py`, `win_priority.py`) → just copy the file to both.
+- The legacy version has no permissive constructor signatures (`PushButton(text='', parent)` doesn't exist there). Any `super().__init__("", parent)` must become `super().__init__(parent)`.
+- **The two `main.py` files cannot run at the same time** — they bind the same ports (58627 / 5423 / 5678). Exit the current one from the tray first.
+
+`desktop/_port_to_legacy.py` is the reusable porting script: `patch()` does old→new snippet replacement, tags each hunk with its source commit, and **reports anything that doesn't match instead of skipping silently**.
+
+---
+
 ## Build & Run Commands
 
 ### Android App
