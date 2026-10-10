@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>示例应用 · 设置</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; padding: 16px; background: #111318; color: #E6E8EC;
+    font: 15px/1.6 -apple-system, "Noto Sans SC", sans-serif;
+  }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  label { display: block; margin: 14px 0 6px; color: #9AA3B2; font-size: 13px; }
+  input {
+    width: 100%; padding: 12px; font-size: 15px; color: #E6E8EC;
+    background: #1B1F27; border: 1px solid #2C323D; border-radius: 10px;
+  }
+  button {
+    width: 100%; margin-top: 16px; padding: 13px; font-size: 15px;
+    color: #10131A; background: #A9C7FF; border: 0; border-radius: 12px;
+  }
+  p.hint { color: #9AA3B2; font-size: 12.5px; }
+  a { color: #A9C7FF; }
+</style>
+</head>
+<body>
+  <h1>示例应用 · 设置</h1>
+  <p class="hint">这个页面就是 manifest.json 里 <code>settings</code> 指向的页面；
+     在工具箱主界面长按应用 →「设置」会直接打开它。</p>
+
+  <label>昵称</label>
+  <input id="nick" placeholder="随便填点什么">
+  <button onclick="save()">保存到 localStorage</button>
+  <p class="hint" id="msg"></p>
+  <p class="hint"><a href="index.html">← 回到主页面</a></p>
+
+<script>
+const nick = document.getElementById('nick');
+const msg = document.getElementById('msg');
+nick.value = localStorage.getItem('nick') || '';
+function save() {
+  localStorage.setItem('nick', nick.value);
+  msg.textContent = '已保存：' + nick.value;
+}
+</script>
+</body>
+</html>

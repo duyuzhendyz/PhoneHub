@@ -45,6 +45,16 @@
     <!-- 声音 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- 电话：来电等基础信息（READ_PHONE_STATE）、拨号（CALL_PHONE）
+         ⚠️ 这两条 mainactivity.kt 的 requestAllPermissions() 一直在批量申请，
+            但之前 Manifest 里没声明 —— 未声明的权限系统**直接返回 denied、连弹窗都没有**，
+            等于白申请。补上后才会真正弹授权框。 -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+
+    <!-- 活动识别（计步/运动状态）。Android 10+ 才是运行时权限，低版本声明无害 -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+
     <!-- 通知读取 -->
     <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" />
 
@@ -59,6 +69,12 @@
     <!-- targetSdk 31+（本项目 36）申请卸载必须声明这个权限，否则 ACTION_DELETE 静默失败：
          表现就是电脑端（或手机端应用管理）点"卸载"毫无反应 -->
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <!-- 应用内安装 APK（电脑端推送 apk 后自动安装）必须声明：
+         没有它，targetSdk 26+ 下 installApk() 的
+         ACTION_VIEW(application/vnd.android.package-archive) 会被系统安装器拒绝；
+         且 packageManager.canRequestPackageInstalls() 会直接抛 SecurityException
+         （之前被 catch 吞掉，所以「跳安装未知应用设置页」那一步形同虚设）。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- 开机自启 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -139,6 +155,13 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- 工具箱应用的前台服务（对应 DyuzNative.foregroundService.start）。
+             一个服务承载所有 .ptim 应用，用 intent 里的 appId 区分。 -->
+        <service
+            android:name=".toolbox.ToolboxForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync|mediaProjection" />
 
         <!-- JobScheduler 重启服务（AlarmManager 被限制时的备用通道） -->
         <service

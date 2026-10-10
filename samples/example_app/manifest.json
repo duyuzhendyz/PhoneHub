@@ -1,0 +1,52 @@
+{
+  "id": "P.dyuz.example.model",
+  "name": "示例应用",
+  "version": "1.0.0",
+  "author": "Dyuz",
+  "description": "演示工具箱能力：加速度传感器、Toast、剪贴板、文件读写、原生 HTTP。",
+  "icon": "",
+  "entry": "main/index.html",
+  "settings": "main/settings.html",
+  "minHostVersion": "2.0",
+  "permissions": [
+    "android.permission.INTERNET",
+    "android.permission.CAMERA",
+    "android.permission.RECORD_AUDIO",
+    "android.permission.ACTIVITY_RECOGNITION",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"
+  ],
+  "capabilities": [
+    "sensor.accelerometer",
+    "toast",
+    "clipboard",
+    "file",
+    "network",
+    "log",
+    "camera",
+    "microphone",
+    "mediaProjection",
+    "activityRecognition"
+  ],
+  "keepRun": [],
+  "network": {
+    "allow": true,
+    "allowHttp": true,
+    "domains": ["*"]
+  },
+  "titleBar": {
+    "show": true,
+    "title": "示例应用",
+    "showBack": true,
+    "background": "#1B1E24",
+    "color": "#FFFFFF"
+  },
+  "window": {
+    "orientation": "portrait",
+    "fullscreen": false
+  },
+  "appCommunication": {
+    "allow": false,
+    "requireUserConsent": true,
+    "consentOnce": true
+  }
+}

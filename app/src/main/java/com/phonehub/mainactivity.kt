@@ -73,7 +73,7 @@ import com.phonehub.livemap.TrackService
 import com.phonehub.livemap.TrackViewActivity
 import java.util.Calendar
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     private lateinit var setupScreen: LinearLayout
     // 连接页的两种连接方式（局域网/端口 与 Cloudflare 隧道）做成左右两页，见 setupConnectionPager()
     private lateinit var setupTabs: com.google.android.material.tabs.TabLayout
@@ -333,6 +333,16 @@ class MainActivity : AppCompatActivity() {
         // Activity 重建时用于恢复状态的键（见 onSaveInstanceState）
         private const val STATE_CURRENT_TAB = "phonehub_current_tab"
         private const val STATE_PC_AUDIO_LISTENING = "phonehub_pc_audio_listening"
+
+        /**
+         * 权限申请流程的版本号。**改了「要申请的权限集合」就把它 +1**：
+         * 老安装里存着 `permissions_requested=true`，只改 Manifest 的话新权限永远不会被申请，
+         * 靠版本号才能让升级安装也重跑一次申请。
+         * v2：补上 Manifest 里漏声明的 READ_PHONE_STATE / CALL_PHONE / ACTIVITY_RECOGNITION /
+         *     REQUEST_INSTALL_PACKAGES（详见 AndroidManifest.xml 对应注释）。
+         */
+        private const val PERM_REQUEST_VERSION = 2
+        private const val KEY_PERM_REQUEST_VERSION = "permissions_requested_version"
     }
     private var mirrorImageView: android.widget.ImageView? = null  // save.md 功能7 电脑画面显示
     private var cameraImageView: android.widget.ImageView? = null  // save.md 功能8 电脑摄像头显示
@@ -922,6 +932,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 // 远程文件管理页（11）：系统返回先回上一级目录，到"我的电脑"再按才离开页面
                 if (currentTab == 11 && pcNavUpAction?.invoke() == true) return
+                // 工具箱里正在运行应用：返回键先交给 WebView（后退），没历史才退出应用
+                if (currentTab == 18 && toolboxPage?.handleBack() == true) return
                 if (currentTab != 0) {
                     switchTab(0, forward = false)
                     return
@@ -953,6 +965,8 @@ class MainActivity : AppCompatActivity() {
         pcAudioWebView = null
         ConnectionManager.cancelPcMediaNotification()
         ConnectionManager.setPcAudioKeepAlive(false)
+        // 工具箱运行中的应用：释放 WebView，避免泄漏
+        try { toolboxPage?.destroy() } catch (_: Exception) {}
         instance = null
         super.onDestroy()
     }
@@ -1094,10 +1108,12 @@ class MainActivity : AppCompatActivity() {
      * 每个 Intent 跳转都用 try-catch 包裹，避免个别页面不存在导致崩溃。
      */
     private fun requestAllPermissions() {
-        // 仅在首次运行时请求权限，后续启动跳过
+        // 仅在首次运行时请求权限，后续启动跳过。
+        // 用**版本号**而不是旧的布尔标志：权限集合一变（本次补了电话/活动识别等），
+        // 老安装的 permissions_requested=true 会让新权限永远申请不到。
         val prefs = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
         // Android 13+ 需要重新请求媒体权限，重置标志位
-        if (prefs.getBoolean("permissions_requested", false)
+        if (prefs.getInt(KEY_PERM_REQUEST_VERSION, 0) >= PERM_REQUEST_VERSION
             && android.os.Build.VERSION.SDK_INT < 33) return
 
         // 1. 运行时可申请权限
@@ -1190,8 +1206,11 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
             }
-            // 所有权限请求完成后，标记为已请求
-            prefs.edit().putBoolean("permissions_requested", true).apply()
+            // 所有权限请求完成后，标记为已请求（同时写版本号，见 PERM_REQUEST_VERSION）
+            prefs.edit()
+                .putBoolean("permissions_requested", true)
+                .putInt(KEY_PERM_REQUEST_VERSION, PERM_REQUEST_VERSION)
+                .apply()
         }, 2000)
     }
 
@@ -1201,7 +1220,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun promptAndRequestAllPermissions() {
         val prefs = getSharedPreferences("phonehub_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("permissions_requested", false) && Build.VERSION.SDK_INT < 33) return
+        if (prefs.getInt(KEY_PERM_REQUEST_VERSION, 0) >= PERM_REQUEST_VERSION
+            && Build.VERSION.SDK_INT < 33) return
 
         // 收集尚未开启的特殊权限，用于向用户说明
         // 各检测独立 try-catch：部分 API（如 canRequestPackageInstalls）在 Manifest 未声明对应权限时会抛 SecurityException
@@ -1516,6 +1536,10 @@ class MainActivity : AppCompatActivity() {
         // 底栏仍高亮第 0 项 —— 这就是「底部栏默认焦点错误」。
         syncBottomSelectionToTab(index)
 
+        // 工具箱页面前后台通知：运行中的应用需要 onPause/onResume（未列入 keepRun 的能力会停）
+        if (fromTab == 18 && index != 18) toolboxPage?.onPageHidden()
+        if (index == 18) toolboxPage?.onPageShown()
+
         // 左右滑动只在「首页 ↔ 设置」之间开；其它页面（滚动列表、投屏画面等）
         // 必须关掉，否则会把正常的垂直滚动/拖拽当成翻页手势吃掉。
         (pageContainer as? SwipeFrameLayout)?.swipeEnabled =
@@ -1616,6 +1640,7 @@ class MainActivity : AppCompatActivity() {
             14 -> getPowerView()
             15 -> getPushWebView()
             16 -> getSettingsView()
+            18 -> getToolboxPage()
             // 17（电脑声音页）已并入「远程控制」页（index 2），不再单独存在；
             // 万一还有地方走到 17，回首页，不要再造一份远程控制页（否则会出现两个收听开关）
             else -> getHomeView()
@@ -1623,6 +1648,93 @@ class MainActivity : AppCompatActivity() {
         pageCache[index] = view
         AppBackground.applyTo(view)
         return view
+    }
+
+    // ============================== 工具箱（底栏「工具」，tab 18）==============================
+
+    /**
+     * 工具箱主界面。需求见仓库根目录 `news.md`，实现全在 `com.phonehub.toolbox` 包里。
+     * 宿主这边只负责：给它一个 View 位、提供它要的 4 个能力（见 [com.phonehub.toolbox.ToolboxHost]）。
+     */
+    private var toolboxPage: com.phonehub.toolbox.ToolboxPage? = null
+
+    private fun getToolboxPage(): View =
+        toolboxPage ?: com.phonehub.toolbox.ToolboxPage(this).also { toolboxPage = it }
+
+    // ---- ToolboxHost 实现（工具箱要宿主提供的能力，就这 4 个）----
+
+    private var toolboxPickCallback: ((Uri) -> Unit)? = null
+
+    /**
+     * ⚠️ 文件选择器必须**在这里**注册：工具箱页面是懒加载的（用户第一次点底栏才创建），
+     * 那一刻 Activity 早过了 onStart，再 registerForActivityResult 会抛
+     * "LifecycleOwner is attempting to register while current state is RESUMED"。
+     */
+    private val toolboxPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val cb = toolboxPickCallback
+        toolboxPickCallback = null
+        if (uri != null) cb?.invoke(uri)
+    }
+
+    override fun pickToolboxPtim(onPicked: (Uri) -> Unit) {
+        toolboxPickCallback = onPicked
+        try {
+            // `.ptim` 没有注册的 MIME 类型，只能宽匹配
+            toolboxPicker.launch(arrayOf("*/*"))
+        } catch (e: Exception) {
+            toolboxPickCallback = null
+            Toast.makeText(this, "无法打开文件选择器：${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private var toolboxProjectionCallback: ((Int, Intent?) -> Unit)? = null
+
+    /** 同上：Activity result 只能在 onCreate 之前注册，所以放在宿主这边。 */
+    private val toolboxProjection = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = toolboxProjectionCallback
+        toolboxProjectionCallback = null
+        cb?.invoke(result.resultCode, result.data)
+    }
+
+    override fun requestToolboxMediaProjection(
+        onResult: (resultCode: Int, data: Intent?) -> Unit
+    ) {
+        toolboxProjectionCallback = onResult
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                as android.media.projection.MediaProjectionManager
+            toolboxProjection.launch(mpm.createScreenCaptureIntent())
+        } catch (e: Exception) {
+            toolboxProjectionCallback = null
+            onResult(Activity.RESULT_CANCELED, null)
+        }
+    }
+
+    override fun setHostTopBarVisible(visible: Boolean) {
+        // mainContainer 的子 View 顺序：顶栏(0) / pageContainer(1) / bottomBar(2)
+        mainContainer.getChildAt(0)?.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    override fun showSoftKeyboard(view: View) {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE)
+                as? android.view.inputmethod.InputMethodManager
+            imm?.showSoftInput(view, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun hideSoftKeyboard(view: View) {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE)
+                as? android.view.inputmethod.InputMethodManager
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        } catch (_: Exception) {
+        }
     }
 
     // ============================== 首页 ==============================
@@ -2188,6 +2300,7 @@ class MainActivity : AppCompatActivity() {
         14 -> R.drawable.ic_ph_power
         15 -> R.drawable.ic_ph_web
         16 -> R.drawable.ic_ph_settings
+        18 -> R.drawable.ic_ph_tools
         else -> R.drawable.ic_ph_home
     }
 
@@ -2405,9 +2518,16 @@ class MainActivity : AppCompatActivity() {
      */
     private val homeFunc = FuncInfo("首页", "", 0)
 
+    /**
+     * 底栏「工具」入口（tabIndex = 18）。
+     * 和 homeFunc 一样单独建一个 FuncInfo，不放进 allFuncList —— 抽屉菜单与首页网格都不会出现它。
+     * ⚠️ 当前只是**占位**：页面内容待定，先保证点击不崩、底栏高亮能正常同步。
+     */
+    private val toolsFunc = FuncInfo("工具", "🛠️", 18)
+
     /** 底部栏放的高频入口（按 tabIndex 挑选；其余功能仍可从首页网格/抽屉进入） */
     private val bottomBarFuncs: List<FuncInfo> by lazy {
-        listOf(homeFunc) + allFuncList.filter { it.tabIndex == 16 }
+        listOf(homeFunc, toolsFunc) + allFuncList.filter { it.tabIndex == 16 }
     }
     private var bottomSelected = 0
 

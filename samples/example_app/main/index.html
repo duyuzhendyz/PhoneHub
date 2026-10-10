@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>示例应用</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; padding: 16px; background: #111318; color: #E6E8EC;
+    font: 15px/1.6 -apple-system, "Noto Sans SC", sans-serif;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 16px; color: #9AA3B2; font-size: 13px; }
+  button {
+    width: 100%; margin: 6px 0; padding: 13px; font-size: 15px;
+    color: #10131A; background: #A9C7FF; border: 0; border-radius: 12px;
+  }
+  button.ghost { background: #232833; color: #E6E8EC; }
+  pre {
+    margin: 10px 0 0; padding: 12px; min-height: 90px; overflow: auto;
+    background: #1B1F27; border-radius: 12px; font-size: 12.5px; white-space: pre-wrap;
+  }
+  a { color: #A9C7FF; }
+</style>
+</head>
+<body>
+  <h1>示例应用</h1>
+  <p class="sub">工具箱能力演示 · v1.0.0 · <a href="settings.html">打开设置页</a></p>
+
+  <button onclick="sayHello()">Toast + 写日志</button>
+  <button onclick="readClip()">读剪贴板</button>
+  <button onclick="writeClip()">写剪贴板</button>
+  <button onclick="toggleSensor(this)">启动/停止 加速度传感器</button>
+  <button onclick="fileRoundTrip()">文件读写（应用数据目录）</button>
+  <button onclick="takePhoto()">拍照（CameraX）</button>
+  <button onclick="toggleRec(this)">开始/结束 录音</button>
+  <button onclick="screenCap()">屏幕截图（MediaProjection）</button>
+  <button onclick="checkActivity()">活动识别（still / moving）</button>
+  <button class="ghost" onclick="httpGet()">原生 HTTP 请求</button>
+
+  <pre id="out">就绪。点上面的按钮试试。</pre>
+
+<script>
+const out = document.getElementById('out');
+function log(s) { out.textContent = typeof s === 'string' ? s : JSON.stringify(s, null, 2); }
+
+async function sayHello() {
+  try {
+    await DyuzNative.toast('来自示例应用的问候');
+    await DyuzNative.log('按钮被点了', 'info');
+    log('已弹 Toast，并写了一条日志。');
+  } catch (e) { log('出错：' + e.message); }
+}
+
+async function readClip() {
+  try { log(await DyuzNative.clipboard.read()); }
+  catch (e) { log('出错：' + e.message); }
+}
+
+async function writeClip() {
+  try {
+    await DyuzNative.clipboard.write('来自示例应用 ' + new Date().toLocaleTimeString());
+    log('已写入剪贴板。');
+  } catch (e) { log('出错：' + e.message); }
+}
+
+let sensorOff = null;
+async function toggleSensor(btn) {
+  try {
+    if (sensorOff) {
+      await DyuzNative.sensor.stop('accelerometer');
+      if (sensorOff) sensorOff();
+      sensorOff = null;
+      btn.textContent = '启动/停止 加速度传感器';
+      log('传感器已停止。');
+      return;
+    }
+    sensorOff = DyuzNative.sensor.on('accelerometer', d => {
+      log('加速度：x=' + d.x.toFixed(2) + '  y=' + d.y.toFixed(2) + '  z=' + d.z.toFixed(2));
+    });
+    await DyuzNative.sensor.start('accelerometer', { interval: 200 });
+    btn.textContent = '停止加速度传感器';
+  } catch (e) { log('出错：' + e.message); }
+}
+
+async function fileRoundTrip() {
+  try {
+    const text = 'hello ' + Date.now();
+    await DyuzNative.file.write('note.txt', text);
+    const r = await DyuzNative.file.read('note.txt');
+    log({ 写入: text, 读回: r.text, 目录: await DyuzNative.file.list('') });
+  } catch (e) { log('出错：' + e.message); }
+}
+
+async function takePhoto() {
+  try { log(await DyuzNative.camera({ facing: 'back' })); }
+  catch (e) { log('出错：' + e.message); }
+}
+
+let recording = false;
+async function toggleRec(btn) {
+  try {
+    if (recording) {
+      recording = false;
+      btn.textContent = '开始/结束 录音';
+      log(await DyuzNative.microphone.stop());
+    } else {
+      const r = await DyuzNative.microphone.start({});
+      recording = true;
+      btn.textContent = '结束录音（点我）';
+      log(r);
+    }
+  } catch (e) { log('出错：' + e.message); }
+}
+
+async function screenCap() {
+  try {
+    const granted = await DyuzNative.mediaProjection();
+    log('授权结果：' + JSON.stringify(granted) + '\n正在截取…');
+    log(await DyuzNative.mediaProjection.capture());
+  } catch (e) { log('出错：' + e.message); }
+}
+
+async function checkActivity() {
+  try { log(await DyuzNative.activityRecognition()); }
+  catch (e) { log('出错：' + e.message); }
+}
+
+async function httpGet() {
+  try {
+    const r = await DyuzNative.network({
+      url: 'https://httpbin.org/get?from=toolbox', method: 'GET'
+    });
+    log('HTTP ' + r.status + '\n' + r.body.slice(0, 400));
+  } catch (e) { log('出错：' + e.message); }
+}
+</script>
+</body>
+</html>
