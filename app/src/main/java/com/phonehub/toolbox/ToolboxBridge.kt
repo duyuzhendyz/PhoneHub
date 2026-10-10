@@ -269,7 +269,7 @@ class ToolboxBridge(
 
                     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
                 }
-                sm.registerListener(listener, s, intervalMs * 1000L)
+                sm.registerListener(listener, s, (intervalMs * 1000L).toInt())
                 sensors[name] = listener
                 runningCapabilities.add("sensor.$name")
                 ok(callId)
@@ -796,7 +796,7 @@ class ToolboxBridge(
                 } finally {
                     image?.close()
                     runCatching { reader.setOnImageAvailableListener(null, null) }
-                    runCatching { vd.release() }
+                    runCatching { vd?.release() }
                     runCatching { projection.stop() }
                     runCatching { reader.close() }
                 }

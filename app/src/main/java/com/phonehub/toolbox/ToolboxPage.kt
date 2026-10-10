@@ -193,7 +193,10 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
             orientation = LinearLayout.VERTICAL
             addView(topRow, LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             addView(searchRow, LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            addView(scroll, LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(
+                scroll,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
         }
         addView(column, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
 
