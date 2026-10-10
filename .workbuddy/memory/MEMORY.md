@@ -35,7 +35,7 @@
 
 ### 桌面端其他坑
 - **FlowLayout 按钮高度只能靠 QSS padding 调**（`min-height` 会在 polish 时覆写 `setFixedHeight`）。改 `ui/palette.py` 对应 objectName 的 padding。
-- **明暗判定唯一入口 `ui/palette.py` 的 `is_dark(pal)`**，别写 `current_name()=='dark'`。主题 4 套：`ttk-light`/`ttk-dark`/`fluent-dark`/`fluent-light`（`ui/designs.py` 那 10 套已删）。自验 `ui/_smoke_titlebar.py`。⚠️ 仅主项目；原版用 qfluentwidgets `isDarkTheme()`。
+- **明暗判定唯一入口 `ui/palette.py` 的 `is_dark(pal)`**，别写 `current_name()=='dark'`。**主题只有 2 套：`ttk-light`/`ttk-dark`**（`THEMES`）；`ui/designs.py` 那 9 套已从 `THEMES` 摘掉，只在 `SHOWCASE`（`ui_showcase.py`）里并排预览。自验 `ui/_smoke_titlebar.py`。⚠️ 仅主项目；原版用 qfluentwidgets `isDarkTheme()`。
 - junction：`open()`/`adb.exe` 不跟随 `C:\PhoneHub`，用 `F:/`。
 - **截图/演示流水线**在 `F:/PhoneHub/demo_build/`（可重跑）：桌面截图用**真实 windows 平台 + `move(-6000,-6000)`**（offscreen 不渲染文字）；`resize` 放 `show()` 之后；手机截图走 **Robolectric NATIVE**（`DemoShotTest`），别用 HTML 复刻；视频要有操作感（光标/波纹/高亮/字幕）。坐标由 `capture_desktop.py` 导出 `coords.json`，操作脚本 `render_video.py` 的 `Ops`；操作层坐标每帧要跟着 Ken Burns 做同样 crop+scale。
 - **Robolectric 必须 4.16**（4.11.1 在 Windows NATIVE 报 dll not found）。`DemoShotTest` 默认被 `excludeTestsMatching` 排除。三坑：不能用 `idleMainLooper()`（死循环），只能 `idleFor`；截图前隐藏 `zVSplashScreen` 且 View 树 alpha 压回 1；数据靠反射注入。
@@ -84,17 +84,14 @@
 - **隧道下每个服务端口要「两处适配」**：①电脑端 handler 兼容 `/<端口>` 前缀；②手机端地址按当前通道推导，别写死局域网 IP。
 - **Cloudflare 两端禁止自动获取公网地址，只能用户手填**。
 
-## 五、Android 主题 / UI 硬规则（详版 PITFALLS.md §D）
-- AppTheme = `Theme.Material3.Dark.NoActionBar`；按钮底色**唯一色源 = `?attr/colorPrimary`（#A9C7FF）**，**不要用 `AppBackground.accent`**（accent 只做点击/选中反馈）。
-- M3 下 `<Button>` = MaterialButton，改底色**只能用 `backgroundTintList`**；⚠️ **绝不「先 `backgroundTintList=TRANSPARENT` 再 `setBackground`」**。封装：`applyDarkTheme(primary)`（实心）/`applySolidStyle()`（两色）/`applyFlatStyle()`（文字按钮）。
-- ⚠️ **按钮观感「以 Kotlin 为准」**：`mainactivity.kt` 绑页面时会调上面封装，**覆盖 XML 的 `style`** → 改按钮颜色**XML 与 Kotlin 两边都要改**。查 `grep -n "applyDarkTheme\|applyFlatStyle" mainactivity.kt`。
-- 弹窗一律 `MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Material3_MaterialAlertDialog)`。Switch 不写死 `thumbTint/trackTint`。下拉框 `backgroundTint=colorPrimary` + `popupBackground=colorSurface`。SeekBar 必须显式配色。
-- **新增 id 流程**：⚠️ id 段**不保证 z 前缀都在末尾**（可能已有 `zSetup*` 占后位）。1) `grep 'type="id"' public.xml | tail -8` 确认真实末尾；2) 接末尾续编号；3) 名字**真排在最后一个已有 id 之后**（末尾是 `zSetup*` 就用 `zTone*`）；4) **字母序与编号同时递增**；5) 改完自检**五项**（id 数/编号连续/字母序无乱序/全表唯一/老 id 值未变）。改完 **`clean assembleDebug`**，**别重排整段**。
-- **overlay（splash/悬浮）必须是容器最后一个子 View**（FrameLayout 先加的在底层，被盖住且不报错）。
-- ⚠️ **启动画面：系统启动窗口与 Activity 首帧必须像素级一致**，否则交接必闪。用 `AppThemeStarting`（只覆盖 `windowBackground` → layer-list：底色 + 居中 `@mipmap/ic_main`）。两处对齐：**底色** + **图标**。再加**静止「延续层」**（rootFrame 最后子 View，不播动画）接力淡出；⚠️ 延续层**必须三处都调淡出**（渐显入口 / 已连接直进首页 / `onResume` 兜底），少一处永久盖死界面。图标显式放大 160dp。layer-list 的 `drawable` **不接受颜色字面量**。图片/虚化背景要在 `setContentView` 之前 `AppBackground.load+warmUp()`。`windowBackground` 整个生命周期生效。
-- ⚠️ **public.xml 的 id 段按 ASCII 字母序**：`zToneHexText` 的 `e` < `zToneHue` 的 `u`，HexText 排在 Hue 前。
-- **预览/画面区别写 `visibility="gone"`**（被渐显跳过 + 占位失衡），空画面显示黑底 + 状态文字。
-- **ScrollView 里不用 `0dp+weight`、不放 ListView**；`ScrollView.addView` 不能传自建 LayoutParams。
+## 五、Android 主题 / UI 硬规则（**细节全在 PITFALLS.md §D**）
+- AppTheme = `Theme.Material3.Dark.NoActionBar`；按钮底色**唯一色源 = `?attr/colorPrimary`（#A9C7FF）**，**不要用 `AppBackground.accent`**（accent 只做点击/选中反馈）。M3 下 `<Button>` = MaterialButton，改底色**只能用 `backgroundTintList`**；⚠️ **绝不「先 `backgroundTintList=TRANSPARENT` 再 `setBackground`」**。封装 `applyDarkTheme` / `applySolidStyle` / `applyFlatStyle`。
+- ⚠️ **按钮观感「以 Kotlin 为准」**：`mainactivity.kt` 绑页面时会调上面封装、**覆盖 XML 的 `style`** → 改按钮颜色 **XML 与 Kotlin 两边都要改**。
+- 弹窗一律 `MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Material3_MaterialAlertDialog)`；Switch 不写死 tint；下拉框 `backgroundTint=colorPrimary` + `popupBackground=colorSurface`；SeekBar 显式配色。
+- 🚨 **`public.xml` 新增 id**：只在 id 段**末尾**追加、用 `z` 前缀、续编号（表是严格 ASCII 字母序，`z*` 天然在最后，中间插要给后面上百个重编号）；改完自检（id 数/编号连续/字母序/唯一/老值未变）再 **`gradle clean assembleDebug`**。不登记 → 顶偏后面所有 id → 运行时 NPE；不 clean → `NoSuchFieldError`。**别重排整段**。详版 PITFALLS.md §D4。
+- ⚠️ **overlay（splash/悬浮）必须是容器最后一个子 View**（FrameLayout 先加的在下层，被盖住且不报错）。
+- ⚠️ **启动画面：系统启动窗口与 Activity 首帧必须像素级一致**（`AppThemeStarting` 只覆盖 `windowBackground` = 底色 + 居中 `@mipmap/ic_main`，图标显式放大 160dp）；再加静止「延续层」接力淡出，**三处都要调**（渐显入口 / 已连接直进首页 / `onResume` 兜底），少一处永久盖死界面。layer-list 的 `drawable` **不接受颜色字面量**。
+- **ScrollView 里不用 `0dp+weight`、不放 ListView**；`ScrollView.addView` 不能传自建 LayoutParams；预览/画面区别写 `visibility="gone"`。
 - 切页渐显 `collectStaggerItems()`：「块组件」整体算一项不下钻；收无文字 Button 和 EditText；根容器 `depth==0` 不入；`doOnPreDraw` 里置 alpha=0。
 - ⚠️ **`mainContainer.getChildAt(1)` 是 `pageContainer` 不是 tab 条**，隐藏/恢复顶栏用 `getChildAt(0)`。
 - 图标统一线性矢量 `ic_ph_*.xml`，布局不留 emoji。**`map.html` 有两份要同步**（`app/src/main/assets/` + `desktop/livemap/`）。
