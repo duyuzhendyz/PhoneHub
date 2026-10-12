@@ -4801,14 +4801,14 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         sb.append(if (TrackService.running) "● 记录中" else "○ 已停止").append('\n')
         sb.append("电脑   ").append(locationBaseEt?.text.toString().trim()).append('\n')
         sb.append("模式   ").append(
-            if (TrackService.mode == "move") "移动（2 秒/点）" else "静止（30 秒/点）"
+            if (TrackService.mode == "move") "移动（${TrackService.sampleLabel("move")}）"
+            else "静止（${TrackService.sampleLabel("still")}）"
         ).append('\n')
         if (TrackService.lastFixMs > 0) {
             sb.append("定位   ").append("%.6f, %.6f".format(TrackService.lastLat, TrackService.lastLng)).append('\n')
             sb.append("速度   ").append("%.2f m/s（%.1f km/h）".format(TrackService.lastSpeed, TrackService.lastSpeed * 3.6)).append('\n')
             sb.append("精度   ").append(
-                if (TrackService.lastAcc >= 0) "%.0f m".format(TrackService.lastAcc) +
-                        if (TrackService.lastAcc > TrackService.ACC_LOW_M) "（>100m，已标记）" else ""
+                if (TrackService.lastAcc >= 0) "%.0f m".format(TrackService.lastAcc)
                 else "未知"
             ).append('\n')
             sb.append("采样   ").append(fmt.format(java.util.Date(TrackService.lastFixMs))).append('\n')
@@ -4821,8 +4821,13 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         if (TrackService.lastPushMs > 0) sb.append("（").append(fmt.format(java.util.Date(TrackService.lastPushMs))).append("）")
         sb.append('\n')
         if (TrackService.droppedDrift > 0) sb.append("漂移   已丢弃 ").append(TrackService.droppedDrift).append(" 点\n")
+        if (TrackService.droppedLowAcc > 0) sb.append("低精度 已丢弃 ").append(TrackService.droppedLowAcc)
+            .append(" 点（精度 >").append(TrackService.ACC_LOW_M.toInt()).append("m）\n")
         if (TrackService.skippedNear > 0) sb.append("近距   已跳过 ").append(TrackService.skippedNear)
             .append(" 点（离上个点 ≤").append(TrackService.MIN_DIST_M.toInt()).append("m）\n")
+        // 验证系统级过滤是否生效：静止时"回调/帧"应接近 0（约 每 60 秒 1 帧）；
+        // 若数字一直涨得很快，说明该 ROM 把 minTime/minDistance 当 OR 处理，需要回调方案
+        if (TrackService.fixCount > 0) sb.append("回调   ").append(TrackService.fixCount).append(" 帧\n")
         TrackService.lastError?.let { sb.append("⚠ ").append(it) }
         locationStatusTv?.text = sb.toString()
     }
