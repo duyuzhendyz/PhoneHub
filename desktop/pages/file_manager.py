@@ -532,20 +532,75 @@ class FileManagerPage(QWidget):
         return items
 
     def _file_icon(self, name, is_dir):
-        """根据文件名返回文件类型图标"""
+        """根据文件名返回**本程序图标集**里的图标（`FluentIcon`）。
+
+        需求：原来这里是 emoji（📁📦🖼🎬…），跟本程序其它页面的 Fluent 图标风格
+        完全不是一套，彩色 emoji 在深浅两种主题下还会各脏一块，用户反馈"太难看，
+        不符合我这个程序的 UI 设计"。改成全部走 `FluentIcon`（与侧栏/按钮同源）。
+        """
         if is_dir:
-            return "\U0001F4C1 "  # 📁
+            return FIF.FOLDER
         ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
         icons = {
-            'apk': '\U0001F4E6 ', 'zip': '\U0001F4E6 ', 'rar': '\U0001F4E6 ', '7z': '\U0001F4E6 ',
-            'jpg': '\U0001F5BC ', 'jpeg': '\U0001F5BC ', 'png': '\U0001F5BC ', 'gif': '\U0001F5BC ', 'bmp': '\U0001F5BC ', 'webp': '\U0001F5BC ',
-            'mp4': '\U0001F3AC ', 'avi': '\U0001F3AC ', 'mkv': '\U0001F3AC ', 'mov': '\U0001F3AC ',
-            'mp3': '\U0001F3B5 ', 'wav': '\U0001F3B5 ', 'flac': '\U0001F3B5 ', 'aac': '\U0001F3B5 ', 'ogg': '\U0001F3B5 ',
-            'pdf': '\U0001F4C4 ', 'doc': '\U0001F4C4 ', 'docx': '\U0001F4C4 ', 'xls': '\U0001F4C4 ', 'xlsx': '\U0001F4C4 ',
-            'txt': '\U0001F4DD ', 'log': '\U0001F4DD ', 'md': '\U0001F4DD ',
-            'py': '\U0001F40D ', 'js': '\U0001F4DC ', 'java': '\U0001F4DC ', 'kt': '\U0001F4DC ',
+            # 安装包 / 压缩包
+            'apk': FIF.APPLICATION,
+            'zip': FIF.ZIP_FOLDER, 'rar': FIF.ZIP_FOLDER,
+            '7z': FIF.ZIP_FOLDER, 'tar': FIF.ZIP_FOLDER, 'gz': FIF.ZIP_FOLDER,
+            # 图片
+            'jpg': FIF.PHOTO, 'jpeg': FIF.PHOTO, 'png': FIF.PHOTO,
+            'gif': FIF.PHOTO, 'bmp': FIF.PHOTO, 'webp': FIF.PHOTO,
+            # 视频 / 音频
+            'mp4': FIF.VIDEO, 'avi': FIF.VIDEO, 'mkv': FIF.VIDEO, 'mov': FIF.VIDEO,
+            'mp3': FIF.MUSIC, 'wav': FIF.MUSIC, 'flac': FIF.MUSIC,
+            'aac': FIF.MUSIC, 'ogg': FIF.MUSIC,
+            # 文档
+            'pdf': FIF.DOCUMENT, 'doc': FIF.DOCUMENT, 'docx': FIF.DOCUMENT,
+            'xls': FIF.DOCUMENT, 'xlsx': FIF.DOCUMENT, 'ppt': FIF.DOCUMENT,
+            'pptx': FIF.DOCUMENT,
+            'txt': FIF.DOCUMENT, 'log': FIF.DOCUMENT, 'md': FIF.DOCUMENT,
+            # 代码
+            'py': FIF.CODE, 'js': FIF.CODE, 'java': FIF.CODE, 'kt': FIF.CODE,
+            'c': FIF.CODE, 'cpp': FIF.CODE, 'json': FIF.CODE, 'xml': FIF.CODE,
+            'html': FIF.CODE, 'css': FIF.CODE, 'sh': FIF.CODE,
         }
-        return icons.get(ext, '\U0001F4CE ')  # 📎 default
+        return icons.get(ext, FIF.DOCUMENT)
+
+    def _themed_file_icon(self, name, is_dir):
+        """把文件图标**按当前主题上色**后返回 QIcon。
+
+        ⚠️ 不能拿 `icon.icon()` 直接塞给 tree item。
+        `FluentIcon.X.icon()` 的颜色跟的是 qfluentwidgets 自己的主题，而本项目已经
+        不用它的主题管理（`qconfig.theme` 恒为 LIGHT）—— 实测**恒为纯黑 #000000**，
+        深色主题下黑图标压在深灰底上几乎看不见（用户报的「要兼容深色模式」）。
+        必须走 `ui.icons.themed()`：它按当前调色板的文字色重新着色。
+        """
+        from ui import icons as ui_icons
+        try:
+            return ui_icons.themed(self._file_icon(name, is_dir))
+        except Exception:
+            # 上色失败也不能让列表建不出来，退回原图标（至少浅色主题下是对的）
+            ic = self._file_icon(name, is_dir)
+            return ic.icon() if ic is not None else None
+
+    def refresh_theme(self):
+        """主题切换后重刷本页图标。
+
+        树里的图标是**按当时主题色画好的位图**，不像控件那样会自己重绘；
+        主题一变就得逐行重画，否则深色主题下会留着一批黑图标。
+        """
+        try:
+            self._retint_tree_icons(self.tree)
+        except Exception:
+            pass
+
+    def _retint_tree_icons(self, tree):
+        """遍历树里每一行，按 UserRole 里存的条目元信息重画图标。"""
+        for i in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(i)
+            meta = item.data(0, Qt.UserRole) or {}
+            ic = self._themed_file_icon(meta.get('name', ''), bool(meta.get('is_dir', False)))
+            if ic is not None:
+                item.setIcon(0, ic)
 
     def _populate_from_ls(self, output):
         """解析 adb ls -la 输出并填充列表"""
@@ -558,11 +613,14 @@ class FileManagerPage(QWidget):
             self._show_placeholder("空目录")
             return
         for it in items:
-            icon = self._file_icon(it['name'], it['is_dir'])
             name = it['name'] + ("/" if it['is_dir'] else "")
-            display = [icon + name, it['size'], it['perms'], it['date']]
+            display = [name, it['size'], it['perms'], it['date']]
             tree_item = QTreeWidgetItem(display)
             tree_item.setData(0, Qt.UserRole, it)
+            # 图标走 Qt 的 icon 通道，并**按当前主题上色**（不做的话深色下是黑图标）
+            ic = self._themed_file_icon(it['name'], it['is_dir'])
+            if ic is not None:
+                tree_item.setIcon(0, ic)
             self.tree.addTopLevelItem(tree_item)
 
     def _populate_from_json(self, resp_path, files, need_perm=False):
@@ -591,8 +649,7 @@ class FileManagerPage(QWidget):
         for f in files:
             name = f.get('name', '')
             is_dir = f.get('is_dir', False)
-            icon = self._file_icon(name, is_dir)
-            display_name = icon + name + ("/" if is_dir else "")
+            display_name = name + ("/" if is_dir else "")
             size = f"{f.get('size', 0)}" if not is_dir else "-"
             try:
                 date_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(f.get('modified', 0) / 1000))
@@ -601,6 +658,10 @@ class FileManagerPage(QWidget):
             display = [display_name, size, "d" if is_dir else "-", date_str]
             tree_item = QTreeWidgetItem(display)
             tree_item.setData(0, Qt.UserRole, f)
+            # 与 _populate_from_ls 一致：图标走 Qt 的 icon 通道并按主题上色
+            ic = self._themed_file_icon(name, is_dir)
+            if ic is not None:
+                tree_item.setIcon(0, ic)
             self.tree.addTopLevelItem(tree_item)
 
     def _grant_storage_permission(self):

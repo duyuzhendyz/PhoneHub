@@ -20,19 +20,22 @@
             android:orientation="vertical"
             android:visibility="gone">
 
-            <!-- M3 顶栏：菜单键 + 标题 + 状态 -->
+            <!-- M3 顶栏：菜单键 + 标题 + 状态。
+                 用户 2026-10-12：「把顶部栏和底部栏缩小一些」——
+                 高度 64→52dp、菜单键 48→40dp、标题 22→18sp、状态 13→12sp。
+                 顶栏是常驻元素，压掉 12dp 能多让出一行内容的高度。 -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="64dp"
+                android:layout_height="52dp"
                 android:background="?attr/colorSurface"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingHorizontal="8dp">
+                android:paddingHorizontal="6dp">
 
                 <ImageButton
                     android:id="@+id/menuButton"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
                     android:background="?attr/selectableItemBackgroundBorderless"
                     android:contentDescription="打开菜单"
                     android:src="@drawable/ic_menu" />
@@ -42,29 +45,32 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:paddingStart="8dp"
+                    android:paddingStart="6dp"
                     android:text="PhoneHub"
                     android:textColor="?attr/colorOnSurface"
-                    android:textSize="22sp"
+                    android:textSize="18sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/statusText"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:paddingEnd="12dp"
+                    android:paddingEnd="10dp"
                     android:text="未连接"
                     android:textColor="?attr/colorError"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
             </LinearLayout>
 
             <!-- SwipeFrameLayout：在首页/设置之间支持左右滑动切换（见 SwipeFrameLayout.kt）。
-                 其余情况 swipeEnabled = false，行为与普通 FrameLayout 完全一致。 -->
+                 其余情况 swipeEnabled = false，行为与普通 FrameLayout 完全一致。
+                 ⚠️ 必须有**不透明**背景：转场时旧页会位移/淡出，若容器透明就会透出
+                 上一次转场还没摘干净的缓存页（曾透出推送页 WebView，看着像「背景出现一个网页」）。 -->
             <com.phonehub.SwipeFrameLayout
                 android:id="@+id/pageContainer"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
-                android:layout_weight="1" />
+                android:layout_weight="1"
+                android:background="?android:attr/colorBackground" />
 
             <!-- 底部导航栏：选中项展开标签，半透明背景块滑到选中位置，其余仅图标 -->
             <FrameLayout
@@ -77,12 +83,15 @@
                 <!-- M3 的 active indicator：横向胶囊，居中于图标行。
                      位置由 selectBottomItem() 的 x/y 决定；gravity 用 center_vertical，
                      避免像原来那样贴死在栏底。
+                     ⚠️ 尺寸必须与 selectBottomItem() 里的 dp(56)/dp(28) **保持一致** ——
+                        那段代码会重设 layoutParams，这里只是首帧的样子。
+                     用户 2026-10-12 要求缩小：64x32 → 56x28。
                      千万不要 elevation：FrameLayout 里带 elevation 的子 View 会被抬到
                      同层没有 elevation 的兄弟之上，于是胶囊盖住图标 —— 就是「焦点盖住图标」。 -->
                 <View
                     android:id="@+id/bottomIndicator"
-                    android:layout_width="64dp"
-                    android:layout_height="32dp"
+                    android:layout_width="56dp"
+                    android:layout_height="28dp"
                     android:layout_gravity="start|center_vertical" />
 
                 <LinearLayout
@@ -90,8 +99,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="horizontal"
-                    android:paddingTop="6dp"
-                    android:paddingBottom="6dp" />
+                    android:paddingTop="2dp"
+                    android:paddingBottom="2dp" />
             </FrameLayout>
         </LinearLayout>
 
@@ -216,7 +225,7 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:gravity="center"
+                    android:gravity="center_horizontal"
                     android:orientation="vertical"
                     android:paddingStart="28dp"
                     android:paddingTop="18dp"
@@ -337,7 +346,7 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:gravity="center"
+                    android:gravity="center_horizontal"
                     android:orientation="vertical"
                     android:paddingStart="28dp"
                     android:paddingTop="18dp"

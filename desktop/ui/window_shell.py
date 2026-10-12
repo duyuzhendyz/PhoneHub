@@ -27,6 +27,14 @@ class NavButton(QPushButton):
         self.setCheckable(True)
         self.setAutoExclusive(False)
         self.setCursor(Qt.PointingHandCursor)
+        # 需求：左侧选择时不要出现「虚线围成的框」。
+        # 那是 Qt 在有键盘焦点时自绘的 focus rect —— 鼠标点一下就留下，看着像选中样式坏了。
+        # 根因是按钮拿到了焦点。这里直接不让它抢焦点（NoFocus）：鼠标点击不再留框。
+        # ⚠️ 仍保留 StrongFocus 之外的可访问性：侧栏用鼠标/触摸操作，键盘用户走 Tab 到
+        #    内容区控件，导航项本身不需要单独的 Tab 停留点。
+        # 与 palette.py 里 `QPushButton#navItem:focus` 那条是双保险（QSS 在某些
+        # Windows 主题下盖不住自绘的 focus rect）。
+        self.setFocusPolicy(Qt.NoFocus)
         if icon is not None:
             from . import icons
             icons.register(self, icon)      # 按主题上色 + 登记（切主题自动重刷）

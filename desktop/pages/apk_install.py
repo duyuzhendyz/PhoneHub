@@ -276,6 +276,9 @@ class ApkInstallPage(QWidget):
         if expected_id is not None and expected_id != file_id:
             return
         file_name = os.path.basename(pending)
+        # 需求：传送成功后要**先显示「开始安装」**，再让手机端去装。
+        # 先把状态推到界面（用户能立刻看到这一步），再发指令。
+        self.install_progress.emit(100, f"开始安装: {file_name}")
         try:
             # 使用常量统一远程安装目录
             self.manager.send_action("install_apk", {"path": APK_REMOTE_DIR + file_name})
@@ -283,7 +286,7 @@ class ApkInstallPage(QWidget):
             pass
         self._pending_apk_path = None
         self._pending_apk_file_id = None
-        self.install_done.emit(True, f"APK 已传输到手机: {file_name}\n手机端将自动安装。")
+        self.install_done.emit(True, f"开始安装: {file_name}\n手机端已拉起系统安装器，请在手机上确认。")
 
     @pyqtSlot(int, str)
     def _on_progress(self, percent, message):

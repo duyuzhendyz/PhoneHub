@@ -101,6 +101,9 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
 
     // ---------------- 视图 ----------------
 
+    private lateinit var titleText: TextView
+    private lateinit var countText: TextView
+
     private val contentColumn = LinearLayout(host).apply {
         orientation = LinearLayout.VERTICAL
     }
@@ -119,14 +122,18 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
         setImageResource(R.drawable.ic_ph_search)
         scaleType = ImageView.ScaleType.FIT_CENTER
         setColorFilter(onSurfaceVariant())
+        background = circleSurface()
         foreground = selectableBorderless()
+        setPadding(dp(10), dp(10), dp(10), dp(10))
         contentDescription = "搜索"
     }
 
     private val btnViewToggle = ImageView(host).apply {
         scaleType = ImageView.ScaleType.FIT_CENTER
         setColorFilter(onSurfaceVariant())
+        background = circleSurface()
         foreground = selectableBorderless()
+        setPadding(dp(10), dp(10), dp(10), dp(10))
         contentDescription = "切换视图"
     }
 
@@ -170,6 +177,8 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
             shape = GradientDrawable.OVAL
             setColor(AppBackground.accent)
         }
+        // FAB 之前没有触摸反馈，按下去「像没反应」。加无边界水波纹。
+        foreground = selectableBorderless()
         elevation = dp(6).toFloat()
         contentDescription = "添加应用"
     }
@@ -177,15 +186,35 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
     init {
         setBackgroundColor(resolveAttrColor(android.R.attr.colorBackground))
 
-        // ---- 内容区右上角：[搜索] [视图切换] ----
+        // ---- 内容区顶部：左标题+数量，右 [搜索] [视图切换] ----
+        // 之前只有右上角两个裸图标按钮，页面没有标题、也没有数量反馈，
+        // 整页看起来「没头」。加一行 M3 风格的大标题，信息层级才立得住。
+        titleText = TextView(host).apply {
+            text = "工具箱"
+            textSize = 22f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(onSurface())
+        }
+        countText = TextView(host).apply {
+            textSize = 12.5f
+            setTextColor(onSurfaceVariant())
+        }
+        val titleColumn = LinearLayout(host).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(titleText)
+            addView(countText, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) })
+        }
         val topRow = LinearLayout(host).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(2))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(14), dp(16), dp(6))
+            addView(titleColumn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(btnSearch, LinearLayout.LayoutParams(dp(40), dp(40)))
             addView(
                 btnViewToggle,
-                LinearLayout.LayoutParams(dp(40), dp(40)).apply { leftMargin = dp(6) }
+                LinearLayout.LayoutParams(dp(40), dp(40)).apply { leftMargin = dp(8) }
             )
         }
 
@@ -272,6 +301,11 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
         contentColumn.removeAllViews()
 
         val shown = visibleApps()
+        // 标题下的数量行：全部/过滤后的个数一眼可见（原来这页没有任何数量反馈）
+        countText.text = when {
+            query.isNotEmpty() -> "匹配 ${shown.size} 个应用"
+            else -> "${shown.size} 个应用"
+        }
         if (shown.isEmpty()) {
             contentColumn.addView(emptyView())
             return
@@ -307,15 +341,19 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
     private fun renderGrid(apps: List<ToolboxApp>) {
         val grid = GridLayout(host).apply {
             columnCount = 3
-            setPadding(dp(8), dp(8), dp(8), dp(80))
+            setPadding(dp(12), dp(6), dp(12), dp(80))
         }
         apps.forEach { app ->
+            // 每格一张圆角卡片：之前是裸单元格（无底色无反馈），看着「糊成一片」。
+            // 卡片底 = surfaceContainerHigh，水波纹盖在卡片上，按下去有明确响应。
             val cell = LinearLayout(host).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
+                gravity = Gravity.CENTER
                 isClickable = true
                 isLongClickable = true
-                setPadding(dp(4), dp(12), dp(4), dp(12))
+                background = roundedSurface(16)
+                foreground = selectableBorderless()
+                setPadding(dp(8), dp(18), dp(8), dp(16))
                 if (!app.enabled) alpha = 0.38f
                 addView(
                     iconView(app, dp(52)),
@@ -328,7 +366,7 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     gravity = Gravity.CENTER
                     setTextColor(onSurface())
-                    setPadding(0, dp(8), 0, 0)
+                    setPadding(0, dp(10), 0, 0)
                 })
             }
             cell.setOnClickListener { if (app.enabled) openApp(app) else toastDisabled() }
@@ -338,7 +376,7 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
                 GridLayout.LayoutParams().apply {
                     width = 0
                     columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                    setMargins(dp(4), dp(4), dp(4), dp(4))
                 }
             )
         }
@@ -349,7 +387,7 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
     private fun renderList(apps: List<ToolboxApp>) {
         val column = LinearLayout(host).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(6), dp(12), dp(80))
+            setPadding(dp(14), dp(6), dp(14), dp(80))
         }
         apps.forEach { app ->
             val row = LinearLayout(host).apply {
@@ -357,8 +395,9 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
                 gravity = Gravity.CENTER_VERTICAL
                 isClickable = true
                 isLongClickable = true
-                background = roundedSurface(12)
-                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = roundedSurface(14)
+                foreground = selectableBorderless()
+                setPadding(dp(14), dp(13), dp(14), dp(13))
                 if (!app.enabled) alpha = 0.38f
                 addView(iconView(app, dp(44)), LinearLayout.LayoutParams(dp(44), dp(44)))
                 val texts = LinearLayout(host).apply {
@@ -715,6 +754,12 @@ class ToolboxPage(private val host: AppCompatActivity) : FrameLayout(host) {
     private fun roundedSurface(radiusDp: Int): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(radiusDp).toFloat()
+        setColor(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
+    }
+
+    /** 圆形底（搜索/视图切换按钮用）：与 roundedSurface 同色，圆角 = 半径。 */
+    private fun circleSurface(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
         setColor(resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
     }
 

@@ -75,6 +75,13 @@ desktop/output/
 cs_apps/**/output/
 cs_apps/**/decompiled/
 cs_apps/**/__pycache__/
+# ⚠️ cs_apps 各测试工程自己的 Gradle 构建产物与缓存，必须忽略：
+#    `cs_apps/VirtualDisplay` 光 build/ + .gradle/ 就有 ~30MB
+#    （classes.dex、app-debug.apk、executionHistory.bin…）。
+#    直接 `git add cs_apps` 会把它们整包推进仓库
+#    （历史上曾因大文件被 GitHub 拒收，报 GH001）。
+cs_apps/**/build/
+cs_apps/**/.gradle/
 cs_apps/**/*.pcm
 cs_apps/**/*.wav
 cs_apps/**/*.mp3

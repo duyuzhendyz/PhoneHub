@@ -555,6 +555,8 @@ class AppManagerPage(QWidget):
 
     @pyqtSlot(int, str)
     def _on_progress(self, percent, message):
+        # 一旦开始新的操作就把进度条重新显示出来（上一次成功后是隐藏的）
+        self.progress_bar.setVisible(True)
         self.progress_bar.setValue(percent)
         self.status_label.setText(message)
 
@@ -563,6 +565,10 @@ class AppManagerPage(QWidget):
         self.progress_bar.setValue(100 if success else self.progress_bar.value())
         self.status_label.setText(message)
         if success:
+            # 需求：操作成功加载完之后把进度条收起来 —— 它已经满格 100%，
+            # 留在界面上只是一条没意义的横条，还占着一行高度。
+            # 失败时保留进度条，方便看卡在哪一步。
+            self.progress_bar.setVisible(False)
             # 加载应用列表成功时更新同步时间标签
             if "加载完成" in message:
                 self.sync_time_label.setText(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))

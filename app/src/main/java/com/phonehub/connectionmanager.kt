@@ -3807,26 +3807,24 @@ object ConnectionManager {
         }
     }
 
+    /**
+     * 安装已传完的 APK。
+     *
+     * 需求：**「扔给系统安装器」** —— 主体走系统安装器（`ACTION_VIEW`），
+     * 不再拿 `pm install` 去静默装。
+     *
+     * 为什么改（原来先试 pm 静默、失败才回退）：
+     *   · `pm install` 要 root 或 shell 权限，普通手机上基本必然失败，
+     *     白等一次 `waitFor()`（阻塞在 IO 线程上）才回退，用户感觉"点了半天没反应"；
+     *   · 更要紧的是**静默安装绕过用户的知情与确认**，装了什么、要什么权限用户都看不到。
+     *     交给系统安装器才有正常的权限列表和「安装」确认。
+     * 所以顺序反过来：先系统安装器；只有在**确实装不了**（没有安装器 Activity）时，
+     * 才退回去试一次 pm 静默装，尽量别让这一步彻底没结果。
+     */
     private fun doInstallApk(file: java.io.File) {
         val ctx = context ?: return
-        try {
-            // 先尝试 ADB 静默安装
-            if (isAdbAvailable()) {
-                val result = Runtime.getRuntime().exec(arrayOf("sh", "-c", "pm install -r -t ${file.absolutePath}")).waitFor()
-                if (result == 0) {
-                    Log.i(TAG, "APK installed via pm: ${file.name}")
-                    mainHandler.post {
-                        android.widget.Toast.makeText(ctx, "已安装: ${file.name}", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                    return
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "pm install failed, fallback to intent", e)
-        }
-        // 回退到 Intent 安装（需要用户确认一次）
         mainHandler.post {
-            try {
+            val handedOff = try {
                 val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     ctx, "${ctx.packageName}.fileprovider", file
@@ -3835,8 +3833,49 @@ object ConnectionManager {
                 intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                 ctx.startActivity(intent)
+                Log.i(TAG, "APK handed to system installer: ${file.name}")
+                android.widget.Toast.makeText(
+                    ctx, "开始安装: ${file.name}\n请在系统安装器中确认", android.widget.Toast.LENGTH_LONG
+                ).show()
+                true
             } catch (e: Exception) {
-                Log.e(TAG, "APK install intent failed", e)
+                // 没有可处理 apk 的 Activity（精简系统 / 厂商裁剪）才会走到这里
+                Log.e(TAG, "system installer unavailable, falling back to pm install", e)
+                false
+            }
+            if (!handedOff) installApkViaPm(ctx, file)
+        }
+    }
+
+    /** 兜底：系统安装器起不来时，尽量用 pm 静默装一次（多数机器会失败，仅作最后手段）。 */
+    private fun installApkViaPm(ctx: android.content.Context, file: java.io.File) {
+        scope.launch {
+            try {
+                if (!isAdbAvailable()) {
+                    android.widget.Toast.makeText(
+                        ctx, "无法拉起系统安装器，请手动安装: ${file.name}",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+                val result = Runtime.getRuntime()
+                    .exec(arrayOf("sh", "-c", "pm install -r -t ${file.absolutePath}")).waitFor()
+                mainHandler.post {
+                    if (result == 0) {
+                        android.widget.Toast.makeText(ctx, "已安装: ${file.name}", android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        android.widget.Toast.makeText(
+                            ctx, "安装失败，请手动安装: ${file.name}", android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "pm install fallback failed", e)
+                mainHandler.post {
+                    android.widget.Toast.makeText(
+                        ctx, "安装失败，请手动安装: ${file.name}", android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }

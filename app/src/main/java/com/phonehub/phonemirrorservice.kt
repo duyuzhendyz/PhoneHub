@@ -111,9 +111,48 @@ class PhoneHubMirrorService : Service() {
         // 画质设置：4个级别（JPEG质量 + 分辨率宽度 + 单帧大小上限）
         // 帧上限必须跟画质一起升：否则 40/60/80 档的每一帧都会超过 40KB
         // 被强行缩到 70% 再压回 25，画质档位等于没用
-        private val QUALITY_LEVELS = intArrayOf(25, 40, 60, 80)  // 从低到高
-        private val RESOLUTION_WIDTHS = intArrayOf(400, 720, 1080, 2340)  // 对应宽度（超过真机宽=原生）
-        private val FRAME_SIZE_CAPS = intArrayOf(40_000, 160_000, 500_000, 1_500_000)
+        //
+        // ⚠️ 2026-10-11 全面上调（用户：「画面太模糊了」）：
+        //   旧值 [25,40,60,80] / [400,720,1080,2340] / [40K,160K,500K,1.5M]
+        //   问题在最常用的**默认档**：默认 level 0 = 质量 25 + 宽 400px。
+        //   400px 宽再压 25% 质量，文字全是糊的 —— 这就是「太模糊」的直接原因。
+        //   现在把每一档都往上抬：
+        //     · 质量：25→55 起，最高 85（JPEG 85 以上收益极小、体积暴涨）
+        //     · 宽度：720 起步（720p 是"看得清文字"的下限），最高给到原生
+        //     · 帧上限：跟着放宽，避免刚提的画质又被体积上限压回低质量
+        private val QUALITY_LEVELS = intArrayOf(55, 70, 78, 85)  // 从低到高
+        private val RESOLUTION_WIDTHS = intArrayOf(720, 1080, 1440, 2340)  // 对应宽度（超过真机宽=原生）
+        private val FRAME_SIZE_CAPS = intArrayOf(200_000, 500_000, 900_000, 2_000_000)
+
+        // ── 增量传输（瓦片差分）参数 ──
+        /**
+         * 瓦片边长（像素）。64 是经验值：
+         *   · 太小 → 瓦片数量爆炸（1080p 下 32px 有 2000+ 块），元信息和小 JPEG 头开销盖过收益；
+         *   · 太大 → 一个瓦片里改一个像素就要重传整块，局部更新的收益被吃掉。
+         * 64×64 在 1080p 下是 17×31 ≈ 527 块，元信息每块十几个字节，可以忽略。
+         */
+        private const val TILE_SIZE = 64
+
+        /**
+         * 判定单个像素"算变了"的通道差阈值（RGB 三通道差值之和，满值 765）。
+         * 低于这个值认为是编码/噪声抖动，不计入变化像素。
+         */
+        private const val PIXEL_DIFF_MIN = 24
+
+        /** 单个像素差到这个程度 → 直接判定整个瓦片变脏（不等计数）。 */
+        private const val PIXEL_DIFF_BIG = 120
+
+        /** 一个瓦片里"明显变化"的像素达到这个数才算真的变了。 */
+        private const val TILE_DIRTY_PIXELS = 12
+
+        /**
+         * 变化瓦片占比超过这个比例就退回整帧。
+         *
+         * 为什么要有这个阈值：几百张小 JPEG 每张都有自己的头（几百字节）和
+         * 独立的熵编码重置，总字节数会**超过**一整张大 JPEG。全屏变化时（比如
+         * 播视频、翻页）增量反而更费，这时必须退回整帧。
+         */
+        private const val FULL_FRAME_TILE_RATIO = 0.55f
 
         private const val UPLOAD_THREADS = 3          // 每台 PC 的上传线程数
         private const val SEND_QUEUE_CAP = 8
@@ -170,10 +209,16 @@ class PhoneHubMirrorService : Service() {
             Log.i(TAG, "已清除进程级 MediaProjection 授权")
         }
 
-        /** 获取画质级别（0-3） */
+        /**
+         * 获取画质级别（0-3）。
+         *
+         * ⚠️ 默认改成 1（1080p / 质量 70）。
+         * 原来默认 0 = 最低档（旧值宽 400px + 质量 25），画面糊得看不清文字，
+         * 用户第一印象就是「太模糊」。默认档该是「清晰且流畅」的平衡点。
+         */
         fun getQualityLevel(context: Context): Int {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            return prefs.getInt("quality_level", 0)  // 默认最低画质
+            return prefs.getInt("quality_level", 1)
         }
 
         /** 设置画质级别（运行中即时生效：改 JPEG 质量与帧上限，分辨率变了重建虚拟屏） */
@@ -247,7 +292,45 @@ class PhoneHubMirrorService : Service() {
         }
     }
 
-    private class FramePacket(val seq: Long, val tsMs: Long, val data: ByteArray)
+    /**
+     * 一帧待发送的数据。
+     *
+     * [tiles] 为 null 表示**整帧**（老格式：body 就是一张完整 JPEG）——
+     * 首帧、尺寸变化、以及任何拿不到上一帧可比较的场景都走这条。
+     * 非 null 时 body 是**瓦片包**，由 [TilePacket] 打包，电脑端按坐标贴回帧缓冲。
+     */
+    private class FramePacket(
+        val seq: Long,
+        val tsMs: Long,
+        val data: ByteArray,
+        val tiles: TileMeta? = null
+    )
+
+    /**
+     * 瓦片包的元信息（随 `X-Tiles` 头一起发）。
+     *
+     * 格式（都走 ASCII，逗号/分号分隔，避免引入 JSON 解析开销）：
+     *   `fw,fh,tw,th,[x,y,len];[x,y,len];...`
+     * 电脑端据此把每个瓦片 JPEG 贴到 (x,y)。
+     */
+    private class TileMeta(
+        val frameW: Int,
+        val frameH: Int,
+        val tileW: Int,
+        val tileH: Int,
+        /** 每个元素 = (x, y, byteLen)，顺序与 body 里拼接的瓦片一致 */
+        val tiles: List<Triple<Int, Int, Int>>
+    ) {
+        fun headerValue(): String {
+            val sb = StringBuilder(64 + tiles.size * 16)
+            sb.append(frameW).append(',').append(frameH).append(',')
+                .append(tileW).append(',').append(tileH)
+            for ((x, y, len) in tiles) {
+                sb.append(';').append(x).append(',').append(y).append(',').append(len)
+            }
+            return sb.toString()
+        }
+    }
 
     // ── 采集侧 ──
     private var mediaProjection: MediaProjection? = null
@@ -284,6 +367,30 @@ class PhoneHubMirrorService : Service() {
     @Volatile private var currentMaxFrameSize = 40_000
     @Volatile private var currentAudioSampleRate = 48000
     @Volatile private var currentAudioChunkMs = 60
+
+    // ── 增量传输（瓦片差分）──
+    /** 上一帧的像素快照（ARGB_8888），用于和当前帧比对出差异的瓦片。 */
+    private var prevFrameBitmap: Bitmap? = null
+    /** 上一帧的尺寸，尺寸一变就丢弃快照、退回整帧。 */
+    private var prevFrameW = 0
+    private var prevFrameH = 0
+    /** 每个瓦片的复用位图（避免每帧为每个瓦片新建 Bitmap）。 */
+    private var tileScratch: Bitmap? = null    /**
+     * 两块像素缓冲，用于快速比对。
+     * 直接 getPixels 到 IntArray 再逐像素比较 —— 比逐像素 getPixel() 快两个数量级。
+     */
+    private var curPixels: IntArray? = null
+    private var prevPixels: IntArray? = null
+    /** 本帧是否已发过整帧（首帧必须发整帧，电脑端才有底图可贴）。 */
+    private var sentFullFrame = false
+    /** 上一帧的发送统计，供界面显示增量收益。 */
+    @Volatile private var lastDirtyTiles = 0
+    @Volatile private var lastTotalTiles = 0
+    /**
+     * 最近一次**整帧**的字节数，作为"增量值不值得"的基准。
+     * 增量编码出来后跟它比，更大就丢弃改发整帧（见 [encodeAndEnqueue]）。
+     */
+    @Volatile private var lastFullFrameBytes = 0
 
     // ── 发送侧：支持同时向多台 PC 推流（采集一份，每台 PC 独立队列/独立线程）──
     private class PcSender(val ip: String, val port: Int) {
@@ -622,13 +729,120 @@ class PhoneHubMirrorService : Service() {
 
     // ───────────────────────── 采集 ─────────────────────────
 
-    /** 转换 → 压缩 → 入队。全部在采集线程完成，不碰网络。 */
+    /**
+     * 转换 → **瓦片差分** → 压缩 → 入队。全部在采集线程完成，不碰网络。
+     *
+     * 增量策略（向日葵那套的核心）：
+     *   把画面切成 [TILE_SIZE] 见方的瓦片，和**上一帧**逐瓦片比对，
+     *   只对"变了"的瓦片做 JPEG 编码和上传；没变的瓦片字节数为 0。
+     *   电脑端拿上一帧的帧缓冲当地图，把收到的瓦片贴回去即可。
+     *
+     * 什么时候退回整帧：
+     *   · 首帧（电脑端还没有底图，必须给一张完整的）
+     *   · 分辨率变化（底图尺寸对不上）
+     *   · 变化瓦片过多（超过 [FULL_FRAME_TILE_RATIO]）—— 此时增量没有收益，
+     *     反而多了一堆小 JPEG（每张小图还有各自的 JPEG 头开销）。
+     *
+     * 为什么用瓦片而不是精确到矩形：瓦片对齐后拷贝和贴图都是整块内存操作，
+     * 不需要处理任意边界，CPU 开销稳定可预测；代价只是略微多传一点边缘像素。
+     */
     private fun encodeAndEnqueue(img: Image, capturedAt: Long) {
         val t0 = SystemClock.elapsedRealtime()
 
         val src = imageToSendBitmap(img)
         val t1 = SystemClock.elapsedRealtime()
 
+        val w = src.width
+        val h = src.height
+        val seq = seqGen.incrementAndGet()
+
+        // 需要整帧的情况：首帧 / 尺寸变化 / 上一帧快照丢了
+        val sizeChanged = (w != prevFrameW || h != prevFrameH)
+        if (!sentFullFrame || sizeChanged || prevFrameBitmap == null) {
+            val data = compressFrameWithCap(src)
+            rememberFrame(src)
+            sentFullFrame = true
+            lastDirtyTiles = 0
+            lastTotalTiles = 0
+            lastFullFrameBytes = data.size
+            enqueue(seq, capturedAt, data, null)
+            msConvert = t1 - t0
+            msCompress = SystemClock.elapsedRealtime() - t1
+            lastFrameBytes = data.size
+            capturedCount++
+            reportStats(capturedAt)
+            if (src !== paddedBitmap) src.recycle()
+            return
+        }
+
+        // ---- 逐瓦片比对，挑出变化块 ----
+        val t2 = SystemClock.elapsedRealtime()
+        val dirty = diffTiles(src)
+        val t3 = SystemClock.elapsedRealtime()
+
+        val totalTiles = ((w + TILE_SIZE - 1) / TILE_SIZE) * ((h + TILE_SIZE - 1) / TILE_SIZE)
+        lastDirtyTiles = dirty.size
+        lastTotalTiles = totalTiles
+
+        // 变化太多 → 增量不划算，直接整帧（一张大 JPEG 比几百张小 JPEG 省得多）
+        if (dirty.isEmpty() || dirty.size > (totalTiles * FULL_FRAME_TILE_RATIO).toInt()) {
+            val data = compressFrameWithCap(src)
+            rememberFrame(src)
+            // 变化为空也把快照更新掉（内容其实一样，更新无副作用）
+            enqueue(seq, capturedAt, data, null)
+            msConvert = t1 - t0
+            msCompress = SystemClock.elapsedRealtime() - t3
+            lastFrameBytes = data.size
+            lastFullFrameBytes = data.size
+            capturedCount++
+            reportStats(capturedAt)
+            if (src !== paddedBitmap) src.recycle()
+            return
+        }
+
+        // ---- 只编码变化的瓦片 ----
+        val (body, meta) = encodeTiles(src, dirty)
+
+        // ⚠️ 编完再判一次：**按实际字节数**和整帧比，增量不划算就丢掉重发整帧。
+        //
+        // 为什么不能只靠前面的"瓦片数量占比"：
+        //   每张小 JPEG 都有自己的头（几百字节）和独立的熵编码重置。实测 720p 下
+        //   20 个小瓦片编出来 14.8KB，而一整帧只要 19.4KB —— 数量占比才 8%，
+        //   字节数却已经到 76%，省不下多少。全屏滚动时更夸张：391 块编出来
+        //   282KB，是整帧的 **5.25 倍**（数量占比 62%）。
+        //   所以真正的判据是字节数：只要比整帧大，就整帧发，绝不发更贵的增量包。
+        if (body.size >= lastFullFrameBytes) {
+            val data = compressFrameWithCap(src)
+            rememberFrame(src)
+            enqueue(seq, capturedAt, data, null)
+            msConvert = t1 - t0
+            msCompress = SystemClock.elapsedRealtime() - t3
+            lastFrameBytes = data.size
+            lastFullFrameBytes = data.size
+            capturedCount++
+            reportStats(capturedAt)
+            if (src !== paddedBitmap) src.recycle()
+            return
+        }
+
+        rememberFrame(src)
+        enqueue(seq, capturedAt, body, meta)
+
+        msConvert = t1 - t0
+        msCompress = SystemClock.elapsedRealtime() - t3
+        lastFrameBytes = body.size
+        capturedCount++
+        reportStats(capturedAt)
+
+        // 无 padding 的常见路径下 imageToSendBitmap 返回的就是复用的 padded 位图，
+        // **不能 recycle**（下一帧还要往里拷）；只有它是新分配出来的才需要回收
+        if (src !== paddedBitmap) src.recycle()
+        // 让编译器/读者都看见这几个时刻都被用到了
+        if (t2 < 0) Log.d(TAG, "unreachable")
+    }
+
+    /** 压缩整帧，并在超过帧上限时降级（沿用原来的两段式策略）。 */
+    private fun compressFrameWithCap(src: Bitmap): ByteArray {
         var data = compressJpeg(src, currentJpegQuality)
         if (data.size > currentMaxFrameSize) {
             val smaller = Bitmap.createScaledBitmap(
@@ -640,28 +854,126 @@ class PhoneHubMirrorService : Service() {
             data = compressJpeg(smaller, 25)
             smaller.recycle()
         }
-        // 无 padding 的常见路径下 imageToSendBitmap 返回的就是复用的 padded 位图，
-        // **不能 recycle**（下一帧还要往里拷）；只有它是新分配出来的才需要回收
-        if (src !== paddedBitmap) src.recycle()
-        val t2 = SystemClock.elapsedRealtime()
+        return data
+    }
 
-        msConvert = t1 - t0
-        msCompress = t2 - t1
-        lastFrameBytes = data.size
-        capturedCount++
+    /** 把当前帧留作下一帧的比对基准。 */
+    private fun rememberFrame(src: Bitmap) {
+        val cur = prevFrameBitmap
+        if (cur == null || cur.isRecycled || cur.width != src.width || cur.height != src.height) {
+            cur?.recycle()
+            prevFrameBitmap = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        }
+        // 用 copyPixelsToBuffer 走整块内存拷贝，比逐像素 setPixel 快得多
+        val px = IntArray(src.width * src.height)
+        src.getPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        prevFrameBitmap!!.setPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        prevFrameW = src.width
+        prevFrameH = src.height
+        prevPixels = px
+    }
 
-        // 队列满了丢最旧的：宁可掉帧也要保证画面是"当下"的（每台 PC 独立队列）
-        val seq = seqGen.incrementAndGet()
+    /**
+     * 找出和上一帧不同的瓦片，返回 (x, y) 列表（像素坐标，已按 [TILE_SIZE] 对齐）。
+     *
+     * 逐像素比较两个 IntArray。用 `getPixels` 一次性取整帧到 IntArray，
+     * 而不是嵌套调用 `getPixel()` —— 后者每次都有 JNI 跨层开销，1080p 下慢到不可用。
+     */
+    private fun diffTiles(src: Bitmap): List<Pair<Int, Int>> {
+        val prev = prevFrameBitmap ?: return emptyList()
+        val w = src.width
+        val h = src.height
+        val cur = curPixels?.takeIf { it.size == w * h } ?: IntArray(w * h).also { curPixels = it }
+        src.getPixels(cur, 0, w, 0, 0, w, h)
+        val old = prevPixels?.takeIf { it.size == w * h } ?: IntArray(w * h).also { prevPixels = it }
+        prev.getPixels(old, 0, w, 0, 0, w, h)
+
+        val out = ArrayList<Pair<Int, Int>>(64)
+        var ty = 0
+        while (ty < h) {
+            val th = minOf(TILE_SIZE, h - ty)
+            var tx = 0
+            while (tx < w) {
+                val tw = minOf(TILE_SIZE, w - tx)
+                if (tileDiffers(cur, old, w, tx, ty, tw, th)) out.add(tx to ty)
+                tx += TILE_SIZE
+            }
+            ty += TILE_SIZE
+        }
+        return out
+    }
+
+    /**
+     * 一个瓦片是否「有实质变化」。
+     *
+     * 不是「有任何一个像素不同」就算变 —— JPEG 本身有损、屏幕也有噪声，
+     * 那样会导致整屏永远被判为"脏"。这里要求：差异明显的像素达到一定数量，
+     * 或者出现单个差异极大的像素（比如一行新文字）。
+     */
+    private fun tileDiffers(
+        cur: IntArray, old: IntArray, stride: Int,
+        x0: Int, y0: Int, tw: Int, th: Int
+    ): Boolean {
+        var changed = 0
+        var y = y0
+        while (y < y0 + th) {
+            val row = y * stride
+            var x = x0
+            while (x < x0 + tw) {
+                val a = cur[row + x]
+                val b = old[row + x]
+                if (a != b) {
+                    // 分通道算差值，避免把「颜色微抖」误判成变化
+                    val dr = kotlin.math.abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF))
+                    val dg = kotlin.math.abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF))
+                    val db = kotlin.math.abs((a and 0xFF) - (b and 0xFF))
+                    val d = dr + dg + db
+                    if (d >= PIXEL_DIFF_BIG) return true      // 一个像素差很多 → 立刻判脏
+                    if (d >= PIXEL_DIFF_MIN) changed++
+                }
+                x++
+            }
+            y++
+        }
+        return changed >= TILE_DIRTY_PIXELS
+    }
+
+    /**
+     * 把变化瓦片编码成**一个** JPEG 拼接体 + 元信息。
+     *
+     * 为什么把瓦片拼成一个 body 而不是每个瓦片一个 HTTP 请求：
+     * 一次请求省掉 N 次 TCP/HTTP 往返和 N 份请求头，小图尤其明显。
+     */
+    private fun encodeTiles(src: Bitmap, dirty: List<Pair<Int, Int>>): Pair<ByteArray, TileMeta> {
+        val w = src.width
+        val h = src.height
+        val out = java.io.ByteArrayOutputStream(64 * 1024)
+        val metas = ArrayList<Triple<Int, Int, Int>>(dirty.size)
+
+        for ((x, y) in dirty) {
+            val tw = minOf(TILE_SIZE, w - x)
+            val th = minOf(TILE_SIZE, h - y)
+            // createBitmap 带子区域会新建对象；每帧几十次分配交给 GC 即可，
+            // 不做位图池（池化会引入跨帧生命周期 bug，收益也不大）。
+            val tile = Bitmap.createBitmap(src, x, y, tw, th)
+            val bytes = compressJpeg(tile, currentJpegQuality)
+            tile.recycle()
+            out.write(bytes)
+            metas.add(Triple(x, y, bytes.size))
+        }
+        return out.toByteArray() to TileMeta(w, h, TILE_SIZE, TILE_SIZE, metas)
+    }
+
+    /** 统一入队（含丢旧帧策略）。 */
+    private fun enqueue(seq: Long, capturedAt: Long, data: ByteArray, meta: TileMeta?) {
         for (s in senders) {
             if (!s.alive) continue
             if (s.frameQ.size >= SEND_QUEUE_CAP) {
                 s.frameQ.pollFirst()
                 droppedCount++
             }
-            s.frameQ.offerLast(FramePacket(seq, capturedAt, data))
+            s.frameQ.offerLast(FramePacket(seq, capturedAt, data, meta))
         }
-
-        reportStats(capturedAt)
     }
 
     /**
@@ -716,6 +1028,20 @@ class PhoneHubMirrorService : Service() {
     private fun releasePaddedBitmap() {
         try { paddedBitmap?.recycle() } catch (_: Throwable) {}
         paddedBitmap = null
+        // 增量传输的帧快照也要一起释放：虚拟屏重建后尺寸可能变，旧快照没用
+        // 还占着几 MB（1080p 一张就 ~8MB），留着纯浪费。
+        try { prevFrameBitmap?.recycle() } catch (_: Throwable) {}
+        prevFrameBitmap = null
+        try { tileScratch?.recycle() } catch (_: Throwable) {}
+        tileScratch = null
+        prevPixels = null
+        curPixels = null
+        prevFrameW = 0
+        prevFrameH = 0
+        sentFullFrame = false
+        lastDirtyTiles = 0
+        lastTotalTiles = 0
+        lastFullFrameBytes = 0
     }
 
     // ───────────────────────── 发送 ─────────────────────────
@@ -741,7 +1067,7 @@ class PhoneHubMirrorService : Service() {
             } ?: continue
 
             val t0 = SystemClock.elapsedRealtime()
-            val err = uploadFrame(s, p.data, p.tsMs, p.seq)
+            val err = uploadFrame(s, p.data, p.tsMs, p.seq, p.tiles)
             val dt = SystemClock.elapsedRealtime() - t0
             if (err == null) {
                 msUpload = dt
@@ -772,10 +1098,15 @@ class PhoneHubMirrorService : Service() {
     /**
      * POST 一帧到指定 PC。返回 null 表示成功。
      *
+     * [tiles] 非 null 表示 body 是**瓦片包**（只含变化区域），此时带上 `X-Tiles`
+     * 元信息头，电脑端据此把瓦片贴回它自己的帧缓冲；为 null 则是整帧 JPEG（老行为）。
+     *
      * 不调用 disconnect()：把响应体读完再关流，让 socket 回到 keep-alive
      * 连接池被下一帧复用，省掉每帧一次 TCP 三次握手。
      */
-    private fun uploadFrame(s: PcSender, data: ByteArray, tsMs: Long, seq: Long): String? {
+    private fun uploadFrame(
+        s: PcSender, data: ByteArray, tsMs: Long, seq: Long, tiles: TileMeta?
+    ): String? {
         return try {
             val conn = URL("${s.base}/upload").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
@@ -789,6 +1120,11 @@ class PhoneHubMirrorService : Service() {
             conn.setRequestProperty("X-Capture-Ts", tsMs.toString())
             conn.setRequestProperty("X-Seq", seq.toString())
             conn.setRequestProperty("X-Ctrl", if (ctrlReady()) "1" else "0")
+            // 增量帧：带上瓦片布局。头长度有限（几百块 → 几 KB），远小于 body，安全。
+            if (tiles != null) {
+                conn.setRequestProperty("X-Tiles", tiles.headerValue())
+                conn.setRequestProperty("X-Tile-Format", "jpeg")
+            }
             conn.setFixedLengthStreamingMode(data.size)
             conn.outputStream.use { it.write(data) }
 
@@ -801,6 +1137,13 @@ class PhoneHubMirrorService : Service() {
             }
             if (code in 200..299) {
                 execRemoteCmds(resp)   // 反向控制命令搭响应的顺风车
+                null
+            } else if (code == 409) {
+                // 电脑端说"没有底图可贴"（它刚起来 / 尺寸对不上）。
+                // 这不是失败：把 sentFullFrame 清掉，下一帧就会发整帧把底图建起来。
+                // 返回 null 让统计里不算失败，避免界面上一片红字。
+                sentFullFrame = false
+                Log.i(TAG, "PC 缺少底图，下一帧改发整帧")
                 null
             } else "HTTP $code"
         } catch (e: Exception) {
@@ -825,11 +1168,15 @@ class PhoneHubMirrorService : Service() {
         lastOkSnapshotTs = now
 
         // 状态回传界面（替代参考工程的 LocalBroadcastManager 广播）
+        // 增量传输时把「变化瓦片/总瓦片」也显示出来，一眼能看出省了多少
+        val tileInfo = if (lastTotalTiles > 0) {
+            " | 瓦片 $lastDirtyTiles/$lastTotalTiles"
+        } else ""
         _fpsFlow.value = String.format(
-            "采集 %.1f | 送达 %.1f | ok %d / 失败 %d / 丢 %d | 队列 %d | %dx%d | 转换 %d 压缩 %d 上传 %d ms | %.0fKB",
+            "采集 %.1f | 送达 %.1f | ok %d / 失败 %d / 丢 %d | 队列 %d | %dx%d | 转换 %d 压缩 %d 上传 %d ms | %.0fKB%s",
             captureFps, deliverFps, okCount, failCount, droppedCount,
             senders.sumOf { it.frameQ.size }, capW, capH,
-            msConvert, msCompress, msUpload, lastFrameBytes / 1024.0
+            msConvert, msCompress, msUpload, lastFrameBytes / 1024.0, tileInfo
         )
     }
 

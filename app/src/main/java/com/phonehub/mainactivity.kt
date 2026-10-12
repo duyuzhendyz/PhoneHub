@@ -326,9 +326,13 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         private const val MIRROR_CONSENT_TAP_Y = 2199f
         /**
          * 授权框弹出来需要一点时间，点太早会点空。
-         * 实测 0.1s 太短（系统对话框还没画出来就点了 → 白点一下），改成 1 秒。
+         * 实测 0.1s 太短（系统对话框还没画出来就点了 → 白点一下）；
+         * 1 秒又太拖（用户要求更快），取 0.3s：对话框通常已经画好，等待感也基本没有。
          */
-        private const val MIRROR_CONSENT_TAP_DELAY_MS = 1000L
+        private const val MIRROR_CONSENT_TAP_DELAY_MS = 300L
+
+        /** 电脑画面变换（铺满/缩放）的诊断日志 tag，排查「填不满」时用 logcat 过滤它。 */
+        private const val TAG_MIRROR_TF = "PhoneHubMirrorTf"
 
         // Activity 重建时用于恢复状态的键（见 onSaveInstanceState）
         private const val STATE_CURRENT_TAB = "phonehub_current_tab"
@@ -377,12 +381,36 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     private var mirrorFullscreenComponents: List<View?>? = null
 
     /**
+     * 进全屏前各控件**原本的可见性**快照，退出全屏时按原样还原。
+     *
+     * 为什么需要：退出时如果一律 `visibility = VISIBLE`，会把本该隐藏的控件
+     * （底栏、页面内本来就 GONE 的按钮）点亮 —— 用户看到的「底部栏有概率蹦到顶端」
+     * 就是底栏在不该出现的时候被点亮、又因 LinearLayout 排列被顶到上面。
+     */
+    private var mirrorFullscreenPrevVisibility: HashMap<View, Int>? = null
+
+    /**
+     * 进全屏前投屏页根布局的 padding（left/top/right/bottom）。
+     * 全屏时清零以做到真正贴边，退出时按原值恢复。
+     */
+    private var mirrorOriginalPagePadding: IntArray? = null
+
+    /** 上一帧打过的变换签名（见 applyMirrorTransform），用于抑制重复日志。 */
+    private var lastMirrorTfSig: String? = null
+
+    /**
      * 进入投屏全屏时从 pageContainer 里摘掉的其它页面（缓存页，退出时再装回去）。
      * 不摘掉的话，背景透明的其它页面会叠在投屏页下面，电脑又没推流时就能看见它们。
      */
     private var mirrorFullscreenHiddenPages: List<View>? = null
-    private var mirrorOriginalLp: android.view.ViewGroup.LayoutParams? = null
-    private var mirrorOriginalPageContainerLp: android.widget.LinearLayout.LayoutParams? = null
+
+    /**
+     * 进全屏前 mirrorFrame 的四个边距（left/top/right/bottom）。
+     *
+     * ⚠️ 只存**数值**，不存 LayoutParams 对象：全屏时会就地改那个对象，
+     *    存对象等于存了改后的值，"还原"就是自欺欺人。
+     */
+    private var mirrorOriginalFrameMargins: IntArray? = null
 
     // CameraX 实时摄像头预览
     private var cameraProvider: androidx.camera.lifecycle.ProcessCameraProvider? = null
@@ -777,8 +805,13 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         titleText = findViewById(R.id.titleText)
         pageContainer = findViewById(R.id.pageContainer)
         // 首页 ↔ 设置 支持左右滑动切换（其余页面不拦截手势，交给子 View 自己滚）。
-        // 跟手需要容器在拖拽时就把目标页拉进来，所以这里给它一个取页面的回调。
-        (pageContainer as? SwipeFrameLayout)?.onSwipe = { dir -> handlePageSwipe(dir) }
+        // 跟手拖动：按下后两页直接跟着手指走，抬手过半程或甩得够快才切页，否则弹回。
+        (pageContainer as? SwipeFrameLayout)?.let { sw ->
+            sw.onDragStart = { dir -> beginPageDrag(dir) }
+            sw.onDrag = { dx -> updatePageDrag(dx) }
+            sw.onDragEnd = { dx, v -> endPageDrag(dx, v) }
+            sw.onDragCancel = { cancelPageDrag() }
+        }
         rootFrame = findViewById(R.id.rootFrame)
         instance = this
         AppBackground.load(this)
@@ -986,6 +1019,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
 
     private fun enterMirrorFullscreen(mirrorFrame: FrameLayout?, allUiComponents: List<View?>) {
         if (isMirrorFullscreen) return
+        logMainContainerLayout("进入全屏(改动前)")
         requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         val win = window
         androidx.core.view.WindowInsetsControllerCompat(win, win.decorView).apply {
@@ -1003,10 +1037,32 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         // 现在只按 id 显式取该藏的（顶栏），pageContainer 绝不碰。
         findViewById<View>(R.id.menuButton)?.visibility = View.GONE
         val titleBar = findViewById<LinearLayout>(R.id.mainContainer)?.getChildAt(0)
+        // ⚠️ 进全屏前**记下每个控件原本的可见性**，退出时按原样还原。
+        //    原来退出时一律 `visibility = VISIBLE`，把本该保持隐藏的控件
+        //    （底栏、本页全屏才显示的按钮、某些页面本就该藏起来的条）统统点亮了
+        //    —— 这就是「底部栏有概率蹦到顶端 / 乱冒」的来源。
+        mirrorFullscreenPrevVisibility = HashMap()
+        fun remember(v: View?) {
+            val view = v ?: return
+            mirrorFullscreenPrevVisibility?.put(view, view.visibility)
+        }
+        remember(titleBar)
+        remember(findViewById(R.id.menuButton))
+        remember(findViewById(R.id.bottomBar))
+        // ⚠️ mirrorFrame **必须**也记进快照。
+        //    它是全屏时的画面容器，进来时被设成 VISIBLE，退出时得还原回 GONE
+        //    （需求：页面上不留预览区）。之前漏了这一行 —— 于是快照里没有它，
+        //    退出全屏时没人把它收回 GONE，**进过一次全屏就永久多出一块预览**。
+        //    这正是「竖屏投屏界面里的预览窗口还在」的根因。
+        remember(mirrorFrame)
+        allUiComponents.forEach { remember(it) }
+
         titleBar?.visibility = View.GONE
         allUiComponents.forEach { it?.visibility = View.GONE }
         // 需求：进入「全屏查看电脑画面」后不显示底部栏
         findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.GONE
+        // 打开 mirrorFrame 作为全屏画面容器（退出时由上面的快照还原回 GONE）
+        mirrorFrame?.visibility = View.VISIBLE
 
         // ⚠️ 需求：全屏后如果电脑没在传画面，不能透出**其它页面**。
         //
@@ -1028,35 +1084,71 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 .onEach { pc.removeView(it) }
         }
         pageContainer?.setBackgroundColor(0xFF000000.toInt())
-        pageContainer?.bringToFront()
+        // ⚠️⚠️ 绝对不能对 pageContainer 调 bringToFront()！
+        //
+        // 它的父容器 mainContainer 是**竖向 LinearLayout**，而 ViewGroup.bringToFront()
+        // 的实现是「把孩子移到孩子列表末尾」—— 对 LinearLayout 来说这就**同时改了布局顺序**：
+        //   [顶栏, pageContainer, 底栏]  →  [顶栏, 底栏, pageContainer]
+        // 于是底栏被排到 pageContainer **上面**，而 pageContainer 只剩顶栏在它之前，
+        // 视觉上就是「**底部栏蹦到了最上面**」（用户报过两次，一直没找到真凶）。
+        //
+        // 它就是普通的兄弟节点 z 序调整，但这里三个兄弟在 LinearLayout 里**根本不重叠**，
+        // z 序毫无意义 —— 唯一的效果就是把布局搞乱。所以这一行必须不存在。
+        // （下面 mirrorPage 的 bringToFront 是安全的：pageContainer 是 FrameLayout，
+        //   孩子全 MATCH_PARENT 互相重叠，调整 z 序不影响布局。）
         mirrorPage?.bringToFront()
 
-        mirrorOriginalPageContainerLp = pageContainer?.layoutParams as? android.widget.LinearLayout.LayoutParams
-        mirrorOriginalPageContainerLp?.let {
-            val newLp = android.widget.LinearLayout.LayoutParams(it.width, 0)
-            newLp.weight = 1f
-            pageContainer.layoutParams = newLp
-        }
-        mirrorOriginalLp = mirrorFrame?.layoutParams
-        val lp = mirrorFrame?.layoutParams as? LinearLayout.LayoutParams
-        lp?.let {
+        // ⚠️ 这里**不改** pageContainer 的 LayoutParams。
+        //    XML 里它已经是 `layout_height=0dp` + `layout_weight=1`，本来就是「撑满剩余空间」；
+        //    多此一举地换成新对象，退出时再还原，只会引入「还原失败 → pageContainer 塌成 0 高
+        //    → 底栏被排到最上面」这一类 bug（用户报过）。不动它是唯一安全的选择。
+        // ⚠️ 只记 mirrorFrame 的**边距数值**，不要保存 LayoutParams 对象本身 ——
+        //    下面会就地改那个对象（weight/height/margins），保存对象等于保存了改后的值，
+        //    "还原"时把改后的值又写回去，等于没还原。这是同一类 bug 的另一个实例。
+        (mirrorFrame?.layoutParams as? LinearLayout.LayoutParams)?.let {
+            mirrorOriginalFrameMargins = intArrayOf(
+                it.leftMargin, it.topMargin, it.rightMargin, it.bottomMargin
+            )
             it.weight = 1f
             it.height = 0
+            it.setMargins(0, 0, 0, 0)   // 全屏要贴边，去掉 layout_marginBottom=8dp
             mirrorFrame.layoutParams = it
         }
+        // ⚠️ 全屏必须**真正贴边**：投屏页根布局在 XML 里带 `padding="12dp"`，
+        //    不清掉的话画面四周会留一圈黑边（用户报的「无法让投屏全屏占据手机屏幕」）。
+        //    记下原 padding，退出时恢复。
+        (mirrorFrame?.parent as? View)?.let { pageRoot ->
+            mirrorOriginalPagePadding = intArrayOf(
+                pageRoot.paddingLeft, pageRoot.paddingTop,
+                pageRoot.paddingRight, pageRoot.paddingBottom
+            )
+            pageRoot.setPadding(0, 0, 0, 0)
+        }
+        // 进入全屏时把缩放/平移复位到「铺满」基准：上次退出前若放大过，
+        // 这次进来会停在一个放大的局部、看着像"没铺满"。
+        mirrorZoom = 1f
+        mirrorPanX = 0f
+        mirrorPanY = 0f
         isMirrorFullscreen = true
         mirrorFullscreenComponents = allUiComponents
         // Task 18.5：全屏时显示角落半透明退出按钮
         pageCache[8]?.findViewById<Button>(R.id.btnMirrorFullscreenExit)?.visibility = View.VISIBLE
         // 全屏才显示三个操控按钮：虚拟键盘 / 鼠标左键 / 鼠标右键
         pageCache[8]?.findViewById<LinearLayout>(R.id.mirrorFullCtrlRow)?.visibility = View.VISIBLE
-        // 画面区域尺寸变了，重算变换
+        // 画面区域尺寸变了，重算变换。
+        // ⚠️ 要算两次：post 那一次可能赶在**旋转动画/重新布局完成之前**，
+        //    此时 iv.width/height 还是竖屏的旧值，算出来的矩阵是错的；
+        //    等布局稳定后再补一次，保证最终是「按横屏全屏尺寸铺满」。
         mirrorImageView?.post { applyMirrorTransform() }
+        mirrorImageView?.postDelayed({ applyMirrorTransform() }, animMs(420L))
     }
 
     private fun exitMirrorFullscreen() {
         if (!isMirrorFullscreen) return
         isMirrorFullscreen = false
+        // 诊断：退出全屏前后，主容器每个孩子的可见性 / 高 / 权重。
+        // 用于定位「底栏蹦到最上面」——那种现象只可能是 titleBar 或 pageContainer 塌了。
+        logMainContainerLayout("退出全屏(还原前)")
         requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         val win = window
         androidx.core.view.WindowInsetsControllerCompat(win, win.decorView).apply {
@@ -1065,11 +1157,65 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         supportActionBar?.show()
         // 与 enterMirrorFullscreen 对称：只恢复顶栏，绝不碰 pageContainer。
         // （原来这里同样把 getChildAt(1) 当 tabScroll，恢复时它早已不是原来那个语义。）
-        findViewById<View>(R.id.menuButton)?.visibility = View.VISIBLE
-        findViewById<LinearLayout>(R.id.mainContainer)?.getChildAt(0)?.visibility = View.VISIBLE
-        mirrorFullscreenComponents?.forEach { it?.visibility = View.VISIBLE }
-        // 需求：退出全屏后不显示底部栏
-        findViewById<FrameLayout>(R.id.bottomBar)?.visibility = View.VISIBLE
+        // ⚠️ 按进入前记下的**实际可见性**还原，不要一律设 VISIBLE：
+        //    一律 VISIBLE 会把本该隐藏的控件点亮 —— 底栏会在不属于它的页面上冒出来，
+        //    而且由于 LinearLayout 的排列，它可能被顶到顶部（用户报的现象）。
+        mirrorFullscreenPrevVisibility?.forEach { (view, vis) ->
+            try {
+                view.visibility = vis
+            } catch (_: Exception) {
+            }
+        }
+        mirrorFullscreenPrevVisibility = null
+        // ⚠️⚠️ 关键：显式把主容器恢复成「顶栏 + 撑满的页面区 + 底栏」这个**规范布局**。
+        //
+        // 为什么不能只靠上面的快照/原 LP 还原（用户报的「退出全屏后底部栏蹦到最上面」）：
+        //   mainContainer 是竖向 LinearLayout，顺序是 顶栏(0) / pageContainer(1) / 底栏(2)，
+        //   底栏能待在底部，**完全依赖 pageContainer 的 weight=1**。
+        //   而 pageContainer 的 LayoutParams 会被多个模式改（投屏全屏、键盘全屏都动过它），
+        //   还原时若拿到一个 weight 已被清掉、或 height 不为 0 的对象，
+        //   pageContainer 就塌成 0 高 → 底栏只剩顶栏在它上面 → 视觉上「蹦到最上面」。
+        //
+        //   这里不再猜哪个来源是错的，直接把这三个孩子按**唯一正确形态**摆好：
+        //   顶栏可见、pageContainer 可见且 MATCH_PARENT/height=0/weight=1、底栏可见。
+        //   退出投屏全屏后本来就一定回到这个常态（键盘全屏走的是另一条路径，不会同时命中）。
+        run {
+            val main = findViewById<LinearLayout>(R.id.mainContainer)
+            val pc = findViewById<FrameLayout>(R.id.pageContainer)
+            val bar = findViewById<FrameLayout>(R.id.bottomBar)
+
+            // ⚠️ 先纠正**孩子顺序**：必须是 [顶栏, pageContainer, 底栏]。
+            //    老版本在进入全屏时对 pageContainer 调过 bringToFront()，它会把
+            //    pageContainer 挪到孩子列表末尾 → 底栏跑到它前面 → 「底栏蹦到最上面」。
+            //    这里做一次纠正，已中招的状态也能恢复（不是只靠"以后不再犯"）。
+            if (main != null && pc != null && main.indexOfChild(pc) != 1) {
+                val lpForReadd = pc.layoutParams
+                main.removeView(pc)
+                val barIdx = if (bar != null) main.indexOfChild(bar) else -1
+                val insertAt = if (barIdx in 0..main.childCount) barIdx else main.childCount
+                if (lpForReadd != null) main.addView(pc, insertAt, lpForReadd)
+                else main.addView(pc, insertAt)
+            }
+
+            main?.getChildAt(0)?.visibility = View.VISIBLE          // 顶栏
+            pc?.let { v ->
+                v.visibility = View.VISIBLE
+                val lp = (v.layoutParams as? LinearLayout.LayoutParams)
+                    ?: LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        0
+                    )
+                lp.width = LinearLayout.LayoutParams.MATCH_PARENT
+                lp.height = 0
+                lp.weight = 1f                                      // ← 底栏能待在底部的唯一依靠
+                v.layoutParams = lp
+            }
+            bar?.visibility = View.VISIBLE                          // 底栏
+            pc?.requestLayout()
+            main?.requestLayout()
+            // 诊断：确认这次重设真的生效（与上面的还原前/还原后对照）
+            main?.post { logMainContainerLayout("退出全屏(规范布局重设后)") }
+        }
         // 把全屏期间摘掉的其它页面装回去，并撤掉那层不透明黑底
         val pageContainer = findViewById<FrameLayout>(R.id.pageContainer)
         val mirrorPage = pageCache[8]
@@ -1079,26 +1225,71 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         mirrorFullscreenHiddenPages = null
         pageContainer?.setBackgroundColor(0x00000000)
         mirrorPage?.bringToFront()
-        // 恢复原始布局
-        mirrorOriginalPageContainerLp?.let {
-            findViewById<FrameLayout>(R.id.pageContainer).layoutParams = it
-        }
-        mirrorOriginalLp?.let { lp ->
-            // 恢复 mirrorFrame 布局，退出全屏后保留竖屏画面区（不停止投屏）
-            pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.let { frame ->
-                frame.layoutParams = lp
-                frame.visibility = View.VISIBLE
+        // ⚠️ 这里**不再**还原 pageContainer 的「原始 LayoutParams」。
+        //    那个对象会被多个模式改来改去，是「底栏蹦到最上面」的疑凶；
+        //    上面已经用**规范布局**（MATCH_PARENT/height=0/weight=1）显式设过，
+        //    这里再覆盖一次只会把好消息盖掉。相关字段与捕获代码已删除。
+        // 恢复 mirrorFrame 的边距（全屏时被清零以贴边）。
+        // ⚠️ 只恢复**布局参数**，可见性交给上面的快照 —— 见下方原注释。
+        mirrorOriginalFrameMargins?.let { m ->
+            if (m.size == 4) {
+                (pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.layoutParams
+                        as? LinearLayout.LayoutParams)?.let { lp ->
+                    lp.setMargins(m[0], m[1], m[2], m[3])
+                }
             }
         }
-        mirrorOriginalLp = null
-        mirrorOriginalPageContainerLp = null
-        // 保留电脑投屏：退出全屏不停止投屏、不清空画面，仅切换回竖屏布局
-        pageCache[8]?.findViewById<TextView>(R.id.mirrorStatus)?.text = "已连接 - 正在查看电脑画面..."
+        mirrorOriginalFrameMargins = null
+        // 恢复投屏页根布局原来的 padding（全屏时被清零以贴边）
+        mirrorOriginalPagePadding?.let { pad ->
+            if (pad.size == 4) {
+                (pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.parent as? View)
+                    ?.setPadding(pad[0], pad[1], pad[2], pad[3])
+            }
+        }
+        mirrorOriginalPagePadding = null
+        // 保留电脑投屏：退出全屏不停止投屏、不清空画面，仅切换回竖屏布局。
+        // ⚠️ 状态文字保持为空：竖屏页面上不该出现「已连接 - 正在查看电脑画面...」
+        //（用户明确要求去掉那行字）。它是全屏画面里的无信号提示，不是页面文案。
+        pageCache[8]?.findViewById<TextView>(R.id.mirrorStatus)?.text = ""
         // 隐藏全屏退出按钮与三个操控按钮
         pageCache[8]?.findViewById<Button>(R.id.btnMirrorFullscreenExit)?.visibility = View.GONE
         pageCache[8]?.findViewById<LinearLayout>(R.id.mirrorFullCtrlRow)?.visibility = View.GONE
         // 竖屏尺寸和全屏不同，重算一遍变换
         mirrorImageView?.post { applyMirrorTransform() }
+        // 诊断：还原之后再看一次（要等布局跑完，所以 post 一下）
+        mirrorImageView?.post { logMainContainerLayout("退出全屏(还原后)") }
+    }
+
+    /**
+     * 打印主容器(mainContainer)每个孩子的可见性/高度/权重。
+     *
+     * 「底栏蹦到最上面」这类现象的成因只有一种：它上面的 titleBar 或 pageContainer 塌了
+     * （GONE 或高度/权重丢了），于是 vertical LinearLayout 把 bottomBar 排到了顶部。
+     * 把三者的实际状态打出来就能一眼定位，不用靠猜界面。
+     * 排查：adb logcat -s PhoneHubMirrorTf
+     */
+    private fun logMainContainerLayout(tag: String) {
+        try {
+            val main = findViewById<LinearLayout>(R.id.mainContainer) ?: return
+            val sb = StringBuilder("$tag 子项=${main.childCount}")
+            for (i in 0 until main.childCount) {
+                val c = main.getChildAt(i)
+                val lp = c.layoutParams as? LinearLayout.LayoutParams
+                val name = when (c.id) {
+                    R.id.pageContainer -> "pageContainer"
+                    R.id.bottomBar -> "bottomBar"
+                    else -> "child$i"
+                }
+                sb.append(" | ").append(name)
+                    .append(" vis=").append(c.visibility)
+                    .append(" h=").append(lp?.height)
+                    .append(" w=").append(lp?.weight)
+            }
+            Log.i(TAG_MIRROR_TF, sb.toString())
+        } catch (e: Exception) {
+            Log.i(TAG_MIRROR_TF, "$tag 打印失败: ${e.message}")
+        }
     }
 
     /**
@@ -1347,6 +1538,10 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     private fun switchTab(index: Int, forward: Boolean = true, anchor: View? = null, slide: Boolean = false) {
         if (currentTab == index && pageContainer.childCount > 0) return
 
+        // 用户拖到一半点了底栏 / 按了返回：先把正在跟手的那页摘掉归位，
+        // 否则临时页会留在容器里盖住转场后的画面。
+        abortPageDrag()
+
         // 只有**底部栏切换**用平移（调用方显式传 slide = true，这也是之前明确要求的）；
         // 其余一律圆形揭示。原来还按「目标页是不是首页」分流，导致一开一关两种动画对不上。
         val useSlide = slide
@@ -1404,7 +1599,15 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 // 分支漏掉了 newView.translationX 的初始值 —— 新页面从 0 位移到 0，
                 // 实际什么都没动，看着就是「动画完全不对」。
                 val width = pageContainer.width.coerceAtLeast(1).toFloat()
-                val fromLeft = index < fromTab
+                // 方向规则：目标页在链条上位于当前页**左侧** → 新页从左往右推入；
+                // 位于**右侧** → 新页从右往左推入。
+                //
+                // ⚠️ 必须按**视觉链条**判断，不能比 tab 序号大小。
+                // tab 序号不是单调的（主页 0 / 工具箱 18 / 设置 16），
+                // 用 `index < fromTab` 会把「工具箱(18) → 设置(16)」误判成「目标在左」，
+                // 于是设置页从左推进来 —— 和底栏「工具 → 设置」的右向语义正好相反。
+                // 与跟手滑动共用 swipeChain / chainPos，两条路径方向必定一致。
+                val fromLeft = isTargetLeftOf(fromTab, index)
                 val startX = if (fromLeft) -width else width
 
                 // ⚠️ 不再 removeAllViews()：底下那些层要留着 —— 打断时被摘掉的是
@@ -1444,9 +1647,12 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                         }
                         .start()
                     // 旧页面稍快一点收尾（0.85×时长），新页面还在滑、它已经让位，层次更清楚
+                    // ⚠️ alpha 保持 1f，**不要淡出**：旧页半透明会把压在它下面的
+                    //    缓存页透出来（用户报过「渐隐时背景出现一个网页」）。
+                    //    让位感靠位移表达就够了。
                     oldView.animate()
                         .translationX(oldEndX)
-                        .alpha(0.72f)
+                        .alpha(1f)
                         .setDuration((slideMs * 0.85f).toLong())
                         .setInterpolator(curve)
                         .start()
@@ -1540,29 +1746,231 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         if (fromTab == 18 && index != 18) toolboxPage?.onPageHidden()
         if (index == 18) toolboxPage?.onPageShown()
 
-        // 左右滑动只在「首页 ↔ 设置」之间开；其它页面（滚动列表、投屏画面等）
-        // 必须关掉，否则会把正常的垂直滚动/拖拽当成翻页手势吃掉。
+        // 投屏页(8) 每次成为前台都要**重新拉起**「电脑→手机」推流。
+        //
+        // ⚠️ 为什么不能只在 getMirrorView() 里发 pc_stream_start：
+        //    那个函数只在页面**第一次构造**时跑；而离开投屏页时
+        //    cleanupPageResources(8) 会发 pc_stream_stop 把电脑端推流停掉。
+        //    页面是缓存的（pageCache[8]），再进来不会重新构造 →
+        //    推流永远不重启，画面一直卡在「未收到电脑画面」（实测 /api/frame 持续 204）。
+        if (index == 8) ensurePcStreamRunning()
+
+        // 左右滑动在「首页(0) ↔ 工具箱(18) ↔ 设置(16)」这条链上开启；
+        // 其它页面（滚动列表、投屏画面等）必须关掉，否则会把正常垂直滚动/拖拽当成翻页。
         (pageContainer as? SwipeFrameLayout)?.swipeEnabled =
-            (index == 0 || index == 16)
+            (index == 0 || index == 16 || index == 18)
     }
 
     /**
-     * 左右滑动切换：只在**首页(0) 与 设置(16)** 之间生效，和底栏那两个入口一致。
+     * 左右滑动切页：只在**首页(0) 与 设置(16)** 之间生效，和底栏那两个入口一致。
      *
-     * [dir] +1 = 手指向右滑（回到首页），-1 = 手指向左滑（进入设置）。
-     * 已经在目标页或正在动画中就不响应，避免叠加。
+     * 现在是**跟手拖动**：[beginPageDrag] 在手势判定成立那一刻把目标页拉进容器摆到屏幕边，
+     * [updatePageDrag] 每个 MOVE 让两页跟着手指走，[endPageDrag] 抬手时过半程（或甩得够快）
+     * 才真正切页，否则弹回。[cancelPageDrag] 处理手势被打断。
      */
-    private fun handlePageSwipe(dir: Int) {
-        val now = System.currentTimeMillis()
-        if (now - lastBottomSwitchAt < SWIPE_DEBOUNCE_MS) return
-        val target = if (dir > 0) 0 else 16
+    private class PageDrag(
+        val oldView: View,
+        val newView: View,
+        val fromLeft: Boolean,
+        val width: Float,
+        val fromTab: Int,
+        val target: Int
+    ) {
+        val oldEndX: Float get() = (if (fromLeft) width else -width) * 0.30f
+        /** 最近一次的水平位移：手势被打断时按它弹回。 */
+        var lastDx = 0f
+    }
+
+    private var pageDrag: PageDrag? = null
+
+    /**
+     * 三页链（**视觉从左到右**的顺序）：主页(0) | 工具箱(18) | 设置(16)。
+     * 注意 tab 序号不是单调的（18 > 16），所以「目标在左还是在右」必须按链条位置判断，
+     * 不能看序号大小，否则工具箱(18)→设置(16) 会被误判成「从左边进」—— 那样新页摆错边、
+     * 跟手进度恒为 0，就划不过去。
+     */
+    private val swipeChain = listOf(0, 18, 16)
+
+    /** 三页链上某 tab 的视觉位置；不在链上返回 -1。 */
+    private fun chainPos(tab: Int): Int = swipeChain.indexOf(tab)
+
+    /**
+     * 目标页是否位于当前页的**视觉左侧**（决定平移动画里新页从哪一侧推入）。
+     *
+     * 底栏点击（[switchTab]）与跟手滑动（[beginPageDrag]）共用这一条判断，
+     * 保证两条路径方向永远一致。
+     *
+     * 不在链上的页面（投屏、文件管理等非底栏页）退回按序号比较：
+     * 它们没有固定的视觉位置，序号大小是当时唯一能拿到的线索。
+     */
+    private fun isTargetLeftOf(fromTab: Int, target: Int): Boolean {
+        val from = chainPos(fromTab)
+        val to = chainPos(target)
+        return if (from >= 0 && to >= 0) to < from else target < fromTab
+    }
+
+    /**
+     * 三页链上「往右滑(dir>0)」和「往左滑(dir<0)」对应的目标页：
+     *   主页(0) ← 工具箱(18) ← 设置(16)
+     * 即 右滑 = 链上左邻，左滑 = 链上右邻；边界页再滑就不动（target == currentTab）。
+     */
+    private fun swipeNeighbor(current: Int, dir: Int): Int {
+        val pos = chainPos(current)
+        if (pos < 0) return current
+        val next = if (dir > 0) pos - 1 else pos + 1
+        return if (next in swipeChain.indices) swipeChain[next] else current
+    }
+
+    /** 跟手开始：把目标页拉进容器、摆在手指前进方向的屏幕边上。 */
+    private fun beginPageDrag(dir: Int) {
+        // ⚠️ 这里**不能**再用 SWIPE_DEBOUNCE_MS 拦手势。
+        // 那个时间戳是给「底栏连点」防抖用的，滑动却拿它当门禁：刚切完一次页就得等
+        // 460ms 才允许下一次跟手，用户从主页→工具箱后马上想划去设置就被吞掉，
+        // 体感就是「必须等 2~3 秒，不然滑动无效」。
+        // 跟手本身已有触摸判定（位移 + 方向），重复触发由 SwipeFrameLayout 的
+        // dragNotified 保证一次手势只回调一次，不需要时间门禁。
+        val target = swipeNeighbor(currentTab, dir)
         if (currentTab == target) return
-        // 只处理首页/设置这一对，别的页面滑不动
-        if (currentTab != 0 && currentTab != 16) return
-        lastBottomSwitchAt = now
-        val idx = bottomBarFuncs.indexOfFirst { it.tabIndex == target }
-        if (idx >= 0) selectBottomItem(idx)
-        switchTab(target, forward = target > currentTab, slide = true)
+        if (currentTab != 0 && currentTab != 16 && currentTab != 18) return
+        val width = pageContainer.width.coerceAtLeast(1).toFloat()
+        val newView = getPageView(target)
+        // ⚠️ 先自己接管 activeSlide，**再**调 interruptOngoingTransition。
+        //
+        // 顺序很重要：那个函数内部会把 activeSlide 置空并给两页挂上「快速收尾」动画，
+        // 但跟手是**手指直接接管**画面，不该再有别的动画在动那两页 ——
+        // 两条动画同时改 translationX 会互相拉扯（表现就是画面抖/闪）。
+        // 所以这里先把它摘掉、把上一轮的出场页收走，让跟手从干净状态开始。
+        activeSlide?.let { st ->
+            activeSlide = null
+            st.inn.animate().cancel()
+            st.out.animate().cancel()
+            if (st.out !== newView && st.out.parent === pageContainer) {
+                pageContainer.removeView(st.out)
+            }
+            st.out.translationX = 0f
+            st.out.alpha = 1f
+        }
+        // 走到这里 activeSlide 已经是 null，这个调用只剩「处理圆形揭示层」的作用
+        interruptOngoingTransition(keepInterrupted = true, target = newView)
+        val oldView = topPage()
+        if (oldView == null || oldView === newView) return
+        oldView.animate().cancel()
+        newView.animate().cancel()
+        if (newView.parent === pageContainer) pageContainer.removeView(newView)
+        // 目标在链上「视觉左边」还是「右边」决定它从哪一侧进：
+        // 左滑(dir<0) 往右邻走 → fromLeft=false（从右进）；右滑(dir>0) 往左邻走 → fromLeft=true（从左进）。
+        val fromLeft = chainPos(target) < chainPos(currentTab)
+        pageContainer.addView(newView)
+        newView.translationX = if (fromLeft) -width else width
+        newView.alpha = 1f
+        oldView.translationX = 0f
+        oldView.alpha = 1f
+        pageDrag = PageDrag(oldView, newView, fromLeft, width, currentTab, target)
+    }
+
+    /** 跟手进行中：新页贴着手指进，旧页同向让位（与 switchTab 的平移完全同参数）。 */
+    private fun updatePageDrag(dx: Float) {
+        val s = pageDrag ?: return
+        s.lastDx = dx
+        val sign = if (s.fromLeft) 1f else -1f
+        val progress = (sign * dx / s.width).coerceIn(0f, 1f)
+        s.newView.translationX = (if (s.fromLeft) -s.width else s.width) * (1f - progress)
+        // ⚠️ 旧页**不淡出**（alpha 恒为 1）。
+        //    之前是 `1f - 0.28f * progress`：旧页半透明后，压在它下面的其它缓存页就透出来
+        //    （用户看到「滑动时旧界面渐隐，渐隐时背景出现一个网页」）。
+        //    推挤的手感靠位移就够了 —— 旧页朝反方向让位 30%，层次依然清楚，
+        //    但没有半透明，底下压着什么都看不见。
+        s.oldView.translationX = s.oldEndX * progress
+        s.oldView.alpha = 1f
+    }
+
+    /** 抬手：过半程或朝切页方向甩得够快 → 走完剩下的动画；否则弹回原位。 */
+    private fun endPageDrag(dx: Float, velocityPxSec: Float) {
+        val s = pageDrag ?: return
+        pageDrag = null
+        val sign = if (s.fromLeft) 1f else -1f
+        val progress = (sign * dx / s.width).coerceIn(0f, 1f)
+        // 位移过 30% 直接切（比之前 40% 更跟手）；没过但甩动速度够大（>600px/s）也切
+        val commit = progress > 0.30f || (progress > 0.06f && velocityPxSec * sign > 600f)
+        if (commit) {
+            val slideMs = SLIDE_MS
+            val remaining = (slideMs * (1f - progress)).toLong().coerceAtLeast(100L)
+            val curve = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+            // 底栏高亮与 tab 状态立即跟上，不等动画播完
+            val fromTab = s.fromTab
+            currentTab = s.target
+            if (fromTab != s.target) cleanupPageResources(fromTab)
+            // 工具箱前后台通知（与 switchTab 一致）：离开/进入 18 页要 onPageHidden/onPageShown
+            if (fromTab == 18 && s.target != 18) toolboxPage?.onPageHidden()
+            if (s.target == 18) toolboxPage?.onPageShown()
+            syncBottomSelectionToTab(s.target)
+            activeSlide = SlideSnapshot(s.oldView, s.newView, s.oldEndX)
+            s.newView.animate()
+                .translationX(0f)
+                .setDuration(remaining)
+                .setInterpolator(curve)
+                .withEndAction {
+                    activeSlide = null
+                    if (s.oldView.parent != null && s.oldView !== s.newView) {
+                        pageContainer.removeView(s.oldView)
+                    }
+                    s.newView.translationX = 0f
+                    s.oldView.translationX = 0f
+                    s.oldView.alpha = 1f
+                }
+                .start()
+            s.oldView.animate()
+                .translationX(s.oldEndX)
+                // 同样不淡出：半透明会把压在下面的缓存页（含推送页 WebView）透出来
+                .alpha(1f)
+                .setDuration(remaining)
+                .setInterpolator(curve)
+                .start()
+        } else {
+            springBackPageDrag(s)
+        }
+    }
+
+    /** 手势被打断（多指 / 系统 CANCEL）：按当前停下的位置弹回。 */
+    private fun cancelPageDrag() {
+        val s = pageDrag ?: return
+        pageDrag = null
+        springBackPageDrag(s)
+    }
+
+    private fun springBackPageDrag(s: PageDrag) {
+        val progress = ((if (s.fromLeft) 1f else -1f) * s.lastDx / s.width).coerceIn(0f, 1f)
+        val remaining = (SLIDE_MS * progress).toLong().coerceAtLeast(100L)
+        s.newView.animate()
+            .translationX(if (s.fromLeft) -s.width else s.width)
+            .setDuration(remaining)
+            .withEndAction {
+                // 弹回完成后把临时拉进来的那页摘掉，容器恢复原样
+                if (s.newView.parent === pageContainer) pageContainer.removeView(s.newView)
+                s.newView.translationX = 0f
+            }
+            .start()
+        s.oldView.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .setDuration(remaining)
+            .start()
+    }
+
+    /**
+     * switchTab 抢先把正在跟手的那一页打断掉（用户拖到一半点了底栏）：
+     * 摘掉临时页、两页归位，后面的转场才能从干净状态开始。
+     */
+    private fun abortPageDrag() {
+        val s = pageDrag ?: return
+        pageDrag = null
+        s.newView.animate().cancel()
+        s.oldView.animate().cancel()
+        if (s.newView.parent === pageContainer) pageContainer.removeView(s.newView)
+        s.newView.translationX = 0f
+        s.newView.alpha = 1f
+        s.oldView.translationX = 0f
+        s.oldView.alpha = 1f
     }
 
     /** 让底栏高亮与当前 tab 保持一致；找不到对应项时（如剪贴板等非底栏功能）不动。 */
@@ -1576,6 +1984,31 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         }
     }
 
+    /**
+     * 拉起「电脑→手机」画面推流（幂等：电脑端重复 start 会直接返回）。
+     *
+     * 进入投屏页时必须调用 —— 不管是首次构造、还是从别的页面切回来
+     * （后者页面是缓存的，不会重新走 getMirrorView）。
+     * 同时把按钮文案校准成「停止电脑投屏」，与真实状态一致。
+     */
+    private fun ensurePcStreamRunning() {
+        try {
+            ConnectionManager.sendMediaCommand("pc_stream_start")
+            ConnectionManager.startPcFramePolling(controlMode = true)
+            mirrorPcStreamOn = true
+            pageCache[8]?.findViewById<Button>(R.id.btnStopPcStream)?.text = "停止电脑投屏"
+        } catch (_: Exception) {
+        }
+    }
+
+    // syncBottomBarVisibilityToTab() 已删除（2026-10-12）：
+    // 它的规则是「底栏只在 tab 0/16/18 显示」，但底栏是**所有页面共用的主导航**，
+    // 只有全屏类模式（投屏全屏 / 键盘全屏）才隐藏它。按 tab 收口会把投屏页(8)、
+    // 文件管理(11)、通知(10) 等页面的底栏一起藏掉 —— 用户报的
+    // 「从全屏切换回来后底部栏消失了」就是这个函数干的。
+    // 现在底栏可见性只有两个来源：① buildBottomBar() 初始设为 VISIBLE；
+    // ② 全屏类模式进入时 GONE、退出时按**进入前的可见性快照**还原。
+
     private fun cleanupPageResources(oldIndex: Int) {
         when (oldIndex) {
             8 -> { // 投屏页
@@ -1586,12 +2019,13 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 ConnectionManager.stopPcAudioPolling()
                 // 退出全屏并清空画面
                 if (isMirrorFullscreen) exitMirrorFullscreen()
-                // ⚠️ 不要再把 mirrorFrame 设 GONE：它现在常驻可见、靠 weight=1 占满
-                // 剩余空间（对齐摄像头页）。设 GONE 会让下次进页面时画面区高度塌成 0，
-                // 「全屏 / 停止投屏」两个按钮被顶到页面顶部 —— 用户报的「投屏依然不好」。
-                // 只清 bitmap + 提示文字，重新进页面时自然回到「正在连接…」状态。
+                // 离开投屏页：把画面区收回 GONE。
+                // 需求（用户 2026-10-11）：「投屏里的预览去掉，只留下全屏按钮」——
+                // mirrorFrame 平时就不该显示，只有点全屏时才由 enterMirrorFullscreen 打开。
+                // 所以这里必须设回 GONE，否则下次进页面又会出现一块预览区。
                 mirrorImageView?.setImageBitmap(null)
-                pageCache[8]?.findViewById<TextView>(R.id.mirrorStatus)?.text = "未启动"
+                pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.visibility = View.GONE
+                pageCache[8]?.findViewById<TextView>(R.id.mirrorStatus)?.text = ""
             }
             9 -> { // 摄像头页
                 ConnectionManager.sendAction("camera_stop", emptyMap())
@@ -1805,6 +2239,58 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         return netRateText(cumulative - prevVal, atMs - prevAt)
     }
 
+    /**
+     * 把一份 [ConnectionManager.PcStatus] 填进主页「电脑状态」四宫格。
+     *
+     * 抽出来是因为有两条路径要填同一组控件：
+     *   1. pcStatus 状态流每次推送（运行期刷新）；
+     *   2. 主页视图刚建好时垫一次当前值（[seedHomePcStats]）。
+     * 两处格式必须一致，所以只留这一份实现，别再各写一遍。
+     */
+    private fun fillHomePcStats(page: View, st: ConnectionManager.PcStatus) {
+        page.findViewById<TextView>(R.id.pcCpuText)?.text =
+            if (st.cpu > 0f) "${st.cpu.toInt()}%" else "--"
+        page.findViewById<TextView>(R.id.pcMemText)?.text =
+            if (st.mem > 0f) "${st.mem.toInt()}%" else "--"
+        page.findViewById<TextView>(R.id.pcUpText)?.text =
+            if (st.netSent > 0L) fmtUploadSpeed(st.netSent, st.at) else "--"
+        page.findViewById<TextView>(R.id.pcDownText)?.text =
+            if (st.netRecv > 0L) fmtDownloadSpeed(st.netRecv, st.at) else "--"
+    }
+
+    /**
+     * 主页视图刚建出来时，用 pcStatus 的**当前值**先垫一遍，避免闪 "--"。
+     *
+     * 背景：连接状态一变就 `pageCache.remove(0)`，下次进主页会重建视图，
+     * 新视图的初始文字是 "--"，要等 pcStatus 下一次推送才有数据 ——
+     * 从别的页面切回主页时那一下就是用户报的「电脑信息显示会一会的消失」。
+     *
+     * ⚠️ 这里读的是 StateFlow 的当前值（`value`），不是 collect：
+     * 视图构造期间挂收集器会拿到一个还没 addView 的视图，且会与 setupFlows 里
+     * 那个收集器重复。只补一次快照，后续仍然由流负责。
+     *
+     * ⚠️ CPU / 内存可以直接垫（纯展示值）。**速率不能**：
+     * `fmtUploadSpeed` 会写 `lastNetSent/lastNetAtSent` 这组采样点，构造期调它等于
+     * 把采样点提前挪到"现在"，下一次流推送算出来的差值就被吃掉，速率会偏低甚至为 0。
+     * 所以速率格只在**已经有采样点**时按差值算一次纯展示值，且不碰采样点。
+     */
+    private fun seedHomePcStats(page: View) {
+        val st = ConnectionManager.pcStatus.value
+        page.findViewById<TextView>(R.id.pcCpuText)?.text =
+            if (st.cpu > 0f) "${st.cpu.toInt()}%" else "--"
+        page.findViewById<TextView>(R.id.pcMemText)?.text =
+            if (st.mem > 0f) "${st.mem.toInt()}%" else "--"
+        // 用已有采样点算一次显示值，**不更新** lastNet* —— 采样点的推进只归流那条路径
+        page.findViewById<TextView>(R.id.pcUpText)?.text =
+            if (st.netSent > 0L && lastNetAtSent > 0L && st.at > lastNetAtSent) {
+                netRateText(st.netSent - lastNetSent, st.at - lastNetAtSent)
+            } else "--"
+        page.findViewById<TextView>(R.id.pcDownText)?.text =
+            if (st.netRecv > 0L && lastNetAtRecv > 0L && st.at > lastNetAtRecv) {
+                netRateText(st.netRecv - lastNetRecv, st.at - lastNetAtRecv)
+            } else "--"
+    }
+
     // ============================== 圆形揭示转场 ==============================
 
     /**
@@ -1883,8 +2369,15 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
 
     private var activeSlide: SlideSnapshot? = null
 
-    /** 被打断的转场「加速收尾」用的时长：远短于正常时长，让新转场尽快接管。 */
-    private val RUSH_MS get() = animMs(140L)
+    /**
+     * 被打断的转场「收尾」用的时长。
+     *
+     * 原来 140ms：短到几乎看不见过程，一帧一晃就完了，观感是「硬切」而不是「收住」。
+     * 打断要读得出来是**一次有方向的收尾**，得给足一个能看清的弧线；
+     * 同时又要明显短于正常转场（SLIDE_MS），否则新页面会等它，手感变粘。
+     * 取 220ms：约为正常平移的 55%，配合 DecelerateInterpolator 是一条干净的减速尾巴。
+     */
+    private val RUSH_MS get() = animMs(220L)
 
     /** 容器里最上面那层 = 当前正在显示（或正在揭示）的页面。 */
     private fun topPage(): View? =
@@ -2074,19 +2567,42 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         }
         activeSlide?.let { st ->
             activeSlide = null
-            st.inn.animate().cancel()
-            st.out.animate().cancel()
-            st.inn.animate().translationX(0f)
+            // ⚠️ 打断的质量全在这几行，别随手改：
+            //
+            // 原来是这样（劣质感的来源）：
+            //   st.inn.animate().cancel(); st.out.animate().cancel()
+            //   st.inn.animate().translationX(0f).setDuration(RUSH_MS)...
+            // 两个问题：
+            //   1) `ViewPropertyAnimator.cancel()` 会把**部分属性直接跳到终值**
+            //      （不是停在半路）。cancel 完立刻又 .animate() 一条新动画，
+            //      起点已经不是用户看到的那个位置了 —— 画面会「啪」地跳一下。
+            //      这是「打断动画太劣质」的主要来源。
+            //   2) 收尾只给 RUSH_MS 且**没设插值器**（默认线性），
+            //      连匀减速都没有，收得又急又硬。
+            //
+            // 现在：不 cancel 旧动画，而是**用新目标覆盖同一批属性**。
+            //   `ViewPropertyAnimator` 对同一个 View 再次 animate() 会从
+            //   「当前实际值」继续（旧的自动作废），起点连续、不跳变；
+            //   配上减速曲线，读起来是「被打断后顺势收住」，而不是硬切。
+            val rushCurve = android.view.animation.DecelerateInterpolator(1.8f)
+            st.inn.animate()
+                .translationX(0f)
                 .setDuration(RUSH_MS)
+                .setInterpolator(rushCurve)
                 .withEndAction {
                     if (st.out !== target && st.out.parent === pageContainer) pageContainer.removeView(st.out)
                 }
                 .start()
-            // ⚠️ 若「滑出页」正是这次要切过去的目标，就别再把它滑走了 ——
+            // ⚠️ 若「滑出页」正好是这次要切过去的目标，就别再把它滑走 ——
             //    它马上会被新转场重新装进容器并滑入，两个动画会互相打架。
+            // ⚠️ alpha 保持 1f、**不要淡出**：半透明会把压在下面的缓存页透出来
+            //    （用户报过「渐隐时背景出现一个网页」）。这处之前漏改，还是 0.72f。
             if (st.out !== target) {
-                st.out.animate().translationX(st.outEndX).alpha(0.72f)
+                st.out.animate()
+                    .translationX(st.outEndX)
+                    .alpha(1f)
                     .setDuration(RUSH_MS)
+                    .setInterpolator(rushCurve)
                     .start()
             }
         }
@@ -2175,15 +2691,13 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         if (out.size >= STAGGER_MAX_ITEMS || depth > 8) return
         // ⚠️ INVISIBLE（View.INVISIBLE）要照收，只有 GONE 才跳过。
         //
-        // 投屏页的画面区 mirrorFrame 在 XML 里写的是 `visibility="gone"`，
-        // 真正开始投屏时才改成 VISIBLE。而 collectStaggerItems 是在**页面进入那一刻**
-        // （进页面时画面区还没开）跑的。原来第一行就 `visibility != VISIBLE → return`，
-        // 于是预览区被整个跳过、不参与交错 → 用户报「预览区域没有逐渐显示的动画」：
-        // 它是整页唯一硬出现的块，跟其它组件的节奏明显不一致。
+        // 投屏页的画面区 mirrorFrame 在 XML 里就是 `visibility="gone"`，而且**一直保持 GONE**：
+        // 需求（用户 2026-10-11）是「预览去掉、只留全屏按钮」，所以它只在点全屏时由
+        // enterMirrorFullscreen 临时打开。collectStaggerItems 在页面进入那一刻跑，
+        // 那时它必然是 GONE —— 直接跳过是对的（它不属于页面的开场渐显内容）。
         //
-        // 改法：收集阶段**先不按可见性过滤**，统一收进来；真正置 alpha=0 之前
-        // 再把当前不可见（GONE）的项排除掉 —— 这样「进入页面时开着、之后才开」的块
-        // 也能正常参与，而 GONE 的项不会被设成 alpha=0 后卡住看不见。
+        // 下面保留「GONE 才 return」这条规则：INVISIBLE 的项照收，
+        // 避免把「进入时 INVISIBLE、随后转 VISIBLE」的块漏掉导致它硬出现。
         if (v.visibility == View.GONE) return
         if (v is android.widget.AdapterView<*>) {
             if (depth > 0) out.add(v)
@@ -2394,6 +2908,14 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         root.addView(statusBox, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
+        // ⚠️ 四宫格用**当前已知的** pcStatus 立即填一遍，不要留 "--" 等下一次推送。
+        // 主页视图在连接状态变化时会被 pageCache.remove(0) 丢弃并重建，重建后若只靠
+        // pcStatus 流来填，从别的页面切回主页会先闪一段 "--"（用户看到的
+        // 「电脑的信息显示会一会的消失」）。这里直接读 StateFlow 的当前值垫上，
+        // 视图一建出来就是完整数据。
+        // ⚠️ 必须在 `root.addView(statusBox)` **之后**调用：findViewById 只能命中
+        //    已经挂进 root 这棵树里的控件，放在 addView 之前会全部返回 null、白垫一次。
+        seedHomePcStats(root)
 
         
 
@@ -2563,9 +3085,11 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
                 isClickable = true
-                setPadding(dp(8), dp(14), dp(8), dp(14))
+                // 用户 2026-10-12：「底部栏缩小一些」。竖向内边距 14→8dp（原本 14dp×2 把
+                // 整条底栏撑得很高），图标 26→23。横向保持 8dp 以免点击区太窄。
+                setPadding(dp(8), dp(8), dp(8), dp(8))
             }
-            val icon = makeFuncIcon(func, 26, resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            val icon = makeFuncIcon(func, 23, resolveAttrColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             cell.addView(icon)
             cell.setOnClickListener {
                 // ⚠️ 这里**不再防抖吞点击**：连点要能打断正在播的转场
@@ -2614,17 +3138,26 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             )
         }
 
-        val w = dp(64)
-        val h = dp(32)
-        indicator.layoutParams = indicator.layoutParams.apply {
-            width = w
-            height = h
+        // ⚠️ 与 activity_main.xml 里 bottomIndicator 的 56dp x 28dp 保持一致
+        //（用户 2026-10-12 缩小底栏：64x32 → 56x28）。这里会覆盖 XML，改一处必须改两处。
+        val w = dp(56)
+        val h = dp(28)
+        // ⚠️ 只有尺寸**真的变了**才写 layoutParams。
+        // 每次点击都赋一遍（哪怕值没变）会触发一次 requestLayout：布局在动画途中重跑，
+        // 胶囊会被按新的 left 重新摆一次，跟正在跑的 x/y 动画互相打架 ——
+        // 表现就是「切换动画不对」（胶囊跳一下 / 走到一半被拽回去）。
+        if (indicator.layoutParams.width != w || indicator.layoutParams.height != h) {
+            indicator.layoutParams = indicator.layoutParams.apply {
+                width = w
+                height = h
+            }
         }
         val left = (target.left + (target.width - w) / 2).coerceAtLeast(0).toFloat()
         // y 也要算。只设 x 的话 indicator 会一直贴在栏底，和居中的图标错位。
         val top = ((bar.height - h) / 2).coerceAtLeast(0).toFloat()
 
-        // 先取消上一次没播完的滑动，避免快速连点时两个动画同时改 x/y 打架
+        // ⚠️ 先取消上一次没播完的滑动，避免快速连点时两个动画同时改 x/y 打架。
+        //    取消后 x/y 会停在半路，所以下面一律从**当前实际位置**起跑，不要从理论位置重置。
         indicator.animate().cancel()
 
         if (!animate) {
@@ -2633,16 +3166,21 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             return
         }
 
-        // Q 弹：x 用 Overshoot（超出目标再弹回），y 用减速 —— 只让横向回弹，
-        // 纵向跟着弹会显得整条栏在抖。两个动画分开写就是为了各自设插值。
-        android.animation.ObjectAnimator.ofFloat(indicator, "x", indicator.x, left).apply {
-            duration = 380L
-            interpolator = android.view.animation.OvershootInterpolator(1.35f)
-        }.start()
-        android.animation.ObjectAnimator.ofFloat(indicator, "y", indicator.y, top).apply {
-            duration = 260L
-            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
-        }.start()
+        // 平滑减速到位，不再回弹（用户反馈「去掉弹跳」）：x/y 都用同一条 M3 emphasized 曲线，
+        // 时长也统一 —— 胶囊走一条直线弧线过去，横向不再冲过头再弹回来。
+        val curve = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+        // ⚠️ x/y 必须放进**同一个** AnimatorSet 一起跑。
+        // 原来起两个独立的 ObjectAnimator：各自的 start 时刻差一帧、且被 cancel 时
+        // 只掐断其中一个的话，另一个会把胶囊斜着拽走。合到一起才是「一条直线平移」。
+        android.animation.AnimatorSet().apply {
+            playTogether(
+                android.animation.ObjectAnimator.ofFloat(indicator, "x", indicator.x, left),
+                android.animation.ObjectAnimator.ofFloat(indicator, "y", indicator.y, top)
+            )
+            duration = 320L
+            interpolator = curve
+            start()
+        }
     }
 
     /** 初始化首页连接状态/通道显示（避免 flow 未触发时显示默认值） */
@@ -4676,28 +5214,22 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         val mirrorFrame = v.findViewById<FrameLayout>(R.id.mirrorFrame)
 
         // ===== 电脑→手机投屏：自动启动（S7）=====
-        // Auto-start PC screen mirroring when page is loaded, removing redundant btnFullscreen button per S7
-        status.text = "正在连接电脑画面..."
         // 光轮询是不够的：电脑端那边的"采集+编码"线程得先开起来，否则 /api/frame 一直返回 204，
         // 页面就卡在"正在查看电脑画面"却什么都没。这里直接告诉电脑端开始推流
         // （电脑端 connection_manager 已支持 pc_stream_start 命令，等价于点它界面上那个按钮）。
         ConnectionManager.sendMediaCommand("pc_stream_start")
         ConnectionManager.startPcFramePolling(controlMode = true)
-        // ⚠️ 预览区常驻可见，对齐「共享摄像头」页的 cameraPreview 做法
-        // （那边 FrameLayout 从 XML 起就是 VISIBLE + weight=1，靠内部 status 文字提示状态，
-        //   不用「先 GONE、收到帧再显示」这套）。
+        // 需求（用户 2026-10-11）：「投屏里的预览去掉，只留下全屏按钮。点击全屏后，进入」。
+        // 所以页面上**不再有预览画面区**：mirrorFrame 平时 GONE，不占位、不显示任何状态文字；
+        // 点了「全屏」才把它装进页面并铺满（见 enterMirrorFullscreen）。
         //
-        // 之前这里设 GONE / INVISIBLE 想等第一帧再显示，带来两个问题：
-        //   1. GONE/INVISIBLE 的 View 会被 collectStaggerItems 跳过 → 预览区成了
-        //      整页唯一硬出现的块（用户报「预览区域没有逐渐显示的动画」）；
-        //   2. 预览区不占位时，下面「全屏 / 停止投屏」两个按钮被顶到画面上方，
-        //      页面观感和摄像头页不一致。
-        // 现在：一直 VISIBLE + weight=1 占满剩余空间，黑底空着就空着，
-        // 状态文字（mirrorStatus）叠在中间提示，跟摄像头页同一套观感。
-        mirrorFrame.visibility = View.VISIBLE
-        status.text = "已连接 - 正在查看电脑画面..."
+        // 之前这里常驻 VISIBLE + weight=1 当小窗预览用，副作用就是那行
+        // 「已连接 - 正在查看电脑画面...」一直挂在页面上（用户明确要求去掉）。
+        // 状态文字留给 mirrorStatus，但只在**全屏画面里**作为无信号提示出现。
+        mirrorFrame.visibility = View.GONE
+        status.text = ""
 
-        // 全屏：点击最大化投屏区域，隐藏页面其他组件
+        // 全屏：本页唯一的画面入口（保留按钮，供退出全屏后再次进入）
         fullscreenBtn?.setOnClickListener {
             val hideViews = ArrayList<View>()
             (v as? android.view.ViewGroup)?.let { rg ->
@@ -4729,14 +5261,16 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 ConnectionManager.sendMediaCommand("pc_stream_stop")
                 ConnectionManager.stopPcFramePolling()
                 mirrorImageView?.setImageBitmap(null)
-                status.text = "已停止接收电脑画面"
+                status.text = ""
             } else {
                 mirrorPcStreamOn = true
                 renderPcStreamBtn()
                 ConnectionManager.sendMediaCommand("pc_stream_start")
                 ConnectionManager.startPcFramePolling(controlMode = true)
-                mirrorFrame.visibility = View.VISIBLE
-                status.text = "已连接 - 正在查看电脑画面..."
+                // ⚠️ 这里**不再**把 mirrorFrame 设成 VISIBLE。
+                // 它现在只在全屏时显示（需求：预览去掉、只留全屏按钮）；
+                // 启动推流只是开始收帧，画面要通过点「全屏」才看。
+                status.text = ""
             }
         }
 
@@ -4759,6 +5293,9 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
                     val k = detector.scaleFactor
                     val oldZoom = mirrorZoom
+                    // 下限 1 = 基准 contain（整幅画面完整可见）；放大到 8 倍用于看细节。
+                    // ⚠️ 缩小已经"到顶"了：基准就是完整显示，再往下缩只会让画面更小、黑边更大，
+                    //    所以下限卡在 1。
                     val newZoom = (mirrorZoom * k).coerceIn(1f, 8f)
                     if (newZoom == oldZoom) return true
                     // 以两指焦点为中心缩放：焦点下的图像点保持不动
@@ -4795,6 +5332,12 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         var lastSpan = 0f
         // 双指意图：0=未定 1=拖拽/缩放 2=滚轮
         var twoMode = 0
+        // ⚠️ 本串手势里只要出现过第二根手指，就**再也不移动鼠标**（直到全部抬起）。
+        // 原因：双指缩放/平移时手指不是严格同时落下的 —— 第一根手指的 DOWN 会先
+        // 发一次鼠标移动，第二根手指再落下时，电脑上的光标已经被带偏了。
+        // 用户明确要求「检测到放大缩小都不要移动鼠标」，所以这里用一个闩锁：
+        // 一旦多指介入，整串手势的鼠标移动全部作废。
+        var multiTouchLatch = false
         var accX = 0f
         var accY = 0f
         var spanAcc = 0f
@@ -4818,7 +5361,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             val twoFingers = event.pointerCount >= 2
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_POINTER_DOWN -> {
-                    // 第二根手指落下：重置判定状态，此后不再移动鼠标
+                    // 第二根手指落下：进入多指态，此后本串手势不再移动鼠标
+                    multiTouchLatch = true
                     twoMode = 0; accX = 0f; accY = 0f; spanAcc = 0f; wheelAcc = 0f
                     val m = midOf(event)
                     lastMidX = m[0]; lastMidY = m[1]
@@ -4861,12 +5405,18 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                         }
                         // twoMode==0（还没判定）时什么都不做，更不会移动鼠标
                     } else {
-                        // 单指移动：只移动鼠标位置，不点击
-                        sendMirrorMouseMove(event.x, event.y, frameImg, lastMoveSendTime, moveThrottleMs)
-                            .let { lastMoveSendTime = it }
+                        // 单指移动：只移动鼠标位置，不点击。
+                        // ⚠️ multiTouchLatch 为真说明这一串手势本来就是缩放/平移
+                        //    （第二根手指抬起后又会回到「单指」）—— 这时不能再动鼠标，
+                        //    否则松手前的那一下会把光标甩到别处。
+                        if (!multiTouchLatch) {
+                            sendMirrorMouseMove(event.x, event.y, frameImg, lastMoveSendTime, moveThrottleMs)
+                                .let { lastMoveSendTime = it }
+                        }
                     }
                 }
                 android.view.MotionEvent.ACTION_DOWN -> {
+                    multiTouchLatch = false
                     twoMode = 0; accX = 0f; accY = 0f; spanAcc = 0f; wheelAcc = 0f
                     sendMirrorMouseMove(event.x, event.y, frameImg, lastMoveSendTime, moveThrottleMs)
                         .let { lastMoveSendTime = it }
@@ -4874,7 +5424,14 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 android.view.MotionEvent.ACTION_POINTER_UP,
                 android.view.MotionEvent.ACTION_UP,
                 android.view.MotionEvent.ACTION_CANCEL -> {
+                    // ⚠️ 这里**不能**清 multiTouchLatch：ACTION_POINTER_UP 抬起一根后
+                    //    手势还没结束（剩下一根手指继续 MOVE），清了就会又开始移动鼠标。
+                    //    闩锁只在下一串手势的 ACTION_DOWN 复位。
                     twoMode = 0; accX = 0f; accY = 0f; spanAcc = 0f; wheelAcc = 0f
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_UP ||
+                        event.actionMasked == android.view.MotionEvent.ACTION_CANCEL) {
+                        multiTouchLatch = false
+                    }
                 }
             }
             true
@@ -4888,31 +5445,44 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         bindMirrorMouseButton(v.findViewById(R.id.btnMirrorMouseLeft), "down", "up")
         bindMirrorMouseButton(v.findViewById(R.id.btnMirrorMouseRight), "rightdown", "rightup")
 
-        // 将 ImageView 添加到页面（插入到状态文本后面）
-        val parent = status.parent as? android.view.ViewGroup
-        val statusIndex = parent?.indexOfChild(status) ?: -1
-        if (parent != null && statusIndex >= 0) {
-            parent.addView(frameImg, statusIndex + 1)
-        }
+        // ⚠️ 不再「进页面即全屏」。
+        // 需求（用户 2026-10-11）：「投屏里的预览去掉，只留下全屏按钮。点击全屏后，进入」。
+        // 所以画面 ImageView 只装好、不显示；由「全屏」按钮点击时才 enterMirrorFullscreen。
+        // ⚠️ mirrorPreview（XML 里的 SurfaceView）在本方向（电脑→手机）**没用**，
+        //    真正画帧的是这个 ImageView，别把帧往 SurfaceView 上送。
+        mirrorFrame.addView(
+            frameImg,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        // 叠放次序：画面在最下，其上依次是状态文字、退出按钮、操控按钮
+        frameImg.bringToFront()
+        v.findViewById<TextView>(R.id.mirrorStatus)?.bringToFront()
+        v.findViewById<Button>(R.id.btnMirrorFullscreenExit)?.bringToFront()
+        v.findViewById<LinearLayout>(R.id.mirrorFullCtrlRow)?.bringToFront()
 
         return v
     }
 
     // ============================== 电脑画面：缩放 / 平移 / 鼠标 ==============================
 
-    /** "自适应铺满"的基准缩放（FIT_CENTER 那个 min 比例） */
     /**
-     * 基准缩放：**铺满（cover）**，不是「完整显示」。
+     * 基准缩放：**完整显示（contain）** —— 取 min，整幅电脑画面刚好放进屏幕。
      *
-     * 原来用 `minOf(w/imgW, h/imgH)` = contain：竖屏时投屏区是窄长条，
-     * 而电脑画面是 16:9 宽画幅，于是画面上下各留一大截黑边、中间只占很小一块 ——
-     * 用户报的「进入投屏后竖屏预览电脑画面的那个组件出来手机依然不对」。
-     * 预览窗口的意义就是看画面，改成 cover（取 max）后画面铺满整个预览区，
-     * 超出部分由 ImageView 自身裁掉，不会再看到黑边。
+     * 需求（用户 2026-10-11，明确选择）：「默认就完整显示整屏」。
+     * 于是长宽比不一致时四周/两侧会留黑边（电脑 1366x768 = 1.78，
+     * 手机横屏 2340x1080 = 2.17 → 左右各约 10%），用户已确认这个黑边可以接受。
+     *
+     * 历史：更早用的是 `minOf`（contain），后来一度改成 `maxOf`（cover，铺满但裁掉四周），
+     * 当时的理由是"预览窗口的意义就是看画面，铺满不留黑边"。
+     * 现在需求反过来 —— 要看**全**屏内容，所以回到 contain。
+     * ⚠️ 改这个值会同时影响「双指缩放的基准」和「平移边界」，别只看显示效果就改。
      */
     private fun mirrorBaseScale(viewW: Float, viewH: Float): Float {
         if (mirrorImgW <= 0f || mirrorImgH <= 0f || viewW <= 0f || viewH <= 0f) return 1f
-        return maxOf(viewW / mirrorImgW, viewH / mirrorImgH)
+        return minOf(viewW / mirrorImgW, viewH / mirrorImgH)
     }
 
     /** 把平移限制在画面范围内（缩放为 1 时不允许平移，否则会拖出黑边） */
@@ -4930,15 +5500,31 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     /** 按 基准铺满 + 用户缩放 + 用户平移 重算 ImageView 的变换矩阵 */
     private fun applyMirrorTransform() {
         val iv = mirrorImageView ?: return
-        val d = iv.drawable ?: return
+        val d = iv.drawable ?: run {
+            Log.i(TAG_MIRROR_TF, "applyMirrorTransform: 无 drawable，跳过")
+            return
+        }
         if (d.intrinsicWidth <= 0 || d.intrinsicHeight <= 0) return
         mirrorImgW = d.intrinsicWidth.toFloat()
         mirrorImgH = d.intrinsicHeight.toFloat()
         val vw = iv.width.toFloat()
         val vh = iv.height.toFloat()
-        if (vw <= 0f || vh <= 0f) return
+        if (vw <= 0f || vh <= 0f) {
+            Log.i(TAG_MIRROR_TF, "applyMirrorTransform: 视图尺寸为 0（w=$vw h=$vh），跳过")
+            return
+        }
         clampMirrorPan()
         val s = mirrorBaseScale(vw, vh) * mirrorZoom
+        // 诊断日志：只在关键数值**变化**时打一条，避免跟随 60fps 刷屏。
+        // 排查「画面尺寸不对/黑边异常」时用：adb logcat -s PhoneHubMirrorTf
+        val sig = "${vw.toInt()}x${vh.toInt()}/${mirrorImgW.toInt()}x${mirrorImgH.toInt()}/$s"
+        if (sig != lastMirrorTfSig) {
+            lastMirrorTfSig = sig
+            Log.i(TAG_MIRROR_TF,
+                "视图=${vw.toInt()}x${vh.toInt()} 图像=${mirrorImgW.toInt()}x${mirrorImgH.toInt()} " +
+                "基准=${mirrorBaseScale(vw, vh)} 缩放=$mirrorZoom 总缩放=$s " +
+                "渲染=${(mirrorImgW * s).toInt()}x${(mirrorImgH * s).toInt()} 全屏=$isMirrorFullscreen")
+        }
         val m = android.graphics.Matrix()
         m.setScale(s, s)
         m.postTranslate((vw - mirrorImgW * s) / 2f + mirrorPanX,
@@ -5578,8 +6164,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             if (filtered.isEmpty()) {
                 empty.visibility = View.VISIBLE
                 empty.text = when {
-                    sourceList.isEmpty() -> "暂无通知"
-                    filterPkg != null -> "「${appLabel(filterPkg!!)}」暂无通知"
+                    sourceList.isEmpty() -> "无通知"
+                    filterPkg != null -> "「${appLabel(filterPkg!!)}」无通知"
                     else -> "无匹配结果"
                 }
                 targetList.adapter = null
@@ -7212,14 +7798,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         lifecycleScope.launch {
             ConnectionManager.pcStatus.collect { st ->
                 val p = pageCache[0] ?: return@collect
-                p.findViewById<TextView>(R.id.pcCpuText)?.text =
-                    if (st.cpu > 0f) "${st.cpu.toInt()}%" else "--"
-                p.findViewById<TextView>(R.id.pcMemText)?.text =
-                    if (st.mem > 0f) "${st.mem.toInt()}%" else "--"
-                p.findViewById<TextView>(R.id.pcUpText)?.text =
-                    if (st.netSent > 0L) fmtUploadSpeed(st.netSent, st.at) else "--"
-                p.findViewById<TextView>(R.id.pcDownText)?.text =
-                    if (st.netRecv > 0L) fmtDownloadSpeed(st.netRecv, st.at) else "--"
+                fillHomePcStats(p, st)
             }
         }
 
@@ -7399,11 +7978,10 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 val bmp = android.graphics.BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
                 if (bmp != null) {
                     withContext(Dispatchers.Main) {
-                        // 收到第一帧才把画面层显示出来（离开本页后 pageCache[8] 仍在，
-                        // 所以只在当前确实停在投屏页时才动它的可见性）。
-                        if (currentTab == 8) {
-                            pageCache[8]?.findViewById<FrameLayout>(R.id.mirrorFrame)?.visibility = View.VISIBLE
-                        }
+                        // ⚠️ 这里**不再**把 mirrorFrame 设成 VISIBLE。
+                        // 需求（用户 2026-10-11）：「投屏里的预览去掉，只留下全屏按钮」——
+                        // mirrorFrame 现在只在全屏时才显示（由 enterMirrorFullscreen 打开）。
+                        // 原来这里收到第一帧就点亮它，等于绕过全屏又冒出一块预览区。
                         mirrorImageView?.setImageBitmap(bmp)
                         // 新帧尺寸可能变了（切画质/转屏），重新套一遍缩放平移
                         applyMirrorTransform()

@@ -92,13 +92,19 @@ class StatDualValue(QWidget):
         setFont(t, 11)
         layout.addWidget(t)
 
-        # 上行 / 下行两行；用 ↑ ↓ 前缀区分方向，颜色跟随主题文字色
+        # 上行 / 下行**横向并排**；用 ↑ ↓ 前缀区分方向，颜色跟随主题文字色
+        # 需求：原来上下两行堆着排，用户要求改成横向排列 —— 两个数字并排一行更紧凑，
+        # 也跟这一格的高度更配（纵向两行会把卡片撑高、和旁边的进度条卡片不齐）。
+        rate_row = QHBoxLayout()
+        rate_row.setSpacing(10)
         self.up_label = BodyLabel("↑ --")
         setFont(self.up_label, 11, QFont.Bold)
         self.down_label = BodyLabel("↓ --")
         setFont(self.down_label, 11, QFont.Bold)
-        layout.addWidget(self.up_label)
-        layout.addWidget(self.down_label)
+        rate_row.addWidget(self.up_label)
+        rate_row.addWidget(self.down_label)
+        rate_row.addStretch()
+        layout.addLayout(rate_row)
         self._apply_color()
 
     def _apply_color(self):

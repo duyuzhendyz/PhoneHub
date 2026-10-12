@@ -4,8 +4,8 @@
   · `desktop/mirror_server.py`  监听 **5423**（`PHONEHUB_MIRROR_PORT` 可覆盖），路由
     `/upload /audio /audio_start /audio_stop /audio_stream /remote_tap /remote_swipe
      /record/start /record/stop /start /stop /status /stream /frame.jpg /live /output/<f>`
-  · `desktop/live_window.py`   「手机屏幕」窗口（tkinter）：画面、声音、录制开关、
-    两点滑动、方向键校准都在它里面（与参考工程一致，服务开始录制时自动拉起）
+  · `desktop/live_window.py`   「手机屏幕」窗口（**PyQt5**，与主程序同一套主题层）：
+    画面、声音、录制开关、两点滑动、方向键校准都在它里面（服务开始录制时自动拉起）
 
 本页只负责三件事：**自动**保证这个服务在跑、打开「手机屏幕」窗口、显示 `/status` 与录制控制。
 （2026-10-06 精简：删掉了「启动/停止投屏服务」——服务本来就会自动拉起，单给它一个开关
@@ -381,7 +381,7 @@ class ScreenMirrorPage(QWidget):
                           parent=self, duration=6000, position=InfoBarPosition.TOP)
 
     def _open_live_window(self):
-        """打开参考工程那个「手机屏幕」窗口（tkinter，独立进程）。
+        """打开「手机屏幕」窗口（PyQt5，独立进程）。
 
         2026-10-06：合并了原来的「浏览器打开 /live」按钮 —— 窗口起不来就自动退回浏览器，
         界面上只留一个"看画面"的入口。

@@ -463,9 +463,23 @@ QPushButton:checked {
 }
 QPushButton#danger { background: %(danger)s; color: %(danger_text)s; border-color: %(danger)s; }
 QPushButton#danger:hover { background: %(danger_hover)s; }
-QPushButton#flat { background: transparent; border: none; color: %(select)s; padding: 4px 7px; }
-QPushButton#flat:hover { text-decoration: underline; }
-QPushButton#flat:disabled { color: %(text_disabled)s; }
+/* 「文字按钮」(`#flat`)：投屏页那一批小按钮用它。
+   需求：用户说这些按钮是「蓝色的条条的按钮」，要**真正的按钮**。
+   原来是无底色、无描边、只有蓝字 + hover 下划线 —— 一屏十几个排下来像一排蓝色链接，
+   既不像按钮、也看不出边界。现在给它一套完整的按钮外观：
+     常态 = 浅底 + 描边 + 正常文字色（不再是蓝字，蓝色留给真正的主操作）
+     hover = 加深底色 + 强调色描边
+     pressed = 更深一档
+   这样它和 `#primary` 的关系变成「次级按钮 vs 主按钮」，层次仍在但都是按钮。 */
+QPushButton#flat {
+    background: %(btn)s; border: 1px solid %(btn_border)s;
+    border-radius: %(r_sm)dpx; color: %(text)s; padding: 4px 9px;
+}
+QPushButton#flat:hover { background: %(btn_hover)s; border-color: %(select)s; }
+QPushButton#flat:pressed { background: %(btn_press)s; border-color: %(select)s; }
+QPushButton#flat:disabled {
+    background: %(btn_dis)s; color: %(text_disabled)s; border-color: %(btn_dis_border)s;
+}
 QToolButton {
     background: transparent; border: 1px solid transparent;
     border-radius: %(r_sm)dpx; padding: 2px 4px;
@@ -631,6 +645,15 @@ QPushButton#navItem {
 }
 QPushButton#navItem:hover { background: %(nav_hover)s; }
 QPushButton#navItem:checked { background: %(nav_sel)s; }
+/* 需求：左侧导航选中时会出现一个**虚线围成的框**。
+   那不是选中态（选中态是上面的 :checked 底色），而是 Qt 的**焦点框**
+   （Windows 主题下给有键盘焦点的按钮画一圈虚线 focus rect）。
+   用 :focus 显式把边框画成和常态一样，覆盖掉默认的虚线；选中反馈只由底色表达。
+   ⚠️ 不能只写 `outline: 0`：Qt 的 QSS 不认 outline 属性，虚线来自样式自绘的
+   focus rect，必须把 border 明确写出来才会被盖住。 */
+QPushButton#navItem:focus { border: none; background: transparent; }
+QPushButton#navItem:focus:hover { background: %(nav_hover)s; }
+QPushButton#navItem:focus:checked { background: %(nav_sel)s; }
 QWidget#titleBar { background: %(window)s; border-bottom: 1px solid %(frame_border)s; }
 QLabel#titleText { background: transparent; font-weight: 600; }
 QLabel#statusText { background: transparent; color: %(text_dim)s; }

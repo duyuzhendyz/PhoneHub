@@ -2801,16 +2801,24 @@ class ConnectionManager(QObject):
                 monitor = sct.monitors[1]
                 shot = sct.grab(monitor)
                 img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                # 全屏分辨率推流，高分辨率时缩放到 960 宽（原 1280 单帧太慢）
-                # 用 BOX 而非 BILINEAR：降采样时 BOX 是面积平均，实测快 22%
-                # （45.2ms → 35.4ms）且细节保留更好，不会像 BILINEAR 那样欠采样。
+                # 推流分辨率与质量。
+                #
+                # ⚠️ 2026-10-11 上调（用户报两次「画面很模糊」）：
+                #    原来是 max_w=960 + quality 60。这台机器屏幕只有 1366x768，
+                #    旧参数会把它**压到 960x540**（缩掉 30% 的像素），再叠一道 q60 压缩，
+                #    两层损失就是"看什么都虚"。
+                #    现在 max_w=1920（≥ 本机 1366，等于**按原生发、不再缩放**）+ quality 85：
+                #      · 1920 是常见 1080p 屏的原生宽度，也是手机横屏 2340 宽视口的合理上限 ——
+                #        给到 1920 就不会因为推流端缩小而在手机侧被强行放大；
+                #      · quality 85 是 JPEG 的收益拐点，再高体积涨得快而肉眼几乎无差。
+                #    用 BOX 而非 BILINEAR：降采样时 BOX 是面积平均，更快且细节保留更好。
                 w, h = img.size
-                max_w = 960
+                max_w = 1920
                 if w > max_w:
                     ratio = max_w / w
                     img = img.resize((max_w, int(h * ratio)), Image.BOX)
                 buf = io.BytesIO()
-                img.save(buf, format='JPEG', quality=60)
+                img.save(buf, format='JPEG', quality=85)
                 frame_data = buf.getvalue()
                 with self._frame_lock:
                     self._latest_frame = frame_data

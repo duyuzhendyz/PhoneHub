@@ -118,34 +118,42 @@
             android:orientation="horizontal" />
     </HorizontalScrollView>
 
-    <!-- 当前通知列表 -->
-    <ListView
-        android:id="@+id/notifActiveList"
+    <!-- 列表区：两个 ListView 与「无通知」提示叠在一起。
+         ⚠️ 空状态必须**叠在列表之上**，不能像原来那样作为一个普通子项排在两个
+         layout_weight=1 的 ListView 后面 —— 那样两个列表已把剩余高度吃光，
+         提示文字被压成 0 高度，用户永远看不到「无通知」。 -->
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1"
-        android:scrollbars="vertical"
-        android:divider="?attr/colorOutlineVariant"
-        android:dividerHeight="1dp" />
+        android:layout_weight="1">
 
-    <!-- 历史记录列表 -->
-    <ListView
-        android:id="@+id/notifHistoryList"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:scrollbars="vertical"
-        android:divider="?attr/colorOutlineVariant"
-        android:dividerHeight="1dp"
-        android:visibility="gone" />
+        <!-- 当前通知列表 -->
+        <ListView
+            android:id="@+id/notifActiveList"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:scrollbars="vertical"
+            android:divider="?attr/colorOutlineVariant"
+            android:dividerHeight="1dp" />
 
-    <TextView
-        android:id="@+id/notifEmpty"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="暂无通知"
-        android:textColor="?attr/colorOnSurfaceVariant"
-        android:textSize="13sp"
-        android:layout_gravity="center"
-        android:visibility="gone" />
+        <!-- 历史记录列表 -->
+        <ListView
+            android:id="@+id/notifHistoryList"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:scrollbars="vertical"
+            android:divider="?attr/colorOutlineVariant"
+            android:dividerHeight="1dp"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/notifEmpty"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:text="无通知"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="14sp"
+            android:visibility="gone" />
+    </FrameLayout>
 </LinearLayout>

@@ -97,21 +97,28 @@
 - 图标统一线性矢量 `ic_ph_*.xml`，布局不留 emoji。**`map.html` 有两份要同步**（`app/src/main/assets/` + `desktop/livemap/`）。
 - 本机 Bash 小坑：`md5sum` 会 SIGTERM（用 `stat -c%s` + `diff -q`）；`arp -a`/`ipconfig` 是 GBK。**验证 UI 颜色用 screencap + PIL 采样，别肉眼猜**。别用 `adb shell input tap` 乱点真机。
 
-## 六、副屏（SecondScreen / VirtualDisplay）与「电脑抓屏」性能 —— 2026-10-10
-- **测试程序在 `cs_apps/`**（用户要求先只写测试程序，不碰主工程；源码已写完，**未编译**）。
-  `cs_apps/SecondScreen/`（镜像版，抓主屏给手机看）**方向错了，作废保留**；
-  **正解在 `cs_apps/VirtualDisplay/`**（自带开源 VDD 虚拟显示器驱动 → 真·扩展桌面）。
-- 🔴 **这台机器「抓电脑屏幕」只有一条快路：ffmpeg `gdigrab`**（实测稳定 ~30fps @1024 宽）。
-  - mss + cv2 纯 Python 只有 ~10fps；**dxcam / ffmpeg ddagrab 不可用**（`DXGI_ERROR_UNSUPPORTED`，双显卡 Optimus）；
-    **QSV 硬编不可用**（`Error creating a MFX session: -9`）。
-  - ffmpeg 在 **PATH**：`D:\Program Files\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe`。
-    ⚠️ 旧记录说的 `desktop/ffmpeg/bin/ffmpeg.exe` **已不存在**。
-- 抓屏细节：mss 用 `shot.raw`（bytearray）别用 `shot.bgra`（多拷 4MB/帧）；MJPEG 判新帧用**帧序号**（`time.time()` 在 Windows 只有 ~15.6ms 粒度）。
-- 本机 IP 实测 **192.168.3.62**（旧文档 192.168.3.9 已过时）；手机 192.168.3.60:5555。`F:\spacedesk` 只是残留文件、没注册服务。
+## 六、副屏（SecondScreen / VirtualDisplay）与「电脑抓屏」性能 —— 2026-10-11
+- **测试程序在 `cs_apps/`**（用户要求先不碰主工程）：
+  `SecondScreen` 是镜像版、方向错但保留；`VirtualDisplay` 是 VDD 真副屏版。
+- **VirtualDisplay Android App 已编译并装手机**（`com.ph.virtualdisplay`，v1.0）；PC 服务 `pc/server.py` 端口 5433。
+- 🔴 **复制模式实测**：VDD `<count>2</count>` + `DisplaySwitch.exe /clone`；PnP 两个 VDD monitor（MTT UID256/257）均 Started。首次 clone 逻辑桌面 800×600；按用户要求重启服务前重新应用 clone 后，当前单一逻辑桌面 `DISPLAY20` 为 1366×768 PRIMARY（第二路仍 PnP 启动）。
+  PC ffmpeg 抓帧 1280×960 @ **32.9 fps**；手机从 `192.168.3.60` 连接 `192.168.3.62:5433`，server clients=2（测试本地 viewer + phone）；手机图像与 PC 帧 MAE **4.3/255**；E2E PASS。
+  测试鼠标 API 使用 DRY_RUN，**未测真实鼠标注入**。
+- ⚠️ **这不是实体内屏的复制**：当前 Monitor PnP 显示 `DISPLAY\\LGD043D`（笔记本 LCD）「已断开连接」；Intel/NVIDIA 显示设备均 Started。clone 是两路 VDD 输出之间。不能据此判断显卡硬件坏了，但实体内屏路径没恢复。
+  **不要误报为已在笔记本内屏复制成功**。
+- 配置原件备份：`cs_apps/VirtualDisplay/before_clone_test_vdd_settings.xml`；当前 `C:\VirtualDisplayDriver\vdd_settings.xml` count=2。
+- 抓屏只用 ffmpeg `gdigrab`；mss+cv2 ~10 fps，dxcam/ddagrab/QSV 在该双显卡 Optimus 机器上不可用。
+- 🔴 **虚拟屏刷新率才是「卡」的真凶，不是 gdigrab 上限**：早前 vdd_settings 里 resolutions 的 refresh 写 30 → 虚拟屏跑 30Hz → gdigrab 实测 ~27fps（一度误判成 gdigrab 抓帧上限）。去掉 30Hz、保留 60Hz 后，`PHONEHUB_VD_FPS=60` 实测 **55.5fps**（960/Q10，码率 2.1MB/s）。默认 FPS 已改 60。**教训：先查显示刷新率再怪抓屏后端。** 若还想更低延迟可走 DXGI duplicator（更大改造）。
+- 🔴 **ffmpeg 低延迟 flag 实测全翻车，别再加**：`-flags low_delay` 让 mjpeg 编码器初始化失败（0 帧）；`-fflags nobuffer` + `-vsync 0` 把抓取从 ~24fps 拖到 3fps。当前降延迟只靠两条安全路径：① 降 `PHONEHUB_VD_WIDTH`（默认已 960）+ 提 `PHONEHUB_VD_QSCALE`（默认已 10）→ 单帧 72KB→37KB、码率 1.7→0.89 MB/s；② Flask 响应 `direct_passthrough=True` 让 MJPEG 流不缓冲。
+- 延迟调参实测（虚拟屏 1366×768，抓 960×540）：W1280/Q8=1.70MB/s、W960/Q10=0.89MB/s、W720/Q12=0.45MB/s；想再降延迟把 bat 里 `PHONEHUB_VD_WIDTH=720`+`PHONEHUB_VD_QSCALE=12` 取消注释即可。
 - **虚拟显示现状**：`Root\OrayIddDriver`（向日葵 IDD，微软签名，IddCx 1.2）注册了 10 个虚拟屏槽但**一个都没启用**，且**向日葵软件已卸载** → 孤儿驱动，别走逆向 IOCTL 这条路。
 - **VDD 关键事实**：release 资源名 `VirtualDisplayDriver-x86.Driver.Only.zip`（里面是 **x64**）；
   INF 里 `UmdfExtensions = IddCx0102` → **Win10 19045 可用**；安装走 **nefcon**：`nefconc.exe install <inf> "Root\MttVDD"`；
   控制 = 写 `C:\VirtualDisplayDriver\vdd_settings.xml`（monitors/count + resolutions）+ 重启设备。
+- 🔴 **VDD 虚拟屏分辨率坑**：`vdd_settings.xml` 的 resolutions 列表若把 `800x600` 放第一，Windows 会默认把虚拟屏设成 800×600 小屏（2026-10-11 初见 count=2 扩展时两块都 800×600）。解决：列表里**去掉 800×600**、把目标分辨率(1366×768 / 1280×720)放第一。
+- 🔴 **`DisplaySwitch.exe /clone` 在本机把虚拟屏直接禁用**（拓扑变「单屏」），退化成镜像主屏、虚拟显示器没了。要「真副屏」必须用 **`/extend` + `count=1`**：一块干净虚拟屏当扩展桌面，把窗口拖过去手机就显示那块。clone 与 extend 延迟一样（都是 gdigrab ~24-28fps + 手机 Wi-Fi 抖动），clone 不更快。
+- 🔴 **鼠标映射必须用实时 `current_monitor()`，不能用缓存的 `_monitor_rect`**：显示拓扑变化后旧矩形会让手机把鼠标打到主屏（用户实测「点手机打到主屏 + 光标在主屏闪」）。已改为每次映射都取当前选中显示器（扩展模式=虚拟副屏），`/api/cursor` 同步改。`start_server.bat` 加了启动前 `netstat`+`taskkill` 干掉占用 5433 的旧服务端，避免一直跑旧版。
+- 当前推荐配置（已验证）：`count=1` + `/extend` + 虚拟屏 1366×768；抓虚拟屏 **26.8fps@960/Q10**（码率 1.02MB/s），抓 Intel 主屏 28.5fps。
   官方警告：装/卸大版本显卡驱动前先卸 VDD，否则可能开机黑屏（恢复：`Win+P` / 安全模式 / uninstall）。
 - **枚举显示器要拿「名字」**：ctypes `EnumDisplayMonitors` + `EnumDisplayDevicesW`，名字含 `virtual/idd/indirect/mtt/oray/spacedesk/parsec` 判为虚拟屏。
   ⚠️ 判「VDD 是否已装」只能认 `mttvdd`/`virtual display driver`，否则被 Oray 孤儿驱动误判。
@@ -119,6 +126,12 @@
 - 🔴🔴 **装 VDD 驱动踩的大坑（务必先看）**：
   - **nefcon 返回 3010 = 成功但必须重启**（别当失败）。
   - **不重启就继续折腾 → 虚拟屏会把物理屏顶掉**（`\\.\DISPLAY1` 从 `0x5` 掉到 `0x0`，整机只剩一块 800×600 虚拟屏当主屏）。
-  - **挂起安装状态下显示子系统半坏，什么都修不动**（`SetDisplayConfig`→31、`QueryDisplayConfig`→87、`pnputil` 报「等待重启」、`ChangeDisplaySettingsExW`→-2）—— **只能重启**。
+  - **挂起安装状态下显示子系统半坏**：`SetDisplayConfig`→31/87、`DisplaySwitch` 无效、`pnputil /disable-device` 和 `/restart-device` 报「等待重启」。但后来确认 `pnputil /remove-device "ROOT\DISPLAY\0001"` 可绕过挂起状态、立刻恢复物理屏（详见下一条），所以不是只能重启。
   - **安全网**：`HKLM\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\0001\ConfigFlags=1`（开机禁用）→ 重启后物理屏必回；启用 `enable_vdd.bat`，恢复 `disable_vdd.bat`。
+  - 🔴🔴 **逃生门：`pnputil /remove-device "ROOT\DISPLAY\0001"` 不受「等待重启」限制**（`disable-device` 会被挡），删掉设备节点后**物理屏立刻回来、不用重启**。VDD 再顶掉主屏就用这招。重建节点：`nefconc --create-device-node --hardware-id Root\MttVDD --class-name Display --class-guid {4D36E968-E325-11CE-BFC1-08002BE10318}`（**驱动绑定仍需重启**）。
+  - **编译 cs_apps 的 Android 工程**：PowerShell 里 cmd 被禁 → 直接调 `java.exe` 跑 gradle（完整命令见 `2026-10-10.md`），`--project-dir F:/PhoneHub/cs_apps/<X>/android`。**不能 `--offline`**（appcompat 传递依赖不在缓存）；**必须加阿里云镜像**（`maven.aliyun.com/repository/{gradle-plugin,google,public}`，google() 直连不稳）。
+  - 🔴 **Kotlin：`RectF.width()`/`height()` 是方法不是属性**（`View.getWidth()` 才是属性），写 `r.width` 报 `Function invocation 'width()' expected`。
   - ⚠️ **`.ps1` 必须存 UTF-8 with BOM、`.bat` 存 GBK 且不要 chcp 65001**（Write 工具写的 `.ps1` 是无 BOM UTF-8，PS 5.1 按 ANSI 读会乱码报「字符串缺少终止符」）。转换脚本 `cs_apps/_fix_enc.py`（可重复运行）。
+
+- 🔴 **抓屏后端已换 DXGI Desktop Duplication（ddagrab）**：`cs_apps/VirtualDisplay/pc/server.py` 默认 `PHONEHUB_VD_BACKEND=auto`（优先 ddagrab）。ddagrab 是 libavfilter 源，须 `-f lavfi -i "ddagrab=output_idx=N"` 且输出 d3d11 硬件帧 → 必须 `-vf "hwdownload,format=bgra,scale=W:-2"` + `-pix_fmt yuvj420p` 才能喂 mjpeg。带 ddagrab 的 ffmpeg 在 `D:\Program Files\ffmpeg-master-latest-win64-gpl-shared\bin\`（PATH 那个没有）。虚拟屏实测真 60fps（gdigrab 只 55.5），码率更高（960/Q10≈2.0、720/Q12≈1.2 MB/s）。`output_idx` 自动探测（尺寸+内容 MAE 匹配），歧义用 `PHONEHUB_VD_OUTPUT_IDX` 强制。
+- 🔴 **副屏延迟 0.5s 根因修正**：曾误判为 ffmpeg muxer 攒包（`_bench_concurrent.py` 用「写文件」验证，是错的类比——文件可寻址会攒、管道不可寻址必逐帧写）。`_bench_pipe.py` 严格按 server 真实路径（ffmpeg→stdout 管道→同款 read 循环）复测：无 flush/flush/flush+max_interleave_delta 三种逐帧到达间隔都是中位 1.5ms、最大 ~12ms → **PC 侧管道本就实时**，`-flush_packets 1 -avioflags direct` 在真实路径**无用**（已加但无害）。**真正剩余延迟在手机端解码/显示或 Wi-Fi**：App 流线程逐帧 `BitmapFactory.decodeByteArray` 覆盖 `latest`、UI 12ms 贴最新，解码慢会撑大 TCP 接收缓冲→延迟≈解码耗时。最快无重编手段=降 `WIDTH/QSCALE`（同时减解码耗时与码率）；正解=改 `MainActivity.kt` 解码/渲染（需用户重编）。`/stream` 已加 `Cache-Control: no-cache`+`X-Accel-Buffering: no`。

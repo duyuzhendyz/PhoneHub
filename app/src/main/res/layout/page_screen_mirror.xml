@@ -57,13 +57,14 @@
     <!-- ==================== 电脑 → 手机 ==================== -->
     <TextView android:textSize="12.0sp" android:textColor="?attr/colorPrimary" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginBottom="4.0dip" android:text="电脑 → 手机" />
 
-    <!-- 画面区：与「共享摄像头」页的预览区同一套做法 ——
-         常驻可见（不写 visibility=gone）+ weight=1 占满剩余空间，
-         空画面时就是一层黑底 + 中间叠的 mirrorStatus 提示文字。
-         之前写死 visibility="gone"（等第一帧才显示），导致：
-           1) GONE 的 View 被 collectStaggerItems 跳过 → 画面区是整页唯一硬出现的块；
-           2) 不占位 → 下面「全屏 / 停止投屏」按钮被顶到页面顶部。 -->
-    <FrameLayout android:id="@id/mirrorFrame" android:background="#ff000000" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_marginBottom="8.0dip" android:layout_weight="1.0">
+    <!-- 画面区（**只在全屏时用**）。
+         需求（用户 2026-10-11）：「投屏里的预览去掉，只留下全屏按钮。点击全屏后，进入」。
+         所以这里**不再是页内小预览**：平时由 Kotlin 设成 GONE（不占位、不显示），
+         点「全屏」后 enterMirrorFullscreen 把它撑满整屏作为画面容器。
+
+         ⚠️ 进来时 GONE 是有意的，别再改回常驻可见 —— 那会一直挂着一块黑底和中间那行
+            「已连接 - 正在查看电脑画面...」（用户明确要求去掉那行字）。 -->
+    <FrameLayout android:id="@id/mirrorFrame" android:background="#ff000000" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_marginBottom="8.0dip" android:layout_weight="1.0">
         <SurfaceView android:id="@id/mirrorPreview" android:layout_width="fill_parent" android:layout_height="fill_parent" />
         <TextView android:textSize="14.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:layout_gravity="center" android:id="@id/mirrorStatus" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="未启动" />
         <!-- 全屏叠加控件：压在黑色画面上，必须保留自带的半透明黑底 + 浅色文字。

@@ -977,6 +977,10 @@ def api_start():
     global _mirror_mode
     _ensure_threads()
     _mirror_mode = str(request.args.get("mode", "0"))
+    # 新会话开始：丢掉上一次的底图。否则手机端换分辨率/旋转后，
+    # 头几帧瓦片会贴到尺寸不符的旧底图上（虽然 _compose_tiles 会拒绝并回 409，
+    # 但主动清掉能让第一次贴图就成功，少一轮往返）。
+    _set_base_frame(None)
     _note_client(request.remote_addr, explicit_start=True)
     _start_recording(request.remote_addr)
     return jsonify({"status": "started", "recording_id": _recording_id})
@@ -998,6 +1002,9 @@ def api_stop():
         _finish_recording_locked()
     _active_client = None
     _session_stopped = True
+    # 会话结束：释放底图（一张 1080p 底图约 7.5MB，挂着纯浪费），
+    # 下次会话必然从整帧重新建底图。
+    _set_base_frame(None)
     # 手机点了「停止投屏给电脑」→ 电脑端那块「手机屏幕」预览窗口也应该跟着关掉，
     # 不要留一个停在最后一帧的窗口在那儿（用户明确要求）。
     # 关窗后桌面投屏页的每秒轮询会发现窗口没了并复位自己的按钮状态。
@@ -1251,9 +1258,92 @@ def record_stop():
     return jsonify({"ok": True})
 
 
+# ─────────────────── 增量传输：常驻帧缓冲 ───────────────────
+#
+# 手机端只发变化的瓦片，这里维护一张完整的 BGR 底图，收到瓦片就贴上去。
+# /stream、录制、/live 拿到的都是**合成后的完整帧**，下游完全不用知道增量协议。
+_base_lock = threading.Lock()
+_base_frame = None          # np.ndarray (H, W, 3) BGR，最近一次合成结果
+
+# 增量帧回给 /stream 的 JPEG 质量。手机端已经压过一道，这里是二次编码，
+# 用接近采集的质量，避免"手机上看着清楚、电脑上又糊了"。
+_LIVE_JPEG_QUALITY = 80
+
+
+class _TileError(Exception):
+    """瓦片包格式错误（头解析失败 / body 长度对不上）。"""
+
+
+def _set_base_frame(bgr):
+    """用一张完整帧重置底图。"""
+    global _base_frame
+    with _base_lock:
+        _base_frame = bgr
+
+
+def _compose_tiles(header, body):
+    """把瓦片包贴到常驻底图上，返回合成后的完整帧（BGR）。
+
+    返回 None 表示**没有可用底图**（首次连接、或底图尺寸和这包对不上）——
+    调用方会回 409 让手机端重发一张整帧。
+
+    头格式：`fw,fh,tw,th;[x,y,len];[x,y,len];...`
+    body：各瓦片 JPEG 按顺序首尾相接，len 是每张的字节数。
+    """
+    global _base_frame
+    try:
+        head, *parts = header.split(";")
+        fw, fh, tw, th = (int(v) for v in head.split(","))
+    except Exception as e:
+        raise _TileError(f"bad header: {e}")
+
+    if fw <= 0 or fh <= 0 or len(body) == 0:
+        raise _TileError("bad dimensions")
+
+    with _base_lock:
+        base = _base_frame
+        # 底图没有 / 尺寸不符 → 让手机端发整帧
+        if base is None or base.shape[1] != fw or base.shape[0] != fh:
+            return None
+
+        off = 0
+        for p in parts:
+            try:
+                x, y, ln = (int(v) for v in p.split(","))
+            except Exception as e:
+                raise _TileError(f"bad tile meta: {e}")
+            if ln <= 0 or off + ln > len(body):
+                raise _TileError("tile length overflow")
+            chunk = body[off:off + ln]
+            off += ln
+            try:
+                tile = cv2.imdecode(np.frombuffer(chunk, np.uint8), cv2.IMREAD_COLOR)
+            except Exception:
+                tile = None
+            if tile is None:
+                # 单块坏掉不该毁掉整帧：跳过它，这块保持上一帧内容
+                continue
+            bh, bw = tile.shape[:2]
+            # 边界瓦片可能比 TILE_SIZE 小，按实际尺寸贴（并与底图求交，防越界）
+            x2 = min(x + bw, fw)
+            y2 = min(y + bh, fh)
+            if x >= fw or y >= fh or x2 <= x or y2 <= y:
+                continue
+            base[y:y2, x:x2] = tile[:y2 - y, :x2 - x]
+
+        # ⚠️ 必须 copy：下面入队/编码可能发生在别的线程，共享同一块内存会在
+        #    写下一帧时被就地改掉，导致录制/推流出现撕裂。
+        return base.copy()
+
+
 @app.route("/upload", methods=["POST"])
 def upload_frame():
-    """接收 JPEG 帧"""
+    """接收 JPEG 帧（整帧或**瓦片包**）。
+
+    增量传输（2026-10-11，向日葵式）：手机端只发变化的瓦片，这里把它们贴到一个
+    **常驻帧缓冲**上，合成出完整帧后再供 /stream、录制、/live 使用。
+    老客户端不带 X-Tiles 头，走原来的整帧路径，行为完全不变。
+    """
     global _last_frame_ts, _frame_count
     global _ts_origin_phone, _ts_origin_pc, _last_enqueued_ts, _queue_dropped
     global _size_change_count, _ctrl_ready
@@ -1271,18 +1361,43 @@ def upload_frame():
     _note_client(ip)
 
     _ctrl_ready = (request.headers.get("X-Ctrl") == "1")
-    # 解码放在锁外面做：单步 cv2.imdecode 直接得 BGR，省掉「PIL 解码 → numpy 中转 →
-    # RGB2BGR」两段拷贝，高分辨率每帧省一半 CPU，且与节拍器/音频线程竞争更少。
-    # cv2.imdecode 解码失败时返回 None（不一定抛异常），必须判空。
-    try:
-        bgr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    except Exception as e:
-        return jsonify({"error": f"bad image: {e}"}), 400
-    if bgr is None:
-        return jsonify({"error": "bad image: decode failed"}), 400
 
-    # 实时画面：原样存下 JPEG 字节，不解码也不重编码，显示开销几乎为零
-    _update_live(data, (bgr.shape[1], bgr.shape[0]))
+    tiles_hdr = request.headers.get("X-Tiles")
+    if tiles_hdr:
+        try:
+            bgr = _compose_tiles(tiles_hdr, data)
+        except _TileError as e:
+            return jsonify({"error": f"bad tiles: {e}"}), 400
+        if bgr is None:
+            # 没有底图可贴（刚起来 / 尺寸对不上）：回 409 让手机端重发整帧。
+            return jsonify({"error": "no base frame", "need_full": True}), 409
+        # 增量帧没有"原始完整 JPEG"可存（body 只是一堆碎片），必须重新编码一张
+        # 给 /stream、/frame.jpg 和「手机屏幕」窗口用。
+        #
+        # ⚠️ 不要用 `if _live_clients > 0` 来"省掉这次编码"：
+        #    `_live_clients` 只由 /stream 那个生成器增减，**/frame.jpg 不登记**，
+        #    「手机屏幕」窗口走的正是 /stream → 看似覆盖到了，但 /frame.jpg 轮询
+        #    和窗口刚打开的那一瞬间都不算客户端，于是合成结果根本没进 _live_jpeg，
+        #    表现是"贴图成功了、画面却停在旧帧"（HTTP 自检就是这么抓到的）。
+        #    每帧多一次 JPEG 编码是增量传输换来的带宽节省里很小的一部分，不能省。
+        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), _LIVE_JPEG_QUALITY])
+        if ok:
+            _update_live(enc.tobytes(), (bgr.shape[1], bgr.shape[0]))
+    else:
+        # 解码放在锁外面做：单步 cv2.imdecode 直接得 BGR，省掉「PIL 解码 → numpy 中转 →
+        # RGB2BGR」两段拷贝，高分辨率每帧省一半 CPU，且与节拍器/音频线程竞争更少。
+        # cv2.imdecode 解码失败时返回 None（不一定抛异常），必须判空。
+        try:
+            bgr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        except Exception as e:
+            return jsonify({"error": f"bad image: {e}"}), 400
+        if bgr is None:
+            return jsonify({"error": "bad image: decode failed"}), 400
+
+        # 实时画面：原样存下 JPEG 字节，不解码也不重编码，显示开销几乎为零
+        _update_live(data, (bgr.shape[1], bgr.shape[0]))
+        # 整帧同时作为后续瓦片的底图
+        _set_base_frame(bgr)
 
     # 手机带上来的采集时刻（相对投屏起点的毫秒数）。用它来铺时间轴，
     # 这样网络抖动、两个发送线程的乱序都不会让画面变得忽快忽慢。
