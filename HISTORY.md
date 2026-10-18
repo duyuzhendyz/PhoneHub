@@ -370,3 +370,400 @@ Android 的 `MediaProjectionManagerService.MediaProjection.start()` 放行条件
   9 套现代风格的配色数据仍留在 `ui/designs.py`，但**已从 `palette.THEMES` 摘掉**，
   改走 `palette.SHOWCASE`，只供独立工具 `ui_showcase.py` 并排预览。
   老 `theme.json` 里存着已下架风格的，按其自身明暗降级到对应的 ttk 主题（深色不会闪成白的）。
+
+---
+
+## 2026-10-10：外置程序随工程走（adb / ffmpeg / Python），不再依赖环境变量
+
+用户要求：找出软件需要的所有外置软件 → 复制进项目 → 代码改用复制过来的那份，
+不再依赖系统环境变量；复制来的东西**不入 git**，就放在 `desktop/` 下。
+
+### 盘点结果（代码里真正调用的外部程序）
+| 外置程序 | 原来怎么找的 | 用途 |
+|---|---|---|
+| **adb** | 裸 `'adb'`，靠 PATH（`android-sdk/platform-tools` 仅在一处硬编码） | USB 通道全部操作：`devices`/`reverse`/`forward`/`shell`/`push`/`pull`/`install`；`live_window` 切输入法 |
+| **ffmpeg** | `_FFMPEG_CANDIDATES`（工程内 → PATH → 本机绝对路径 `D:\Program Files\...`） | 录制收尾：PCM→wav→mp3、mp4 合音轨 |
+| **Python** | 启动脚本写死 `F:\Program Files\python38\python.exe` | 跑桌面端本身；`mirror_server` 用它拉起「手机屏幕」窗口 |
+| Windows 自带（shutdown/taskkill/rundll32/explorer/osk/TabTip/msedge） | 按名字调用 | **不复制**——属操作系统组件 |
+| cloudflared | **不由代码拉起**（仅设置页提示用户自填公网地址） | **不纳入** |
+
+### 改动
+- **新增 `desktop/toolpaths.py`**：外置工具路径的**唯一入口**，返回绝对路径。
+  顺序为「工程内 → 工程内兜底位置 → PATH（最后兜底，不破坏老环境）」。
+  提供 `ADB` / `FFMPEG` / `FFPROBE` / `PYTHON` / `pythonw()` / `adb_argv()` / `ffmpeg_argv()` / `report()`。
+- **复制进工程**（均不入 git，`.gitignore` 已加）：
+  - `desktop/adb/`：`adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`（8.3 MB）
+  - `desktop/ffmpeg/bin/`：`ffmpeg.exe` + `ffprobe.exe` + 7 个 `av*/sw*` DLL（196 MB）
+  - `desktop/python/`：便携 Python 3.8.10 运行时 + 运行所需全部依赖（**636 MB / 10057 文件**）
+- **改代码**：`connection_manager.py`（所有 adb 调用改走 `_ADB`）、
+  `live_window.py`（输入法切换的 adb）、`mirror_server.py`（`FFMPEG` 与拉起窗口的解释器）。
+- **改启动脚本**：`start_desktop.bat` / `restart_phonehub.bat` / `install_apk.bat` / legacy 的
+  `启动原版.bat` —— 系统那份不存在时自动改用工程内副本。
+- **文档**：`AGENTS.md`（新增外置程序表与坑位）、`desktop/requirements.txt`（说明段）、
+  新增 `desktop/python_requirements.txt`（内置运行时的说明与重建清单）、
+  新增 `desktop/_scan_deps.py`（依赖扫描工具）。
+- **legacy 副本**同步：`toolpaths.py` + adb/ffmpeg/python 三份副本 + 同样的代码改动（按 AGENTS.md「两份都要改」）。
+
+### 验证（都是实测，不是推断）
+- `desktop/python/python.exe desktop/toolpaths.py` → adb/ffmpeg/python 全部指向 `desktop\` 内部。
+- **PATH 清空到只剩 `C:\Windows\System32`** 后：桌面端 **29 个模块全部 import 成功**；
+  工程内 adb 可执行；工程内 ffmpeg 实转 mp3 成功（8585 字节）。
+- 用工程内 Python 启动 `main.py` 完整跑通：Flask 58627 自检通过、投屏 5423 接收服务启动、
+  LiveMap 5678 启动、音频 4598/4599 启动、地图页预热 WebEngine 正常，**无 import/traceback 错误**。
+- 用系统 Python 再启动一次，同样无错误（两条路径都验证过）。
+
+### 踩到的坑（都记进 AGENTS.md 了）
+1. **只复制同名目录会漏掉单文件模块**：`typing_extensions`、`sounddevice`、`_cffi_backend`、
+   `socks`、`brotli`、`_portaudio*` 其实是 `.py`/`.pyd` 单文件，不在同名文件夹里。
+2. **`pywin32.pth` 必须一起复制**：它负责把 `win32\` 和 `win32\lib` 加进 `sys.path`，
+   漏了就直接 `No module named 'win32api'`（PyQt-Fluent-Widgets 依赖它）。
+   同时不要复制用不到的 `distutils-precedence.pth`（缺 `_distutils_hack` 时会报错刷屏）。
+3. **依赖扫描扫不到函数内 lazy import 的包**：`waitress` / `mss` / `winsdk` /
+   `PyQt5.QtWebEngineWidgets` 四个都是跑起来才发现缺，必须照 `requirements.txt` 补检。
+4. **`PyQtWebEngine` 不是真实 import 名**（真实名是 `PyQt5.QtWebEngineWidgets`）；
+   其 `QtWebEngineProcess.exe` 与 `resources/` 随 PyQt5 一起复制即可。
+5. **沙箱假象（重要）**：沙箱会限制**工作区内**的可执行文件写**工作区外**的路径。
+   表现为工程内 ffmpeg 写 `%TEMP%`、工程内 python 写 `C:\Users\...\PhoneHub\` 都报
+   `Permission denied`，而**同一份二进制复制到工作区外就完全正常** —— 不是程序缺陷。
+   隔离验证的正确做法：把输出目录/`USERPROFILE` 指到工程内。
+6. **`desktop/phonehub_ui_assets/`**：`ui/assets.py` 本意生成到 `%TEMP%`，
+   但 `%TEMP%` 不可写时会回落到 `desktop/` 下。已加进 `.gitignore` 兜底。
+7. ⛔ **验证时绝不动系统 PATH（用户纠正过）**：需求是"程序不依赖 PATH"，
+   **不是删除 PATH**。当时所有隔离测试都只是在**自己起的子进程**里临时设
+   `$env:PATH='C:\Windows\System32'`（随进程退出即消失），注册表的用户/系统 PATH
+   从头到尾没写过一次（事后核对：用户 21 条 / 系统 26 条条目原样，ffmpeg、python38、
+   platform-tools 目录都在；裸 `adb`/`ffmpeg`/`python` 命令照常可用）。
+   以后再做类似"无外部依赖"的验证，一律用子进程级 PATH，禁止碰环境变量本身。
+
+---
+
+## 2026-10-10：QtWebEngine 改为完全不自动加载（另一台电脑闪退）
+
+用户在另一台电脑上实测：**启动后约 3 秒闪退，日志停在「开始预热内嵌浏览器…」**。
+本机复现确认：`QWebEngineView()` 创建即原生崩溃（`0xC0000005`，try/except 拦不住）。
+
+### 处理过程（两步）
+1. **第一版（降级重试）**：崩溃记账状态机 + flags 分档（崩 1 次升 `--no-sandbox`、
+   崩 2 次禁用、稳定 60 秒清零重试）。**问题依旧**——那台机器连 `--no-sandbox` 都救不回来。
+2. **第二版（用户拍板：改成不自动加载）**：两条自动路径全部关死——
+   - `main.py`：默认不再调度任何预热（`PHONEHUB_MAP_WARMUP=1` 才恢复）；
+   - `location_map.showEvent`：进页面不再自动创建视图（`PHONEHUB_MAP_EMBED=1` 才恢复），
+     页面新增手动按钮「**加载内嵌地图**」+ 原有「在浏览器中打开」。
+     用户主动点「加载内嵌地图」时**绕过崩溃计数闸门**（否则永远灰着没机会试）。
+   - 崩溃记账/降级代码保留，只在手动开启时生效。
+
+### 改动文件（主项目与 legacy 副本各一份，内容相同）
+- `desktop/main.py`：预热门控 `_env_on` + 崩溃记账 helper（`_we_read/_we_write/_we_crash_count`）
+  + flags 分档 + `_warmup_marker_path/_warmup_allowed/_warmup_mark/_warmup_clear/_warmup_map`
+  + `_we_stabilized`（60 秒解除标记/清零）。
+- `desktop/pages/location_map.py`：`showEvent` 默认只提示不加载；`_manual_load()` 新按钮回调；
+  `_ensure_web` 顶部加"≥2 次崩溃拒绝自动路径、放行手动点击"的闸门。
+- 文档：AGENTS.md（⛔ 规则）、本节 HISTORY.md。
+
+### 教训
+- **Qt 定时器回调里的 try/except 挡不住原生崩溃**，Chromium 初始化失败是 `0xC0000005` 直接带崩进程；
+  对这类第三方渲染引擎，"出问题就彻底别自动碰它、留给用户手动触发"是唯一可靠策略。
+- 标志位（`--disable-gpu`/`--no-sandbox`）能治一部分机器的沙箱/GPU 问题，但**不是全部**——
+  所以最终形态必须是"默认零自动加载"而不是"带保守标志自动加载"。
+
+---
+
+## 2026-10-10：投屏显示卡顿优化（对方 CPU 更强却 <10fps）
+
+用户在另一台电脑（CPU 高 4~5 代、无独显）上「手机屏幕」窗口只有不到 10 帧。
+本机实测把方向修正了：**瓶颈不在解码算力**。
+
+### 关键实测数据（i5-4210U，1080×2340 JPEG → 313×678）
+| 路径 | 耗时 |
+|---|---|
+| PIL draft+BOX（现行显示路径） | median **82ms** / p90 96ms |
+| PIL 全尺寸 BOX | 105ms |
+| cv2.imdecode 全尺寸 | 137ms |
+
+→ 显示端每帧本来就要 ~80ms（≈12fps），**慢机器上真正致命的是调度与排队**，
+不是"CPU 不够快"。对方没有独显时 Qt 软件光栅更慢，一旦排满队就是雪崩。
+
+### live_window.py 的四处修复（legacy 已同步）
+1. **⚠️ 修 stride bug**：`_pil_to_pixmap` 里 `img.tobytes("raw","RGB")` 默认按 **4 字节行对齐**补零，
+   而 `QImage(...)` 用 `width*3` 当步长 —— 宽不是 4 的倍数时（draft 1/2 后的奇数宽）**整幅逐行错位**。
+   改为 `tobytes("raw", "RGB", img.width * 3)`。
+2. ~~背压丢帧~~ —— **加错又删掉了，见下面的「失败教训」**。
+3. **最小化/隐藏时完全不渲染**：恢复可见的那一拍自动补最新帧。
+   ⚠️ 判断必须用 `self.window().isMinimized()` + `self.isVisible()`：`self` 是中央控件，
+   最小化时它的 `isVisible()` 仍返回 True，用错就等于没生效。只拦"最小化/显式隐藏"两种确定情况，
+   被遮挡但仍可见不能停（画面可能从边缘露出来）。
+4. **Windows 定时器精度**：`timeBeginPeriod(1)`。系统默认 coarse timer 粒度 ~15.6ms，
+   会把 20ms 轮询合并成 ~31ms → 显示帧率被钉死在 30fps 以下。
+
+### ⚠️ 失败教训：不要给 tick() 加"跳过一帧"的背压丢帧
+上面第 2 条曾实现为：上一帧 `render_ms > 周期×0.75` 且距上次渲染结束不足周期的 40% 就跳过本帧。
+用户实测**最高 30~40fps 直接掉到 ≤10fps**，随即全部删除（`_pending_skip` / `dropped` /
+`_t_render_end` / 状态栏「·丢N」都不在了，tick() 里留了注释防止以后重犯）。错在哪：
+- **前提就是假的**：`tick()` 在 UI 线程里**同步**调用 `render()`，Qt 定时器不会把过期帧排队——
+  不存在"队列越积越深"这回事，也就没有可解的问题；
+- **等于主动腰斩帧率**：手机产帧可以高于 20Hz 轮询，"每两拍渲一拍"直接把上限砍半；
+- **判据恒真**：`render_ms≈80ms` 时"距上次渲染结束 <8ms"几乎每次都成立，条件形同虚设。
+→ 显示端要提速只能让 `render()` 本身更快（draft 降采样 + BOX/BILINEAR 那套），绝不能靠主动丢帧。
+
+
+### 给那台电脑的排查顺序（不用改代码就能试）
+- 手机端画质档位降到 **0（720p/q55）**：显示端 82ms 的解码缩放大头直接砍半以上；
+- 确认增量瓦片模式生效（手机端会发 `X-Tiles`，PC 端只做合成+一次编码）；
+- 看状态栏「渲染xxms」：>15ms 说明卡在 PC 显示端；fps 低但 render_ms 小 → 查网络/手机端。
+
+### ⚠️ 本机基线（供对照，别把改动当成回退）
+同一条 `draft()+BOX` 路径，**窗口尺寸不同差一个数量级**：
+| 源 → 目标 | median |
+|---|---|
+| 1080×2340 → 313×678（AGENTS 里记的老数据） | ~10ms |
+| 1080×2340 → 497×1080（本次实测，窗口开大） | **82ms** |
+
+→ 渲染耗时随**目标像素数**近似线性增长（老 i5-4210U 上）。所以"之前 30~40fps、现在 ≤10fps"
+先分清是①代码回退还是②窗口拖大了：后者不是 bug，把窗口缩小或降画质档位即可。
+本次投屏改动对 HEAD 的净差异只有 stride 修复、最小化不渲染、`timeBeginPeriod(1)` 三项，
+**没有任何一处会降低帧率**（背压丢帧已彻底删除）。
+
+---
+
+## 2026-10-18：投屏改 H.264 硬编码 + 三项流畅度优化 + Miracast 调研
+
+> 当日工作日志见 `.workbuddy/memory/2026-10-18.md`；踩坑细节见 `.workbuddy/memory/PITFALLS.md` §T~§X。
+> 涉及两台电脑：A 机（本机 i5-4210U）与 B 机（192.168.3.40，i5-13500H）。**两台当晚已关机。**
+
+### 1. 外置程序随工程走（adb / ffmpeg / Python）
+
+- 新增 `desktop/toolpaths.py` —— **外置工具路径的唯一入口**（工程内优先 → PATH 兜底）
+- 复制进工程（均 `.gitignore`，不入库）：`desktop/adb/`（8.3MB）、`desktop/ffmpeg/bin/`（196MB）、
+  `desktop/python/`（637MB 便携运行时）
+- `connection_manager.py` 全部改用 `_ADB`；`mirror_server.py` 删掉硬编码的 `D:\Program Files\...` 候选
+
+⚠️ **PATH 环境变量一个字都没动**（用户明确要求）。改造目标只是"程序不依赖 PATH 运行"，
+不是"清掉 PATH"。已验证注册表完好（用户 21 条 / 系统 26 条）。
+
+### 2. 方案 A：瓦片包原样转发（服务端零编解码）
+
+**关键实测**（i5-4210U，真实 UI 内容）—— 服务端那次「整帧重编码」就是卡顿元凶：
+| 分辨率 | 仅解码 | 解码 + 整帧重编码 | 差距 |
+|---|---|---|---|
+| 540p | 36ms (27.8fps) | 89ms (11.2fps) | **2.5×** |
+| 720p | 45ms (22.4fps) | 122ms (8.2fps) | **2.7×** |
+| 1080p | 131ms (7.6fps) 312ms (3.2fps) | | **2.4×** |
+
+**改动**：`/stream` 输出两种 part（`image/jpeg` / `application/x-ph-tiles`），
+瓦片包**原样转推**，贴图搬到「手机屏幕」窗口自己做（`_TileAssembler`，
+基线保持**显示尺寸**；`draft()` 必须在 `load()` 之前）。
+新增 `POST /request_full`（窗口基线作废时请求整帧，否则永久卡住）。
+
+**效果**：540p 29.5→5.3ms（5.5×）、720p 38.9→3.4ms（11.6×）、1080p 82.8→4.5ms（**18.6×**）。
+
+### 3. ⭐ H.264 硬编码改造（核心）
+
+**动机**：用户拿系统「无线显示器」对照 —— 后者能跑满 60fps、带宽不到 1MB/s、画面清晰，
+因为它用的是**手机硬件 H.264 编码器**（`OMX.hisi.video.encoder.avc`，专用芯片 + 帧间压缩）。
+
+**手机端**：新增 `app/src/main/java/com/phonehub/h264encoder.kt`
+`VirtualDisplay` 直接渲染进 `MediaCodec` 的 **input Surface**：
+```
+屏幕内容 → 硬件编码器（专用芯片）→ H.264 裸流    （全程不经过 Bitmap / JPEG）
+```
+
+**桌面端**：`mirror_server.py` 用常驻 ffmpeg 子进程解码（独立读取线程，绝不阻塞 `/upload`）。
+
+**效果**：
+| 指标 | 改前（软件 JPEG）| 改后（H.264）|
+|---|---|---|
+| 帧率 | 9~21 fps | **57~74 fps（稳定 60）** |
+| 手机日志 | — | `H.264 硬编码启动 540x1170 @60fps 2106kbps` |
+| B 机 CPU | 5% | 7%（含 ffmpeg 解码）|
+
+**踩的关键坑**（细节 PITFALLS.md §T1/T2）：
+- `KEY_PRIORITY`/`KEY_LATENCY`/`KEY_PREPEND_HEADER_TO_SYNC_FRAMES` 麒麟 810 不支持 → `Error 0x80001001`
+- 分辨率必须 **4 对齐**（`alignment 4x4`）→ 540×1170 实际编成 540×**1168**
+- **`-fflags nobuffer` 会让管道解码一帧都出不来**（文件解码却正常，极具误导性）
+- 必须 `-probesize 200000`；读取必须 `read1(n)` 不能 `read(n)`
+- **输出 mjpeg 不能 rawvideo**（bgr24 每帧 1.9MB × 60fps = 113MB/s 过管道，帧率钉死 8.6fps）
+- **`-q:v` 是 qscale：2=最好**。写成 5 会"糊成屎"（实测真实屏幕：q5 53.2KB / q2 81.4KB）
+
+**最终 ffmpeg 命令**：
+```
+-probesize 200000 -analyzeduration 200000 -f h264 -i pipe:0
+-vsync passthrough -f mjpeg -q:v 2 -huffman optimal -flush_packets 1 pipe:1
+```
+
+### 4. NAL 批量合并 + 连环 Bug 修复
+
+**动机**：编码器一次 dequeue 只吐几十~几百字节的小 NAL，逐段发 HTTP 时**请求头开销比数据还大**
+（实测每帧 110~135KB，绝大部分是这个开销）。
+**做法**：H.264 片段先进 `batch`，攒够 32KB / 8 段 / 含关键帧就合并成**一个**请求发出。
+
+当天修掉的 bug（每个都有实测证据）：
+| 现象 | 根因 |
+|---|---|
+| 投屏进程崩溃 `NoSuchElementException: List is empty` | 3 个上传线程**共享同一个批次列表** → A 刚 clear 完 B 就 `.last()`。改为**每线程局部变量** |
+| 帧率崩到 5.4fps | `pollFirst(200ms)` 阻塞，攒批变"每 200ms 发一批" |
+| **死锁**（ffmpeg 在但 CPU 空闲、received=0）| `_h264_push` **持锁写管道** → ffmpeg stdout 满不读 stdin → 互相等待。改为锁外写 |
+| **只显示第一帧** | ①缺 `global _h264_last_jpg`；②解码线程写 `_h264_queue` 而 `/stream` 读 `_live_queue`，后者只有死代码在填 |
+| 帧全丢 | 缺 `global _live_seq` → `UnboundLocalError`（**同类错犯三次**）|
+| 多帧只出第一帧 | `if len(buf) >= fb` 而非 `while`，多余字节被丢 |
+
+**崩溃修复的证据**：手机日志从"共发送 **0** 帧"变成"共发送 **280** 帧，失败 20 帧"。
+
+### 5. 三项流畅度优化
+
+用户选 **A**（继续优化自研方案），并要求 1/2/3 全做：
+
+| # | 优化 | 实现 | 关键参数 / 效果 |
+|---|---|---|---|
+| 1 | **自适应码率 ABR** | `measureRtt()` + `maybeAdaptBitrate()` | RTT<25ms 好 / >45ms 差；降 ×0.8 **立即**、升 ×1.1 需连续 **12** 次好样本；限流 500ms；800Kbps~6Mbps。日志 `[ABR] RTT ewma=... → 码率 ...` |
+| 2 | **抗抖动** | `/stream` 改「最新帧覆盖」模型 | 实测最大帧间隔 **1859ms → 141ms**，std 改善 **5.2×**，fps +42% |
+| 3 | **省带宽档** | `isEcoTier()` / `mirror_eco_tier`（默认关）| **720×1560 @800Kbps**，竖屏原生比例无黑边；目标单帧 43KB→~16KB |
+
+**抗抖动推翻重写 3 次才定**：
+| 版本 | 方案 | 结果 |
+|---|---|---|
+| 1 | 节拍器 `next_due` 按 1/60s 吐 | ❌ 输出 15-20fps < 输入 45-50fps → 队列堆满 → **延迟 3-4 秒 + 撕裂** |
+| 2 | 丢中间帧 | ❌ `/stream` 0 part（与 `starved` 打架 + 又缺 global）|
+| 3 | latest + clear 队列 | ❌ 多消费者互相偷帧 |
+| **4** | **`_live_jpeg` 覆盖模型** | ✅ 唯一可用 |
+
+**教训**：投屏不是放录像，用户只要"当前这一刻"的画面。旧帧被覆盖天然就是节流，
+输入再快输出也只有 60Hz；多消费者读同一槽位互不干扰。
+
+### 6. ⚠️ 帧率回退的真凶：`timeBeginPeriod(1)`
+
+用户反馈"现在的帧率低于最一开始"，逐层测量后定位：
+
+```
+Windows 默认定时器精度 = 15.6ms
+sleep(16.67ms) → 实测耗时 31.24ms
+2 秒内只循环 65 次 = 32.2 Hz（理论 120 次）
+```
+
+`live_window.py` **早就调了** `winmm.timeBeginPeriod(1)`，但**`mirror_server.py` 是另一个进程，
+自己从来没调过** —— 这就是"现在比一开始慢"的直接原因（早期版本没有那个 sleep 循环，是后来加的）。
+
+**修复**：新增 `_raise_timer_resolution()` / `_restore_timer_resolution()`，
+在 `start_server_thread()` 调用、`stop_server()` 的 `finally` 里还回。
+**验证**：32Hz → **57Hz**；端到端 18.6fps → **28.4fps**。
+
+顺带给 `/stream` 的 `Response` 加 `direct_passthrough = True` + `X-Accel-Buffering: no`
+（werkzeug 默认会攒块再发，打乱 60Hz 节奏）。
+
+### 7. ⚠️ 仍未解决：`/stream` 只到 28fps（目标 60）
+
+**已排除 9 个因素**（都有实测数据）：
+| 场景 | 频率 |
+|---|---|
+| 纯 sleep(1/60) + `timeBeginPeriod(1)` | **58 Hz** |
+| 裸 socket（16.7ms 发 50KB）| **56 次/秒** |
+| 纯 werkzeug 生成器（52KB/帧）| **55 块/秒** |
+| **复刻 `/stream` 结构**（锁+去重+dict 取值）| **54.5 块/秒** |
+| 锁竞争（生产者 113Hz vs 消费者 60Hz）| 57 Hz |
+| ffmpeg 解码 / PIL 解码 / `/upload` HTTP | 115fps / 110fps / 56 批/s |
+| **真实 `mirror_server.stream`** | **23~28 块/秒** ❌ |
+
+同样的结构、同样的数据量，框架和逻辑都没问题，但**真实路由比复刻版慢一半**。
+下次开机第一优先级：给 `gen()` 内部逐行计时，或查 `before_request`/`after_request` 钩子、GIL 竞争。
+
+### 8. Miracast 调研结论：第三方用不了
+
+**实测对比**（B 机，用户正在用系统投屏）：
+| 指标 | Miracast | PhoneHub |
+|---|---|---|
+| 带宽 | 下行 **1,355 KB/s（≈11 Mbps）** | ~300 KB/s |
+| B 机 CPU | **1%** | 14% |
+| 拓扑 | **WiFi Direct P2P**（B 机 SoftAP `192.168.137.1`，不经路由器）| 走路由器中转 |
+| 链路抖动 | P2P 无竞争 | ping mdev **9.2ms** |
+
+**GitHub 搜索**：`albfan/miraclecast` 能 clone 但 **Linux-only**；其余候选全 404。
+
+**重大发现**：官方 Sink API 确实存在 —— `Windows.Media.Miracast.MiracastReceiver`
+（`C:\Windows\System32\MiracastReceiver.dll`），全套成员含 `MiracastReceiverSession` +
+`MediaSourceCreated`（直接给 `MediaSource`，比抓屏干净得多）。实测**可激活、可 `CreateSession(null)`**。
+
+**但 `Start()` 恒拒绝**（A 机 `UNKNOWN_FAILURE(1)` / B 机 `MIRACAST_NOT_SUPPORTED(2)`）。
+
+**根因**：`Microsoft.PPIProjection` 的 manifest 用了两个 **restricted capability**：
+```xml
+<rescap:Capability Name="teamEditionExperience" />
+<rescap:Capability Name="inputForegroundObservation"/>
+```
+授权记录按 **PackageSid** 硬绑在 `HKLM\SOFTWARE\Microsoft\SecurityManager\CapAuthz\ApplicationsEx\`，
+**全机 250 个 AppX 应用里只有它一个持有**。
+
+**试过并失败的绕过路径**（都别再试）：PS 5.1 WinRT 投影、`CreateSession(null)`、
+Python `winsdk`（`CoreApplicationView` 不可实例化）、管理员权限、开发模式、
+先跑系统 Receiver 初始化、自签 MSIX（PackageSid 不匹配）。
+
+**决定性对照**：同一时刻系统 `Receiver.exe` 能正常跑，第三方调同一个 API 被拒
+→ **证明是 API 权限层封锁，与硬件无关**（B 机 `Wireless Display Supported: Yes` 双 Yes 也一样被拒）。
+
+**兜底**：`desktop/cast_receive.py`（128 行）借系统接收端 + `mss` 抓屏 + PyAudio WASAPI 环录音频。
+硬限制：`PrintWindow` 对 UWP 抓不到内容（实测非黑像素 **0.0%**）→ 系统窗口**必须露在屏幕上**。
+
+### 9. 构建：`gradle.properties` 调整 + 一个我犯的错
+
+调整：`-Xmx768m` → `-Xmx2g`，去掉 `-XX:HeapBaseMinAddress=5g`，
+开 daemon/parallel/caching/configureondemand + `kotlin.daemon.dir=F:/PhoneHub/.kotlin-daemon`。
+
+⚠️ **我曾据"1.2~1.3 分钟的构建"宣称"快 5.6 倍"—— 这个结论不成立**：
+那是**无改动的增量空跑**（实测无改动重建只要 **0.2 分钟**），真实改代码的构建仍是 **7 分钟**，
+因为 **Kotlin daemon 连接失败回退到 in-process 模式**
+（`AccessDeniedException: ...\AppData\Local\kotlin\daemon\kotlin-daemon-client-tsmarker*.tmp`）。
+**教训：判断构建是否真的跑了，必须看有没有 Kotlin 编译任务执行，不能只看总耗时。**
+
+### 10. B 机远程执行：进程无法常驻
+
+**现象**：通过 SSH 启动的 Python 进程，SSH 会话一结束就被回收 → 手机端 `Connection reset` → 投屏中断。
+
+试过：`Start-Process` ❌ / `schtasks /SC ONCE` ❌ / `schtasks /RU SYSTEM` ❌（无桌面会话）/
+`cmd /c start` ❌（阻塞 SSH）/ `Start-Job` ❌ / **WMI Create + 输出重定向到文件** ✅（唯一稳定）。
+
+**最终**：让用户本地双击最可靠 —— 已放 `C:\Users\华为\Desktop\启动PhoneHub.bat` + 启动组副本。
+
+远程方式本身：**paramiko 3.5.1**（`desktop/remote.py`）。
+系统 `OpenSSH_8.1p1` → 远程 `9.5` 会因 `publickey-hostbound@openssh.com` 不被识别而 `Permission denied`，
+paramiko 没这个问题。⚠️ `ssh-keygen -N '""'` 在 PowerShell 里存的是**字面两引号**密码，paramiko 要 `password='""'`。
+
+### 11. 当天新建的测试工具（可复用）
+
+| 文件 | 用途 |
+|---|---|
+| `desktop/test_h264_local.py` | H.264 端到端 + MD5 验画面在更新 |
+| `desktop/test_stream_tearing.py` | 粘包/撕裂检测（531/531 帧完整，0 跨块）|
+| `desktop/test_client_parse.py` | 客户端收帧验证（进程内，不需窗口）|
+| `desktop/test_jitter_e2e.py` | 抗抖动对照 + ±18ms 抖动注入 |
+| `desktop/test_frame_geometry.py` | 帧几何与 QLabel 比例 |
+| `desktop/test_live_window_e2e.py` | 真实 live_window 进程端到端 |
+| `desktop/test_cast_ingest.py` / `test_cast_grab.py` | Miracast 抓屏入口 |
+| `desktop/phone_start_mirror.py` | 手机自动化（唤醒→连接→投屏页→启动→授权）|
+| `desktop/_ui_parse.py` | uiautomator XML 解析 |
+| `desktop/_scan_deps.py` | 依赖扫描（重建便携运行时）|
+| `desktop/python_requirements.txt` | 便携运行时重建说明 |
+
+⚠️ 写这类脚本的三个坑（PITFALLS.md §W）：`HERE` 要**硬编码** `F:\PhoneHub\desktop`
+（放 `.tmp` 会 import 失败）；必须 `PHONEHUB_LIVE_WINDOW=0` + `LIVE_AUTO_OPEN=False`
+关掉幽灵第二消费者；灌流要按真实 60fps 节奏，灌太快会测出虚假低帧率。
+
+### 12. 当天用户明确的约定
+
+| 约定 | 原话 |
+|---|---|
+| **禁止修改 PATH 环境变量** | "path环境变量禁止动，恢复回去"（原意只是"不依赖 PATH 运行"）|
+| **不要归咎中文用户名** | "为什么非要不能用中文的？" |
+| **不要自行操作手机测试** | "以后你不要操作手机自测，除非我让你这么干" |
+| **用打包 APK 验证语法** | "以后验证语法是否正确就直接用打包apk来测试" |
+| **多线程打包** | "以后打包尝试使用多线程打包（如果可用）感觉现在太他妈慢了" |
+| **只安装，别的别干** | "你只安装，别的别干就行" |
+
+### 13. 交付状态（关机前）
+
+- `mirror_server.py` / `live_window.py` / `toolpaths.py` —— **A / legacy / B 三处哈希一致**，语法 OK
+- APK `app-debug.apk` **13.70 MB**（2026-10-18 15:37），已装手机（`lastUpdateTime 16:00:24`），
+  含 H.264 + ABR + 省带宽档 + 尺寸上报修正
+- 临时测试文件与进程已清理；**两台电脑已发出 30 秒关机指令**
+
+
+
+
+

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 图标：左边一块显示器，右边一部手机（"副屏"的意思） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 显示器外框 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16,32 h44 v28 h-44 z" />
+    <!-- 显示器底座 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M32,60 h12 v6 h-12 z" />
+    <!-- 手机（副屏） -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M70,36 h20 v36 h-20 z" />
+</vector>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">真副屏</string>
+    <string name="hint_ip">电脑 IP（如 192.168.3.62）</string>
+    <string name="hint_port">端口（默认 5433）</string>
+    <string name="btn_connect">开始连接</string>
+    <string name="btn_right">右键</string>
+    <string name="btn_menu">≡</string>
+</resources>

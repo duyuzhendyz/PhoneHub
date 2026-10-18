@@ -111,12 +111,138 @@ MAIN_BASE = "http://127.0.0.1:%s" % os.environ.get("PHONEHUB_MAIN_PORT", "58627"
 # ── 采集线程和界面线程共享的状态 ─────────────────────────────
 LOCK = threading.Lock()
 SHARED = {
-    "jpeg": None,        # 最新一帧的原始 JPEG 字节
+    "jpeg": None,        # 最新一帧的原始 JPEG 字节（整帧路径）
+    "tiles": None,       # 最新瓦片包 (header_str, body_bytes)，增量路径
+    "kind": "",          # 最新帧的类型："jpeg" 或 "tiles"
     "seq": 0,            # 帧序号，用来判断有没有新帧
     "connected": False,
     "error": "",
 }
 RUNNING = True
+
+
+class _TileAssembler:
+    """窗口侧的瓦片贴图器（方案 A）。
+
+    服务端只转发**原始增量包**，贴图与缩放都在本地做：
+      · 收到整帧 JPEG → 按**当前显示尺寸**解码一次，作为新基线。
+      · 收到瓦片包     → 只解码"变了的那几块小图"（同样缩到显示尺寸），贴到基线上。
+
+    【为什么基线要保持在"显示尺寸"而不是原始分辨率】（2026-10-17 实测）
+    窗口只有 313×678 左右，若基线保持 1080×2343 的全分辨率，每帧都要
+    `resize(BOX)` 一次 —— 实测：
+      1080p  全分辨率基线每帧 resize  22.7 ms   →  上限 44 fps
+      1080p  **缩尺基线**每帧只贴小图  5.2 ms   →  上限 192 fps   （快 4.4×）
+    所以：整帧只在 `build_full()` 时缩一次（一次性 ~38ms），之后每帧只贴小图。
+    缩尺后每块瓦片只有 64×sx × 64×sy（sx≈0.29 → 约 19×19 像素），解码极快。
+
+    为什么不用 numpy/cv2：窗口只需要把结果交给 Qt 显示，用 PIL 的 `paste`
+    足够，且避免为"贴小图"引入 cv2 依赖、也免得和主程序抢 GIL。
+    """
+
+    def __init__(self):
+        self._base = None          # PIL.Image（RGB），**显示尺寸**的基线
+        self._size = (0, 0)        # 基线的原始帧尺寸 (fw, fh)（用于校验瓦片包）
+        self._scale = (1.0, 1.0)   # 原始 → 显示 的缩放比
+        self._view = (0, 0)        # 当前显示尺寸
+
+    def reset(self):
+        self._base = None
+        self._size = (0, 0)
+        self._view = (0, 0)
+
+    def needs_rebuild(self, view_w, view_h):
+        """显示尺寸变了（窗口缩放）→ 需要重新建基线。"""
+        return self._base is None or self._view != (view_w, view_h)
+
+    def build_full(self, jpeg, view_w, view_h):
+        """整帧 JPEG → 缩到**显示尺寸**、作为新基线。同时返回它供直接显示。
+
+        ⚠️⚠️ draft() 必须在**解码前**调用才有效：这里先用 `Image.open()` 读头拿尺寸，
+        再 draft()，最后才 resize/load。切勿先 `img.load()`（那样 draft 会失效，
+        实测 1080p 从 20.5ms 变 53.5ms）。
+        """
+        try:
+            img = Image.open(io.BytesIO(jpeg))
+            src_w, src_h = img.size
+            if src_w <= 0 or src_h <= 0:
+                return None
+            # draft：让 libjpeg 直接按 1/2、1/4、1/8 解码（源大时省掉全尺寸解码）
+            img.draft("RGB", (view_w, view_h))
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            if img.size != (view_w, view_h):
+                img = img.resize((view_w, view_h), Image.BOX)
+        except Exception:
+            return None
+        self._base = img
+        self._size = (src_w, src_h)          # 记住原始尺寸，用于校验瓦片包
+        self._view = (view_w, view_h)
+        self._scale = (view_w / float(src_w), view_h / float(src_h))
+        return img
+
+    def feed_tiles(self, header, body):
+        """瓦片包 → 按显示比例贴到基线上，返回合成后的基图（贴不上返回 None）。
+
+        头格式：`fw,fh,tw,th;x,y,len;x,y,len;...`
+        （手机端 headerValue() 就是这个格式；方括号只是文档示意，这里也兼容）
+        body：各瓦片 JPEG 按顺序首尾相接，len 是每张的字节数。
+        """
+        if self._base is None:
+            return None
+        # ⚠️ 基线被标脏（窗口被缩放，见 MirrorView.resizeEvent）→ 直接返回 None，
+        #   让调用方去请求整帧重建。这里若不判，_view=(0,0) 会让下面所有瓦片
+        #   因越界被跳过、静默贴出空白帧，表现为"窗口一缩放画面就不动了"。
+        if self._view == (0, 0):
+            return None
+        try:
+            head, *parts = header.split(";")
+            fw, fh, _tw, _th = (int(v) for v in head.split(","))
+        except Exception:
+            return None
+
+        if fw <= 0 or fh <= 0:
+            return None
+        if self._size != (fw, fh):
+            # 尺寸不符（切了画质/横竖屏）→ 丢掉基线，等下一张整帧重建。
+            # 不清的话会在错误尺寸的底图上贴图，出现错位/花屏。
+            self._base = None
+            return None
+
+        sx, sy = self._scale
+        vw, vh = self._view
+        off = 0
+        for p in parts:
+            try:
+                x, y, ln = (int(v) for v in p.strip().strip("[]").split(","))
+            except Exception:
+                return None
+            if ln <= 0 or off + ln > len(body):
+                return None
+            chunk = body[off:off + ln]
+            off += ln
+            try:
+                tile = Image.open(io.BytesIO(chunk))
+                tile.load()
+            except Exception:
+                continue        # 单块坏掉不影响其它块
+            # 原始坐标 → 显示坐标（贴图前缩放，避免贴完再整体缩放）
+            tx = int(x * sx)
+            ty = int(y * sy)
+            tw_ = max(int(tile.width * sx), 1)
+            th_ = max(int(tile.height * sy), 1)
+            if tx >= vw or ty >= vh:
+                continue
+            if tile.size != (tw_, th_):
+                tile = tile.resize((tw_, th_), Image.BILINEAR)
+            # 右/下边界裁到基线范围内
+            if tx + tw_ > vw or ty + th_ > vh:
+                tile = tile.crop((0, 0, min(tw_, vw - tx), min(th_, vh - ty)))
+                if tile.width <= 0 or tile.height <= 0:
+                    continue
+            self._base.paste(tile, (tx, ty))
+
+        return self._base
 
 
 def set_shared(**kw):
@@ -156,7 +282,18 @@ def reader_thread():
 
 
 def parse_mpjpeg(buf):
-    """从 MJPEG 字节流里切出一帧帧 JPEG（按 Content-Length 切，最稳）"""
+    """从 MJPEG 字节流里切出一帧帧**整帧 JPEG 或瓦片包**。
+
+    服务端（mirror_server./stream）现在会转发两种 part：
+      · `Content-Type: image/jpeg`            → 完整 JPEG（首帧/整帧兜底路径）
+      · `Content-Type: application/x-ph-tiles` → 增量包：body 是拼接的瓦片 JPEG，
+                                                 另带 `X-Tiles` 头描述每块坐标与长度
+
+    ⚠️ 方案 A（2026-10-17）之前，服务端会把瓦片合成成整帧再重编码后发下来；
+    那次整帧 imencode 实测是投屏卡顿元凶（540p 89ms/11fps、720p 122ms/8fps、
+    1080p 312ms/3fps）。现在服务端零编解码，**贴图搬到本窗口做**：
+    只解码"变了的那几块小图"，单帧开销从 ~80-300ms 降到几 ms。
+    """
     while True:
         head_end = buf.find(b"\r\n\r\n")
         if head_end < 0:
@@ -174,11 +311,23 @@ def parse_mpjpeg(buf):
         if len(buf) < body_start + n:
             return buf          # 这一帧还没收完
 
-        jpg = buf[body_start:body_start + n]
+        body = buf[body_start:body_start + n]
         buf = buf[body_start + n:]
-        if jpg[:3] == b"\xff\xd8\xff":
+
+        if b"x-ph-tiles" in head.lower():
+            # 增量包：取 X-Tiles 头一起交给 UI 线程去贴图
+            tm = re.search(rb"X-Tiles:\s*([^\r\n]+)", head)
+            if tm:
+                with LOCK:
+                    SHARED["tiles"] = (tm.group(1).decode("ascii", "replace"), body)
+                    SHARED["kind"] = "tiles"    # 关键：显式标记，否则会一直走整帧分支
+                    SHARED["seq"] += 1
+        elif body[:3] == b"\xff\xd8\xff":
+            # 整帧 JPEG
             with LOCK:
-                SHARED["jpeg"] = jpg
+                SHARED["jpeg"] = body
+                SHARED["tiles"] = None
+                SHARED["kind"] = "jpeg"
                 SHARED["seq"] += 1
 
 
@@ -600,8 +749,11 @@ def _pil_to_pixmap(img):
     所以这里必须 .copy() 一次（多一次 memcpy，1920 宽也就几百微秒）。
     """
     from PyQt5.QtGui import QImage, QPixmap
-    img = img.convert("RGB")
-    data = img.tobytes("raw", "RGB")
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    # ⚠️ tobytes 必须指定 stride：默认按 4 字节行对齐补零，下面却按 width*3 建 QImage，
+    #   宽不是 4 的倍数时（例如 draft 1/2 后的奇数宽）整幅画面会逐行错位。
+    data = img.tobytes("raw", "RGB", img.width * 3)
     qimg = QImage(data, img.width, img.height, img.width * 3, QImage.Format_RGB888)
     return QPixmap.fromImage(qimg.copy())
 
@@ -779,6 +931,24 @@ class MirrorView(QLabel):
         self._pix = None
         self._down = None           # (x, y, t) 鼠标按下状态，用于判定点击 vs 拖动
 
+    def resizeEvent(self, ev):
+        """窗口/控件尺寸变化 → 作废缩尺基线，让下一帧整帧重建。
+
+        ⚠️ 必须作废：基线是按"当时的显示尺寸"缩好的，控件变大后直接贴图会
+        让画面只占左上角一小块（缩尺基线没跟着放大）。判定放在这里而不是
+        每帧比尺寸，是因为 resize 是低频事件，比较本身很便宜。
+        """
+        try:
+            owner = self.owner
+            if owner is not None and getattr(owner, "assembler", None) is not None:
+                vw = max(self.width(), 1)
+                vh = max(self.height(), 1)
+                if vw > 1 and vh > 1:
+                    owner.assembler._view = (0, 0)   # 标脏 → needs_rebuild 为真
+        except Exception:
+            pass
+        super().resizeEvent(ev)
+
     def set_pixmap(self, pix):
         self._pix = pix
         self.setPixmap(pix)         # 顺带让 QLabel 缓存住尺寸/绘制
@@ -932,6 +1102,9 @@ class LiveWindow(QWidget):
         self.fps = 0.0
         self.render_ms = None        # 每帧渲染耗时（滑动平均），状态栏显示用
         self._last_resize = ""       # 上一次用的缩放方式（跳过/draft命中/BOX/BILINEAR）
+        self.assembler = _TileAssembler()   # 方案 A：窗口侧瓦片贴图器
+        self.ms_assemble = 0.0       # 本帧贴图（解码变化瓦片）耗时
+        self._last_full_req = 0.0    # 上次向服务端请求整帧的时刻（限流用）
         self.frame_size = (0, 0)
         self.frame_kb = 0.0
         self.first_frame = True
@@ -1281,10 +1454,15 @@ class LiveWindow(QWidget):
         手机端那条路只能弹选择器，用户自己挑。
         """
         def _try():
-            adb = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                "android-sdk", "platform-tools", "adb.exe")
-            if os.path.exists(adb):
+            # 用工程内自带的 adb（desktop/adb/adb.exe）；旧位置 android-sdk/platform-tools
+            # 作为兜底也由 toolpaths 覆盖。**不再依赖系统 PATH**。
+            try:
+                from toolpaths import ADB as adb
+            except Exception:
+                adb = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "android-sdk", "platform-tools", "adb.exe")
+            if adb and os.path.exists(adb):
                 try:
                     # 已有连接的设备就直接用；没有再尝试无线连接
                     out = subprocess.run(
@@ -1369,7 +1547,21 @@ class LiveWindow(QWidget):
             pass
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(20)
+        # ⚠️ 8ms（125Hz）轮询，不是原来的 20ms（2026-10-18 调）：
+        #   20ms 的**硬上限就是 50fps**，手机端 H.264 已经能稳定 60fps，
+        #   显示端反倒被定时器钉死在 50 —— 用户实测"始终跑不到 60"。
+        #   改成 8ms：60fps 只需 16.7ms 出一次帧，8ms 足够覆盖，还留了余量
+        #   给偶发的调度抖动（晚到一帧也不会被跳过）。
+        #   注意 timeBeginPeriod(1) 必须在定时器之后调用（见下），否则粒度不够。
+        self.timer.start(8)
+        # ⚠️ 定时器必须**精确**：Windows 默认 coarse timer（15.6ms 粒度）会把 20ms
+        #   合并成 ~31ms → 显示帧率被钉死在 30fps 以下。timeBeginPeriod(1) 让它走
+        #   high-resolution 路径。（只影响本进程的调度精度，不动任何环境变量。）
+        try:
+            import ctypes
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
         self.show()
         QApplication.instance().exec_()
 
@@ -1378,9 +1570,34 @@ class LiveWindow(QWidget):
             return
         snap = snapshot()
 
-        if snap["jpeg"] is not None and snap["seq"] != self.last_seq:
+        # ⚠️ 窗口不可见（最小化/隐藏）时**完全不渲染**：只推进 last_seq，
+        #   恢复可见的那一拍会自动补上最新一帧。后台逐帧解码缩放是纯浪费——
+        #   对方电脑 CPU 更强却 <10fps，这条要优先排查（比如投屏时一直最小化窗口）。
+        #   注意判断的是顶层窗口：self 是中央控件，isVisible() 只看显式 hide，
+        #   最小化时仍返回 True，必须看顶层窗口的 isMinimized()。
+        _win = self.window()
+        # 只拦「最小化 / 显式隐藏」两种确定不渲染的情况；被别的窗口遮挡但自己可见，
+        # 画面仍可能从边缘露出来，不能停。
+        if (_win is not None and _win.isMinimized()) or not self.isVisible():
+            if snap["seq"] != self.last_seq:
+                self.last_seq = snap["seq"]
+            return
+
+        if snap["seq"] != self.last_seq:
+            # ⚠️⚠️ 这里**不要加"跳过一帧"式的背压丢帧**（2026-10-10 加过，被用户实测否决：
+            #   最高 30~40fps 掉到 ≤10fps，已全部删除）。原因：
+            #     · tick() 在 UI 线程里**同步**跑 render()，Qt 定时器不会排队过期帧——
+            #       "队列越积越深"这个前提根本不成立；
+            #     · 手机产帧可能 >20Hz，每两拍渲一拍等于把帧率**腰斩**。
+            #   显示端要做的是让 render() 本身更快，不是主动丢帧。
             self.last_seq = snap["seq"]
-            self.render(snap["jpeg"])
+            # ⚠️ 必须按 `kind` 分流，不能"jpeg 非空就整帧"：瓦片包到达后
+            #   SHARED["jpeg"] 仍留着上一张整帧（旧基线），只判非空会永远走整帧分支、
+            #   增量永远不生效 —— 这正是"改完没效果"最容易踩的坑。
+            if snap.get("kind") == "tiles" and snap.get("tiles") is not None:
+                self.render_tiles(snap["tiles"])
+            elif snap.get("jpeg") is not None:
+                self.render(snap["jpeg"])
 
         now = time.time()
         if now - self._last_status_poll > 1.0:
@@ -1414,15 +1631,41 @@ class LiveWindow(QWidget):
         except Exception:
             pass
 
+    def _target_size(self, src_w, src_h):
+        """按画面比例算出"显示尺寸"（原始尺寸 → 窗口可用区）。
+
+        ⚠️ 必须**向下取整到偶对齐**（2026-10-18 修撕裂）：
+           原来 `int(src_w * ratio)` 出来的尺寸和 QLabel 实际可用区的比例差
+           百分之几（实测 425x920 vs 437x920，宽高比差 2.7%），QLabel 就会
+           自己把 pixmap 再缩放一次去塞满控件 —— 每次重绘都做一次插值，
+           画面边缘就是用户看到的「撕裂/发虚」。
+           现在按可用区**比例精确裁**：短边铺满、长边四舍五入到最近偶对齐尺寸，
+           使 pixmap 尺寸与可用区比例一致，QLabel 就只需 1:1 平铺，不再缩放。
+        """
+        avail_w = max(self.view.width(), 1)
+        avail_h = max(self.view.height(), 1)
+        r = min(avail_w / float(src_w), avail_h / float(src_h))
+        w = int(round(src_w * r))
+        h = int(round(src_h * r))
+        # 夹到控件内，并做偶数对齐（Qt 贴图偶对齐更快，也避免 1px 抖动）
+        w = max(min(w, avail_w) & ~1, 2)
+        h = max(min(h, avail_h) & ~1, 2)
+        return w, h
+
     def render(self, jpeg):
+        """整帧 JPEG → 解码（缩到显示尺寸）+ 显示，并刷新贴图基线。
+
+        ⚠️ 这条路径现在是"慢路径"（每帧一次全帧解码+缩放，720p ~17ms / 1080p ~25ms），
+        正常情况下手机走增量，只有首帧、尺寸变化、或大幅变化时才落到这里 ——
+        那正是它该贵的场合。日常小改动请走 render_tiles()。
+        """
         t_dec = time.perf_counter()
+        # ⚠️ 先从 JPEG 头拿**源尺寸**（Image.open 只读头，不解码）
         try:
-            img = Image.open(io.BytesIO(jpeg))
+            probe = Image.open(io.BytesIO(jpeg))
+            src_w, src_h = probe.size
         except Exception:
             return
-        # ⚠️ 必须在 draft() 之前把**源尺寸**记下来：draft 会把 img.size 改成
-        # 缩小后的尺寸，后面所有判断（分辨率变化、状态栏显示）都要用源尺寸。
-        src_w, src_h = img.width, img.height
 
         if self.first_frame or (src_w, src_h) != self.frame_size:
             first = self.first_frame
@@ -1439,41 +1682,60 @@ class LiveWindow(QWidget):
                 _log("[窗口] 画面尺寸变化 %dx%d → %dx%d（手机横竖屏切换）" % (
                     self.frame_size[0], self.frame_size[1], src_w, src_h))
 
-        avail_w = max(self.view.width(), 1)
-        avail_h = max(self.view.height(), 1)
-        ratio = min(avail_w / float(src_w), avail_h / float(src_h))
-        tw = max(int(src_w * ratio), 1)
-        th = max(int(src_h * ratio), 1)
+        vw, vh = self._target_size(src_w, src_h)
+        img = self.assembler.build_full(jpeg, vw, vh)
+        if img is None:
+            return
 
-        # ==================== 缩放策略（2026-10-07 实测优化）====================
-        # 这台 i5-4210U 上 PIL 的 resample 才是每帧的大头，不是解码：
-        #   400x866 → 313x677 ：LANCZOS 20.7ms / BILINEAR 12.9 / BOX 10.9 / draft+BOX 10.4
-        #   1080x2340 → 313x678：LANCZOS 91.3ms / BILINEAR 52.2 / BOX 44.9 / draft+BOX 23.5
-        # 所以：
-        #   ① 先 draft()：让 libjpeg 直接按 1/2、1/4、1/8 解码（源大时省掉整段全尺寸解码）
-        #   ② 缩小用 BOX：它本来就是面积平均，缩小时质量够用，比 LANCZOS 快 2~4 倍
-        #   ③ 放大用 BILINEAR：BOX 放大是块状马赛克，不能用
-        #   ④ 尺寸差 <3% 就干脆不缩：省掉整次 resample（肉眼也看不出来）
-        if abs(ratio - 1.0) <= 0.03:
-            pix = _pil_to_pixmap(img)
-            self._last_resize = "跳过"
-        else:
-            img.draft("RGB", (tw, th))          # 会改 img.size，所以下面用它重新判断
-            if (tw, th) == img.size:
-                pix = _pil_to_pixmap(img)
-                self._last_resize = "draft命中"
-            else:
-                filt = Image.BOX if (tw, th) < img.size else Image.BILINEAR
-                pix = _pil_to_pixmap(img.resize((tw, th), filt))
-                self._last_resize = "BOX" if filt is Image.BOX else "BILINEAR"
-        self.photo = pix
-        self.view.set_pixmap(pix)
-        # 每帧渲染耗时（滑动平均）—— 卡顿时用来判断是不是卡在 PC 端解码
+        self._show(img)
+        self.frame_size = (src_w, src_h)      # 源尺寸（不是缩放后的）
+        self.frame_kb = len(jpeg) / 1024.0
+        self.ms_assemble = 0.0
+        self._last_resize = "整帧draft"
         dt = (time.perf_counter() - t_dec) * 1000.0
         self.render_ms = dt if self.render_ms is None else (self.render_ms * 0.8 + dt * 0.2)
 
-        self.frame_size = (src_w, src_h)      # 源尺寸（不是 draft 之后的）
-        self.frame_kb = len(jpeg) / 1024.0
+    def render_tiles(self, tiles):
+        """增量包 → 窗口侧贴图 + 显示（方案 A 的核心路径）。
+
+        `tiles` = (header_str, body_bytes)。服务端不合成、不重编码，
+        这里只做：解码变化的几块小图（并缩到显示尺寸）→ 贴到缩尺基线上 → 显示。
+        实测 720p 4.0ms / 1080p 5.2ms（含 tobytes），是整帧路径的 1/5。
+        """
+        t_all = time.perf_counter()
+        header, body = tiles
+        t0 = time.perf_counter()
+        img = self.assembler.feed_tiles(header, body)
+        self.ms_assemble = (time.perf_counter() - t0) * 1000.0
+        if img is None:
+            # 基线不可用（刚打开/窗口被缩放/切了画质）→ 这一包贴不了。
+            # ⚠️ 必须**主动**向服务端要一张整帧：增量模式下手机不会自发发整帧，
+            #    光等着画面会永久卡住（这是方案 A 最容易漏的一环）。
+            #    限流：最多每 0.5s 请求一次，避免窗口持续不可用时把 409 打爆。
+            now = time.time()
+            if now - self._last_full_req > 0.5:
+                self._last_full_req = now
+                threading.Thread(target=self._request_full_frame,
+                                 daemon=True).start()
+            return
+
+        self._show(img)
+        self.frame_kb = len(body) / 1024.0
+        self._last_resize = "增量贴图"
+        dt = (time.perf_counter() - t_all) * 1000.0
+        self.render_ms = dt if self.render_ms is None else (self.render_ms * 0.8 + dt * 0.2)
+
+    def _request_full_frame(self):
+        """向 5423 服务请求一张整帧（基线作废时用，见 render_tiles 的说明）。"""
+        try:
+            requests.post(BASE + "/request_full", timeout=(2, 3), headers=AUTH_HDR)
+        except Exception:
+            pass
+
+    def _show(self, img):
+        """把已经缩到显示尺寸的 PIL 图交给 QLabel（不再缩放）。"""
+        self.photo = _pil_to_pixmap(img)
+        self.view.set_pixmap(self.photo)
         self.shown += 1
         self.blank_since = time.time()
 
@@ -1507,9 +1769,12 @@ class LiveWindow(QWidget):
             parts.append("%dx%d" % self.frame_size)
             parts.append("%.1f fps" % self.fps)
             parts.append("%.1f KB" % self.frame_kb)
-            # PC 端每帧解码+缩放耗时 —— 卡顿时一眼看出是不是卡在这（而不是网络/手机）
+            # 每帧耗时（解码/贴图 + 缩放显示）—— 卡顿时一眼看出是不是卡在这
             if self.render_ms is not None:
                 parts.append("渲染%.1fms" % self.render_ms)
+            # 增量模式下顺带标出"贴图耗时"，方便区分瓶颈在贴图还是缩放
+            if self.ms_assemble:
+                parts.append("贴图%.1fms" % self.ms_assemble)
 
         ok_c = self._c("success", "#00e676")
         bad_c = self._c("danger", "#ff5252")

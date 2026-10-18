@@ -7,7 +7,9 @@ powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='py
 timeout /t 2 >nul
 
 echo [2/2] Starting PhoneHub...
-start "PhoneHub" "F:\Program Files\python38\python.exe" desktop\main.py
+set "PY=F:\Program Files\python38\python.exe"
+if not exist "%PY%" set "PY=%~dp0desktop\python\python.exe"
+start "PhoneHub" "%PY%" desktop\main.py
 
 echo Done. Check the tray icon in the bottom-right corner.
 timeout /t 3 >nul

@@ -79,6 +79,7 @@ class ScreenMirrorPage(QWidget):
     _svc_result = pyqtSignal(bool, str)      # 启动服务结果
     _status_result = pyqtSignal(dict)        # /status 结果（空 dict 表示没拿到）
     _record_result = pyqtSignal(bool, str)   # (是否成功, 说明)
+    _cast_result = pyqtSignal(bool, str)     # Miracast 接收启动结果（是否成功, 说明）
 
     def __init__(self, manager):
         super().__init__()
@@ -93,6 +94,8 @@ class ScreenMirrorPage(QWidget):
         self._live_suppressed = False          # 用户手动关过窗 → 本轮投屏内不再自动弹
         self._mirror_on = False
         self._recording = False
+        self._cast = None                     # CastReceiver 实例（接收手机系统投屏）
+        self._cast_on = False
 
         self._setup_ui()
         self._connect_signals()
@@ -145,10 +148,30 @@ class ScreenMirrorPage(QWidget):
         #     已合并 —— 窗口打不开时 _open_live_window() 会自动退回浏览器。
         self.btn_live_window = _flat(PushButton("打开手机屏幕窗口"))
         svc_btn_flow.addWidget(self.btn_live_window)
+
+        # ── 接收手机系统投屏（Miracast / 华为投屏）───────────────
+        # 2026-10-18 新增。动机：PhoneHub 自己那套「手机 App 采集 → H.264 →
+        # HTTP 推 5423」稳定 20~60fps、每帧几十 KB；而手机系统投屏（华为投屏）
+        # 走 Miracast/WiFi-Direct，实测 B 机下行 1.3MB/s、CPU 1%，流畅度和
+        # 清晰度都更好。所以这里反过来：**直接用 Windows 自带的接收端**，
+        # 再把它的画面抓进 PhoneHub 的显示窗口（cast_receive.py）。
+        # 只做「接收 + 显示 + 试听」；录制不走这条路（用户要求先放一边）。
+        self.btn_cast_receive = _flat(PushButton("接收手机系统投屏"))
+        self.btn_cast_receive.setToolTip(
+            "用 Windows「无线显示器」接收华为/系统投屏。\n"
+            "点它 → 系统接收端打开 → 手机上选「无线显示器」投到本机即可。")
+        svc_btn_flow.addWidget(self.btn_cast_receive)
+
         # 控制面板（Qt 三栏：快捷操作 / 播放器 / 通知 / 应用启动器）
         self.btn_control_panel = _flat(PushButton("控制面板"))
         svc_btn_flow.addWidget(self.btn_control_panel)
         svc_layout.addLayout(svc_btn_flow)
+
+        # Miracast 状态行（默认隐藏，接收时才显示）
+        self.cast_stat_label = BodyLabel("")
+        self.cast_stat_label.setWordWrap(True)
+        self.cast_stat_label.setVisible(False)
+        svc_layout.addWidget(self.cast_stat_label)
         layout.addWidget(svc_frame)
 
         # ---------- 卡片 2：本次投屏 ----------
@@ -256,6 +279,7 @@ class ScreenMirrorPage(QWidget):
     def _connect_signals(self):
         self.btn_live_window.clicked.connect(self._open_live_window)
         self.btn_control_panel.clicked.connect(self._open_control_panel)
+        self.btn_cast_receive.clicked.connect(self._toggle_cast_receive)
         self.phone_to_pc_btn.clicked.connect(self._toggle_phone_mirror)
         self.rec_btn.clicked.connect(self._toggle_record)
         self.btn_open_output.clicked.connect(self._open_output_dir)
@@ -295,6 +319,7 @@ class ScreenMirrorPage(QWidget):
         self._svc_result.connect(self._on_svc_result)
         self._status_result.connect(self._on_status)
         self._record_result.connect(self._on_record_result)
+        self._cast_result.connect(self._on_cast_result)
 
         self._request_phone_volume()
 
@@ -397,17 +422,11 @@ class ScreenMirrorPage(QWidget):
             self._live_window_opened = True
             self._live_suppressed = False      # 手动打开 = 解除"用户关过窗"抑制
         except Exception as e:
-            # 窗口起不来（缺 tkinter / 进程异常）→ 退回浏览器 /live
-            try:
-                # 带上令牌：5423 已加鉴权。首次用它打开会种下同源 Cookie，
-                # 之后页面内部的 /stream、/audio_stream、/output 子请求自动带凭据。
-                webbrowser.open(f"http://127.0.0.1:{self._port}/live?token={_mirror_token()}")
-                InfoBar.warning("已改用浏览器打开",
-                                f"手机屏幕窗口打开失败（{e}），已改用浏览器 /live。",
-                                parent=self, duration=5000, position=InfoBarPosition.TOP)
-            except Exception as e2:
-                dark_msg_box(self, QMessageBox.Warning, "打开失败",
-                             f"手机屏幕窗口和浏览器都没能打开:\n{e}\n{e2}")
+            # 窗口起不来（缺 tkinter / 进程异常）→ 没有浏览器预览可退了
+            # （2026-10-17：/live 网页预览已按要求移除），只报错说明。
+            dark_msg_box(self, QMessageBox.Warning, "打开失败",
+                         f"手机屏幕窗口没能打开:\n{e}\n\n"
+                         "（浏览器预览页 /live 已移除，请检查 tkinter 是否可用）")
 
     def _open_control_panel(self):
         """打开 Qt 控制面板（三栏：快捷操作 / 播放器 / 通知 / 应用启动器）。
@@ -445,6 +464,9 @@ class ScreenMirrorPage(QWidget):
             return
         if requests is None:
             return
+        # Miracast 接收状态（1Hz，和 /status 同一个节拍，省一个定时器）
+        if self._cast_on:
+            self._poll_cast_status()
         self._status_busy = True
         port = self._port
 
@@ -650,6 +672,106 @@ class ScreenMirrorPage(QWidget):
         if not ok:
             InfoBar.warning("录制控制失败", msg, parent=self,
                             duration=4000, position=InfoBarPosition.TOP)
+
+    # ==================== 接收手机系统投屏（Miracast）====================
+
+    def _toggle_cast_receive(self):
+        """开/关「接收手机系统投屏」。
+
+        走 cast_receive.CastReceiver：
+          · start_receiver() 经 explorer 携载拉起 Windows「无线显示器」；
+          · 抓屏线程把它的画面送进 mirror_server._ingest_cast_bgr；
+          · 音频线程环录系统声音（PCM）送进 mirror_server._push_cast_pcm。
+        口画面和音频与手机 App 推流的路径**完全一致**，live_window 不用改。
+
+        ⚠️ 依赖 mss（抓屏）与 pyaudio（环录）。缺依赖时给明确提示，
+           不要静默失败 —— 用户会以为按钮没用。
+        """
+        if self._cast_on:
+            self._stop_cast_receive()
+            return
+
+        def work():
+            try:
+                import cast_receive
+            except Exception as e:
+                self._cast_result.emit(False, f"加载接收模块失败: {e}")
+                return
+            try:
+                # 先确认依赖（缺 mss / pyaudio 会给一句人话）
+                miss = []
+                for mod, pip in (("mss", "mss"), ("pyaudio", "pyaudio")):
+                    try:
+                        __import__(mod)
+                    except Exception:
+                        miss.append(pip)
+                if miss:
+                    self._cast_result.emit(
+                        False, "缺少依赖：%s\n请先 `pip install %s`"
+                        % (" ".join(miss), " ".join(miss)))
+                    return
+                self._ensure_service()
+                if not self._svc_ok:
+                    self._cast_result.emit(False, "投屏服务(5423)未启动")
+                    return
+                self._cast = cast_receive.CastReceiver(self._svc_module)
+                ok, msg = self._cast.start()
+                self._cast_result.emit(ok, msg)
+            except Exception as e:
+                self._cast_result.emit(False, f"{type(e).__name__}: {e}")
+
+        threading.Thread(target=work, daemon=True, name="miracast-recv").start()
+
+    def _stop_cast_receive(self):
+        c = self._cast
+        self._cast = None
+        self._cast_on = False
+        if c is not None:
+            try:
+                c.stop()
+            except Exception:
+                pass
+        self.btn_cast_receive.setText("接收手机系统投屏")
+        self.cast_stat_label.setVisible(False)
+        self.cast_stat_label.setText("")
+
+    def _on_cast_result(self, ok, msg):
+        if not ok:
+            self._cast = None
+            self._cast_on = False
+            self.btn_cast_receive.setText("接收手机系统投屏")
+            self.cast_stat_label.setVisible(False)
+            dark_msg_box(self, QMessageBox.Warning, "接收启动失败", msg or "未知错误")
+            return
+        self._cast_on = True
+        self.btn_cast_receive.setText("停止接收")
+        self.cast_stat_label.setVisible(True)
+        self.cast_stat_label.setText(
+            "Miracast 接收中：现在可以在手机上选「无线显示器」投到本机。\n"
+            "画面会显示在「手机屏幕」窗口里。")
+        InfoBar.success("已开启接收", msg or "接收端已启动",
+                        parent=self, duration=4000, position=InfoBarPosition.TOP)
+        # 自动打开显示窗口（用户等着看画面；这是本轮新操作，允许自动弹）
+        self._live_suppressed = False
+        self._open_live_window()
+
+    def _poll_cast_status(self):
+        """轮询 Miracast 接收状态（帧率/帧数），1Hz。"""
+        c = self._cast
+        if c is None:
+            return
+        try:
+            st = c.status()
+            if st.get("running"):
+                self.cast_stat_label.setText(
+                    "Miracast 接收中 · %.1f fps · %d 帧 · %.0fs%s"
+                    % (st.get("fps", 0.0), st.get("frames", 0),
+                       st.get("seconds", 0.0),
+                       ("\n" + st["error"]) if st.get("error") else ""))
+            else:
+                self._on_cast_result(False, "接收进程已退出")
+        except Exception:
+            pass
 
     # ==================== 手机遥控（原有能力，走 58627 通道）====================
 

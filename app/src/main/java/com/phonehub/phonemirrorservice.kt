@@ -120,9 +120,64 @@ class PhoneHubMirrorService : Service() {
         //     · 质量：25→55 起，最高 85（JPEG 85 以上收益极小、体积暴涨）
         //     · 宽度：720 起步（720p 是"看得清文字"的下限），最高给到原生
         //     · 帧上限：跟着放宽，避免刚提的画质又被体积上限压回低质量
-        private val QUALITY_LEVELS = intArrayOf(55, 70, 78, 85)  // 从低到高
-        private val RESOLUTION_WIDTHS = intArrayOf(720, 1080, 1440, 2340)  // 对应宽度（超过真机宽=原生）
-        private val FRAME_SIZE_CAPS = intArrayOf(200_000, 500_000, 900_000, 2_000_000)
+        //
+        // ⚠️ 2026-10-16 又往下补了一档「省流量」（level 0）：
+        //   上调之后最低档变成 720宽/q55，实测整帧 ~156KB（见 compressFrameWithCap 的字节判据），
+        //   弱网/慢电脑下偏高。补一个真正低码率的档，但**不是当年那种糊到看不清的 400/q25**：
+        //   取 540宽/q40/90KB —— 按真机比例 540×1170 实测约 90KB，文字勉强可辨、体积只有旧最低档一半多。
+        //   默认档仍是 index 1（原 720/q55），老用户的观感不变；要省流量才手动选 level 0。
+        private val QUALITY_LEVELS = intArrayOf(40, 55, 70, 78, 85)  // 从低到高
+        private val RESOLUTION_WIDTHS = intArrayOf(540, 720, 1080, 1440, 2340)  // 对应宽度（超过真机宽=原生）
+        private val FRAME_SIZE_CAPS = intArrayOf(90_000, 200_000, 500_000, 900_000, 2_000_000)
+
+        // ── 省带宽档（2026-10-18，目标 3）─────────────────────────
+        /**
+         * 「抗抖动」档用**独立开关**（isEcoTier）而不是塞进上面的数组，
+         * 因为它同时约束"分辨率 + 码率上限"，和按宽度查表的档位语义不同。
+         * 详见 [isEcoTier] 的注释。
+         */
+        /** 省带宽档的目标尺寸：720×1560（竖屏原生比例，无需裁剪）。 */
+        private const val ECO_TARGET_W = 720
+        private const val ECO_TARGET_H = 1560
+        /** 省带宽档的 H.264 码率上限（bps）。 */
+        private const val ECO_MAX_BPS = 800_000
+        /** 省带宽档的显示名（投屏页清晰度区显示）。 */
+        const val ECO_LABEL = "抗抖动 · 720x1560"
+
+        /** 档位显示名（投屏页清晰度下拉框用）。⚠️ 必须与上面三个数组**同序等长**。 */
+        val QUALITY_LABELS = arrayOf(
+            "省流量 · 540宽",
+            "流畅 · 720宽",
+            "标清 · 1080宽",
+            "高清 · 1440宽",
+            "原生 · 2340宽",
+        )
+
+        // ── 自适应码率（ABR）参数（2026-10-18，目标 1）───────────────
+        /**
+         * RTT 阈值（ms）。为什么是这三个值：
+         *   · 实测本方案在共享 WiFi 上 ping mdev 9.2ms（B 机）/ 5.4ms（A 机），
+         *     所以「好」定在 25ms、「差」定在 45ms；
+         *   · 60fps 每帧预算 16.7ms，RTT 超过 ~45ms 说明链路已经在堆积了。
+         */
+        private const val ABR_RTT_GOOD_MS = 25.0
+        private const val ABR_RTT_HIGH_MS = 45.0
+        /** 采样不足这个数之前不决策（避免刚连上时的抖动误导）。 */
+        private const val ABR_MIN_SAMPLES = 8
+        /** 连续这么多次"好"样本才升一档码率（谨慎进攻）。 */
+        private const val ABR_UP_STABLE = 12
+        /** 降档系数（每次降到 80%）、升档系数（每次升到 110%）。 */
+        private const val ABR_DOWN_FACTOR = 0.8
+        private const val ABR_UP_FACTOR = 1.1
+        /** 两次改码率的最小间隔（ms）。改太频会让画质"呼吸"。 */
+        private const val ABR_MIN_INTERVAL_MS = 500L
+        /**
+         * ABR 的码率上下限。为什么下限是 800k：
+         *   540p@60fps 下 800k 实测仍可看清文字（H.264 比 JPEG 省太多），
+         *   再低就糊得没法用了。上限 6M 是为高分辨率档（原生 1080p）留空间。
+         */
+        private const val ABR_MIN_BPS = 800_000
+        private const val ABR_MAX_BPS = 6_000_000
 
         // ── 增量传输（瓦片差分）参数 ──
         /**
@@ -146,6 +201,15 @@ class PhoneHubMirrorService : Service() {
         private const val TILE_DIRTY_PIXELS = 12
 
         /**
+         * 【优化 #3，2026-10-17】判脏时的采样步长（1=逐像素，2=横竖都隔一个取）。
+         *
+         * 逐像素比对是过度精确：投屏判脏只要不漏掉明显变化即可；视频/滚动时
+         * 整屏都在变，采样也照样判脏。步长 2 → 比对量降到 1/4，实测省 2~4ms/帧。
+         * ⚠️ 与 [TILE_DIRTY_PIXELS] 配合：阈值会按 step² 等比缩小（见 [tileDiffers]）。
+         */
+        private const val PIXEL_SAMPLE_STEP = 2
+
+        /**
          * 变化瓦片占比超过这个比例就退回整帧。
          *
          * 为什么要有这个阈值：几百张小 JPEG 每张都有自己的头（几百字节）和
@@ -154,8 +218,52 @@ class PhoneHubMirrorService : Service() {
          */
         private const val FULL_FRAME_TILE_RATIO = 0.55f
 
+        /**
+         * 【优化 #1，2026-10-17】提前改走整帧的脏块占比阈值（比上面那个更保守）。
+         *
+         * 上面 0.55 是"编完瓦片后按字节数再判"的兜底；这个是**编码之前**的预判：
+         * 脏块占比一超过它就干脆直接编整帧，省掉那段"先编瓦片、发现不划算、再丢弃重编"
+         * 的白干开销（原来播视频时几乎每帧都命中，实测手机端只有 11fps）。
+         *
+         * 取 0.35 的依据：实测 720p 下 20 块（占总数 527 的 3.8%）编出 14.8KB，
+         * 已达到整帧 19.4KB 的 76% —— 块数占比远小于字节占比，所以阈值必须往低调。
+         */
+        private const val EARLY_FULL_FRAME_RATIO = 0.35f
+
+        /**
+         * 【优化 #2，2026-10-17】脏瓦片合并时的最大矩形宽度（像素）。
+         *
+         * 同一行里连续的脏瓦片并成一个宽矩形再编码。限制上限是为了避免
+         * "整行都脏"时退化成一个 540 宽的大条 —— 那种情况其实已经接近整帧，
+         * 超过上限就切成几段，让每段仍是"局部区域"，编码更省。
+         */
+        private const val MERGE_MAX_RECT_W = 256
+
         private const val UPLOAD_THREADS = 3          // 每台 PC 的上传线程数
         private const val SEND_QUEUE_CAP = 8
+
+        /**
+         * NAL 批量合并上限（2026-10-18）。
+         *
+         * 编码器一次 dequeue 常只吐几十~几百字节的小 NAL，逐段发 HTTP 请求时
+         * 头开销（几百字节）比数据还大。攒成一批能把它摊薄。
+         *
+         * ⚠️ 上限不能太大：实测 256KB 时（约 1 秒数据）会让延迟累积、
+         *    帧率反而掉到 30 甚至 15fps —— 因为一帧的画面要等攒满才发出去。
+         *    现在改成 32KB / 8 段：既摊薄了头开销，又保证最多攒 8 段就发，
+         *    配合"队列空立即发"和"关键帧立即发"，延迟基本不受影响。
+         */
+        private const val BATCH_MAX_BYTES = 32 * 1024
+        private const val BATCH_MAX_COUNT = 8
+
+        /**
+         * 一批最多攒多久（毫秒）。到点就发，保证延迟上限。
+         *
+         * 取 4ms：60fps 下每帧间隔 16.7ms，4ms 大约能攒到 1/4 帧的 NAL 段，
+         * 既摊薄了 HTTP 头开销，又不会让画面明显滞后。
+         * ⚠️ 别调大：实测 12ms 配合长超时轮询会导致帧率崩到 5fps。
+         */
+
         private const val AUDIO_QUEUE_CAP = 8         // 每台 PC 的音频队列（块）
         private const val MAX_CONSEC_FAIL = 60
 
@@ -210,11 +318,13 @@ class PhoneHubMirrorService : Service() {
         }
 
         /**
-         * 获取画质级别（0-3）。
+         * 获取画质级别（0 ~ QUALITY_LEVELS.size-1，共 5 档）。
          *
-         * ⚠️ 默认改成 1（1080p / 质量 70）。
+         * ⚠️ 默认改成 1（720宽 / 质量 55）。
          * 原来默认 0 = 最低档（旧值宽 400px + 质量 25），画面糊得看不清文字，
          * 用户第一印象就是「太模糊」。默认档该是「清晰且流畅」的平衡点。
+         * 2026-10-16 在最前面补了一档「省流量」(level 0 = 540宽/q40)，**默认仍是 index 1**：
+         * 老用户的观感不变，要省带宽才手动选 level 0。
          */
         fun getQualityLevel(context: Context): Int {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -259,6 +369,52 @@ class PhoneHubMirrorService : Service() {
             val m = mode.coerceIn(0, 2)
             prefs.edit().putInt("mirror_mode", m).apply()
             mirrorMode = m   // @Volatile，采集/音频循环每帧每块都会读到
+
+        }
+
+        /**
+         * 是否显示投屏**调试信息**（投屏页那行长统计 + "N 秒没出帧"提示）。
+         *
+         * 2026-10-17 新增：这些信息只在排查卡顿/失败时有用，平时把界面占得很乱，
+         * 所以默认**关闭**；想在设置页「显示投屏调试信息」里打开。
+         * 另外留一个环境/调试后门：`PHONEHUB_MIRROR_DEBUG=1` 也能强制打开
+         * （见 [isDebugInfoEnabled] 的调用方）。
+         */
+        fun getDebugInfo(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getBoolean("show_debug_info", false)   // 默认关
+        }
+
+        /**
+         * 是否启用 **H.264 硬件编码**（2026-10-18 新增，默认开启）。
+         *
+         * 开启后投屏走硬件编码器：CPU 占用大幅下降、帧率能到 60fps、
+         * 码率远低于逐帧 JPEG。失败会自动回退到 JPEG，不会导致投屏不可用。
+         * 设置页留了开关，个别机型编码器异常时可以手动关掉。
+         */
+        fun isH264Enabled(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getBoolean("use_h264", true)   // 默认开
+        }
+
+        fun setH264Enabled(context: Context, on: Boolean) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("use_h264", on).apply()
+            // 运行中切换 → 重建虚拟屏（编码路径不同，必须重建）
+            instance?.let { svc ->
+                if (svc.isRunning) svc.requestRebuildDisplay()
+            }
+        }
+
+        fun setDebugInfo(context: Context, on: Boolean) {            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("show_debug_info", on).apply()
+            // 同步到正在跑的服务 + 关掉时立刻清空状态行，避免"关了还留着上一帧的字"。
+            // ⚠️ _fpsFlow / showDebugInfo 都是**实例**字段，不能在这个 companion 里直接写；
+            //    必须经 instance 访问（这里就是踩过一次的 Unresolved reference）。
+            instance?.let { svc ->
+                svc.showDebugInfo = on
+                if (!on) svc.clearStatsLine()
+            }
         }
 
         /** 获取当前画质的JPEG质量 */
@@ -269,8 +425,34 @@ class PhoneHubMirrorService : Service() {
 
         /** 获取当前画质的分辨率宽度 */
         fun getCurrentResolutionWidth(context: Context): Int {
+            if (isEcoTier(context)) return ECO_TARGET_W
             val level = getQualityLevel(context)
             return RESOLUTION_WIDTHS[level]
+        }
+
+        // ── 省带宽档开关（2026-10-18，目标 3）─────────────────────
+        /**
+         * 「抗抖动」档：固定 **720×1560 @800Kbps**（H.264 路径）。
+         *
+         * 设计成独立开关而不是塞进 QUALITY 数组，原因：
+         *   · 它是**组合**（分辨率 + 码率上限）一起约束，塞进按宽度查表的数组里
+         *     会和"1080 宽"这类档位语义混淆；
+         *   · 默认关，不影响任何老用户的档位设置（Preferences 里没这个键 = false）。
+         *
+         * 开启后即便画质选得很高，也只发 720×1560 并以 800Kbps 封顶。
+         */
+        fun isEcoTier(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getBoolean("mirror_eco_tier", false)
+        }
+
+        fun setEcoTier(context: Context, on: Boolean) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("mirror_eco_tier", on).apply()
+            // 分辨率/码率都变了 → 必须重建虚拟屏
+            instance?.let { svc ->
+                if (svc.isRunning) svc.requestRebuildDisplay()
+            }
         }
 
         /** 获取当前档位的单帧大小上限 */
@@ -298,12 +480,17 @@ class PhoneHubMirrorService : Service() {
      * [tiles] 为 null 表示**整帧**（老格式：body 就是一张完整 JPEG）——
      * 首帧、尺寸变化、以及任何拿不到上一帧可比较的场景都走这条。
      * 非 null 时 body 是**瓦片包**，由 [TilePacket] 打包，电脑端按坐标贴回帧缓冲。
+     *
+     * [isH264] 为 true 表示 [data] 是 **H.264 Annex-B 裸流片段**（2026-10-18 新增），
+     * 此时 [tiles] 必为 null，电脑端走 ffmpeg 解码而不是 JPEG 解码。
      */
     private class FramePacket(
         val seq: Long,
         val tsMs: Long,
         val data: ByteArray,
-        val tiles: TileMeta? = null
+        val tiles: TileMeta? = null,
+        val isH264: Boolean = false,
+        val isKey: Boolean = false
     )
 
     /**
@@ -391,6 +578,122 @@ class PhoneHubMirrorService : Service() {
      * 增量编码出来后跟它比，更大就丢弃改发整帧（见 [encodeAndEnqueue]）。
      */
     @Volatile private var lastFullFrameBytes = 0
+    /**
+     * 【优化 #2，2026-10-17】最近一帧合并后实际编码的矩形个数。
+     * 与 lastDirtyTiles 一起显示，能直接看出"合并"省了多少次 JPEG 编码。
+     */
+    @Volatile private var lastLastDirtyRects = 0
+    /**
+     * 【优化 #3】采样比对的像素步长（1=逐像素，2=隔一个取一个）。
+     * 见 [PIXEL_SAMPLE_STEP] 的说明。
+     */
+    private var sampleStep = PIXEL_SAMPLE_STEP
+
+    // ── H.264 硬编码（2026-10-18 新增）──────────────────────────
+    /**
+     * 硬件 H.264 编码器。非 null 表示当前走**硬编码**路径：
+     * VirtualDisplay 直接渲染到编码器的 input Surface，**不经过 Bitmap、不经过 JPEG**。
+     *
+     * 为什么加它：荣耀 9X（麒麟 810）上软件 JPEG 每帧 60~90ms，只能 11~20fps；
+     * 而系统「无线显示器」能 60fps 且不到 1MB/s —— 差别就在它用硬件 H.264。
+     * 硬编码走专用芯片、几乎不占 CPU，还有帧间压缩。
+     *
+     * 失败会自动回退到原来的 JPEG 路径（见 [setupDisplay]），不影响可用性。
+     */
+    private var h264: H264Encoder? = null
+    /** 硬编码是否真的启用（供状态栏/日志显示）。 */
+    @Volatile private var usingH264 = false
+    /** 硬编码帧计数与字节数（统计用）。 */
+    @Volatile private var h264Frames = 0
+    @Volatile private var h264Bytes = 0L
+
+    // ── 自适应码率（2026-10-18，目标 1）───────────────────────────
+    /**
+     * 为什么要自适应：投屏走的是**共享 WiFi 信道**，实测手机 ping B 机
+     * mdev 高达 9.2ms —— 而 60fps 每帧预算只有 16.7ms。固定 2.1Mbps 在网络
+     * 变差时只会堆积（帧在编码器→网络 这条路上越积越多，表现为"越来越糊+越来越卡"），
+     * 不会自己降。所以按 RTT 动态调码率：
+     *
+     *   · RTT 均值 > [ABR_RTT_HIGH_MS]  → 码率 ×0.8（降，保帧率优先）
+     *   · RTT 均值 < [ABR_RTT_GOOD_MS] 且稳定  → 码率 ×1.1（升，画质优先）
+     *   · 抖动区间内（GOOD..HIGH）→ 不动，避免来回抖
+     *
+     * 降是**立即**的（拥塞时不等人），升是**缓慢**的（等 [ABR_UP_STABLE] 次
+     * 连续好样本才升一档），这是 ABR 的经典做法：快速退让、谨慎进攻。
+     *
+     * ⚠️ 只在 H.264 路径生效：JPEG 路径的"码率"由画质档位间接控制，
+     *    实时改没有意义（每帧都是独立压缩的）。
+     */
+    private val abrLock = Object()
+    private var abrRttEwma = 0.0            // RTT 指数加权平均（ms）
+    private var abrRttCount = 0             // 已累计的样本数（前几个样本不决策）
+    private var abrGoodStreak = 0           // 连续"好"样本次数（升档用）
+    private var abrBitrate = 0              // 当前码率（bps），0 = 未初始化
+    private var abrMin = ABR_MIN_BPS
+    private var abrMax = ABR_MAX_BPS
+    private var abrLastChangeAt = 0L        // 上次改码率的时刻（限流用）
+
+    /** 记录一次上传请求的 RTT。 */
+    private fun measureRtt(t0: Long, t1: Long) {
+        if (!usingH264) return
+        val rtt = (t1 - t0).toDouble()
+        if (rtt <= 0.0 || rtt > 2000.0) return     // 过滤异常值（含超时失败）
+        synchronized(abrLock) {
+            if (abrRttCount == 0) {
+                abrRttEwma = rtt            // 第一个样本直接当基准
+            } else {
+                abrRttEwma = abrRttEwma * 0.8 + rtt * 0.2
+            }
+            abrRttCount++
+        }
+    }
+
+    /**
+     * 根据 RTT 决定是否改码率。每次上传成功后调用。
+     *
+     * ⚠️ 限流：两次改码至少隔 [ABR_MIN_INTERVAL_MS]。
+     *    编码器 setParameters 不是零成本，且改太频会让画面质量"呼吸"。
+     */
+    private fun maybeAdaptBitrate() {
+        if (!usingH264) return
+        val enc = h264 ?: return
+        synchronized(abrLock) {
+            if (abrRttCount < ABR_MIN_SAMPLES) return     // 样本不够，先攒
+            val now = SystemClock.elapsedRealtime()
+            if (now - abrLastChangeAt < ABR_MIN_INTERVAL_MS) return
+
+            val rtt = abrRttEwma
+            var target = abrBitrate
+            if (rtt > ABR_RTT_HIGH_MS) {
+                // 拥塞：立即降（0.8），并清零"连续好"计数
+                target = (target * ABR_DOWN_FACTOR).toInt()
+                abrGoodStreak = 0
+            } else if (rtt < ABR_RTT_GOOD_MS) {
+                abrGoodStreak++
+                if (abrGoodStreak >= ABR_UP_STABLE) {
+                    // 连续够多次"好"才升一档（1.1），升完清零重新攒
+                    target = (target * ABR_UP_FACTOR).toInt()
+                    abrGoodStreak = 0
+                }
+            } else {
+                // 中间区间：不动；同时让好样本计数缓慢回落，
+                // 避免"好一下坏一下"也能攒够升档次数
+                if (abrGoodStreak > 0) abrGoodStreak--
+            }
+
+            target = target.coerceIn(abrMin, abrMax)
+            if (target == abrBitrate) return
+            abrBitrate = target
+            abrLastChangeAt = now
+            enc.setBitrate(target)
+            Log.i(TAG, "[ABR] RTT ewma=%.1fms → 码率 %d kbps"
+                    .format(rtt, target / 1000))
+        }
+    }
+
+    // ── NAL 批量合并（2026-10-18）──
+    // ⚠️ 批状态**不是**类字段：每个上传线程在 uploadLoop 里各持一份局部变量。
+    //    共享类字段会导致多线程互相清空列表 → NoSuchElementException 崩溃（踩过）。
 
     // ── 发送侧：支持同时向多台 PC 推流（采集一份，每台 PC 独立队列/独立线程）──
     private class PcSender(val ip: String, val port: Int) {
@@ -423,6 +726,8 @@ class PhoneHubMirrorService : Service() {
 
     @Volatile
     private var uploadersRunning = false
+    /** 优化 #4：编码线程来不及处理的帧被丢弃的次数（队列满则丢最旧）。 */
+    @Volatile private var encodeDropped = 0
 
     @Volatile
     private var isRunning = false
@@ -445,8 +750,27 @@ class PhoneHubMirrorService : Service() {
     @Volatile private var msUpload = 0L
     @Volatile private var lastFrameBytes = 0
 
-    private var fpsWindowStart = 0L
+    /**
+     * 统计窗口的起点（**必须用 SystemClock.elapsedRealtime() 绝对时刻**）。
+     *
+     * ⚠️ 2026-10-17 修的真 bug：这原本叫 fpsWindowStart，被赋成 elapsedRealtime()，
+     * 而 reportStats 收到的却是 capturedAt（相对时刻 = elapsedRealtime() - mirrorStartMs），
+     * span 算出负数 → `span < 1000` 恒成立 → **整行统计永远不刷新**（状态栏一直空白）。
+     * 现在两边统一走绝对时刻，见 [reportStats]。
+     */
+    private var statsWindowStart = 0L
     private var windowFrames = 0
+
+    /**
+     * 是否显示调试信息（那行长统计 + "3 秒没出帧"提示）。默认关，设置页可开。
+     * @Volatile：设置页改了要立刻生效（编码线程/主线程都会读）。
+     */
+    @Volatile private var showDebugInfo = false
+
+    /** 清空投屏页那行长统计（设置页关掉调试信息时调用，见 setDebugInfo）。 */
+    fun clearStatsLine() {
+        _fpsFlow.value = ""
+    }
 
     private var pcIp = "192.168.3.9"
     private var pcPort = 5423
@@ -563,7 +887,9 @@ class PhoneHubMirrorService : Service() {
         lastOkSnapshot = 0
         lastOkSnapshotTs = SystemClock.elapsedRealtime()
         windowFrames = 0
-        fpsWindowStart = SystemClock.elapsedRealtime()
+        // ⚠️ 必须与 reportStats 收到的时间基准一致（同样的 elapsedRealtime 绝对时刻）：
+        // 见 [reportStats] 的说明。这里如果用相对时刻会算出负的 span，状态行永不刷新。
+        statsWindowStart = SystemClock.elapsedRealtime()
         seqGen.set(0)
 
         // 从设置中加载画质和音频参数
@@ -572,6 +898,7 @@ class PhoneHubMirrorService : Service() {
         currentAudioSampleRate = PhoneHubMirrorService.getCurrentAudioSampleRate(this)
         currentAudioChunkMs = PhoneHubMirrorService.getCurrentAudioChunkMs(this)
         mirrorMode = PhoneHubMirrorService.getMirrorMode(this)
+        showDebugInfo = PhoneHubMirrorService.getDebugInfo(this)   // 调试信息开关（默认关）
 
         // 目标 PC：**就用 intent 传进来的那一个地址**。
         //
@@ -622,11 +949,15 @@ class PhoneHubMirrorService : Service() {
             startRotationWatch()           // 横竖屏切换时自动重建虚拟屏
 
             startUploaders()
+            startEncoder()                 // 优化 #4：编码独立线程（采集不再被编码阻塞）
             startAudioCapture(mp)          // 内部录音：复用同一个 MediaProjection，无需二次授权
             sendResult("投屏中 · ${capW}x$capH（采集/发送已解耦）")
 
             mainHandler.postDelayed({
-                if (isRunning && capturedCount == 0) {
+                // 只在"调试信息开"时提示：这是排查用的话术，平时不该冒出来。
+                // 另外**先确认它指的是当前这次投屏**：capturedCount 是本次启动后累计的，
+                // 只要期间出过帧就不该再报"没出帧"（否则会留下一条早就过时的错提示）。
+                if (isRunning && showDebugInfo && capturedCount == 0) {
                     sendResult("虚拟屏 ${capW}x$capH 已 3 秒没出帧，可能这个机型不支持该尺寸")
                 }
             }, NO_FRAME_NOTICE_MS)
@@ -677,6 +1008,64 @@ class PhoneHubMirrorService : Service() {
         }
 
         return try {
+            // ══════════════════════════════════════════════════════════════
+            // 【H.264 硬编码优先，2026-10-18】
+            // 让 VirtualDisplay 直接渲染进 MediaCodec 的 input Surface：
+            // 屏幕内容 → 硬件编码器（专用芯片）→ H.264 裸流，全程不碰 CPU 的
+            // Bitmap 拷贝和 JPEG 压缩。这是把 11~20fps 拉到 60fps 的关键。
+            // 失败（机型不支持/被占用）→ 自动回退到下面的 JPEG 路径。
+            // ══════════════════════════════════════════════════════════════
+            val useH264 = PhoneHubMirrorService.isH264Enabled(this)
+            if (useH264) {
+                // 码率按像素数估算，并夹到该机编码器支持的范围
+                // （本机 <Limit name="bitrate" range="280000-30000000"/>）。
+                // 540x1170 ≈ 63 万像素，30fps 下 2Mbps 已经很清晰（H.264 比 JPEG 省得多）；
+                // 之前给 4738kbps 明显过高（实测每帧还有 20~50KB，说明码率没被有效利用）。
+                val px = capW.toLong() * capH
+                val est = (px * 60 / 18).toInt()      // 约 0.33 bit/像素/帧 @60fps
+                val eco = PhoneHubMirrorService.isEcoTier(this)
+                val bps = if (eco) ECO_MAX_BPS
+                          else est.coerceIn(800_000, 8_000_000)
+                // 自适应码率的初始状态：以这个档位为起点，运行中按 RTT 上下调
+                synchronized(abrLock) {
+                    abrBitrate = bps
+                    abrMin = if (eco) 500_000 else ABR_MIN_BPS
+                    abrMax = if (eco) ECO_MAX_BPS else ABR_MAX_BPS
+                    abrRttCount = 0
+                    abrRttEwma = 0.0
+                    abrGoodStreak = 0
+                    abrLastChangeAt = 0L
+                }
+                Log.i(TAG, "[H264] 尝试启动: ${capW}x$capH @60fps ${bps/1000}kbps"
+                        + if (eco) "（抗抖动档）" else "")
+                val enc = H264Encoder(
+                    width = capW, height = capH, bitrate = bps, fps = 60,
+                    onNal = { data, key, ts -> onH264Nal(data, key, ts) },
+                    onError = { msg -> Log.e(TAG, "H264: $msg") }
+                )
+                val surface = enc.start()
+                if (surface != null) {
+                    val vd = mp.createVirtualDisplay(
+                        "mirror-display-h264",
+                        capW, capH, capDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        surface, null, null
+                    )
+                    if (vd != null) {
+                        virtualDisplay = vd
+                        h264 = enc
+                        usingH264 = true
+                        Log.i(TAG, "虚拟屏 ${capW}x$capH @${capDpi}dpi —— H.264 硬编码 ${bps/1000}kbps")
+                        sendResult("投屏中 · ${capW}x$capH（H.264 硬件编码）")
+                        return true
+                    }
+                    // 虚拟屏建失败 → 收掉编码器再回退
+                    enc.stop()
+                }
+                Log.w(TAG, "H.264 不可用，回退 JPEG 路径")
+            }
+
+            usingH264 = false
             val reader = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
             imageReader = reader
 
@@ -695,16 +1084,23 @@ class PhoneHubMirrorService : Service() {
                     null
                 }
                 if (img == null) return@setOnImageAvailableListener
-                try {
-                    if (mirrorMode != MODE_AUDIO_ONLY) {
-                        val capturedAt = SystemClock.elapsedRealtime() - mirrorStartMs
-                        encodeAndEnqueue(img, capturedAt)
+                // 【优化 #4，2026-10-17】采集与编码解耦：
+                // 原来在这里**同步**调 encodeAndEnqueue，编码耗时直接变成产帧间隔
+                // （视频场景每帧 60~90ms → 只有 11fps）。现在只把 Image 转成 Bitmap
+                // 塞进有界队列（丢弃策略保最新），编码交给独立线程做。
+                // 注意：Image 必须在回调里就 close，所以转换必须在这里同步做完
+                // （imageToSendBitmap 是内存拷贝，几 ms，可接受）；重活是后面的编码。
+                if (mirrorMode != MODE_AUDIO_ONLY) {
+                    val capturedAt = SystemClock.elapsedRealtime() - mirrorStartMs
+                    val bmp = try {
+                        imageToSendBitmap(img)
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "帧转换失败", e)
+                        null
                     }
-                } catch (e: Throwable) {
-                    Log.e(TAG, "处理帧失败", e)
-                } finally {
-                    img.close()
+                    if (bmp != null) encodeQueuePush(bmp, capturedAt)
                 }
+                img.close()
             }, captureHandler)
 
             virtualDisplay = mp.createVirtualDisplay(
@@ -730,7 +1126,87 @@ class PhoneHubMirrorService : Service() {
     // ───────────────────────── 采集 ─────────────────────────
 
     /**
-     * 转换 → **瓦片差分** → 压缩 → 入队。全部在采集线程完成，不碰网络。
+     * 硬件编码器吐出的一段 H.264 数据（Annex-B，含 00 00 00 01 起始码）。
+     *
+     * 与 JPEG 路径不同：这里**不做任何比对/差分** —— H.264 自己就有帧间压缩
+     * （P 帧只描述变化），这正是它比"逐帧 JPEG + 手写瓦片差分"高效得多的原因。
+     * 每段数据直接入队发送，电脑端用 ffmpeg 解码。
+     *
+     * @param key 是否关键帧（I 帧，自带 SPS/PPS，电脑端可从此处起解）
+     */
+    private fun onH264Nal(data: ByteArray, key: Boolean, ts: Long) {
+        if (!isRunning) return
+        val seq = seqGen.incrementAndGet()
+        h264Frames++
+        h264Bytes += data.size
+        capturedCount++
+        lastFrameBytes = data.size
+        val capturedAt = SystemClock.elapsedRealtime() - mirrorStartMs
+        enqueue(seq, capturedAt, data, null, isH264 = true, isKey = key)
+        reportStats(capturedAt)
+    }
+
+    /**
+     * 【优化 #4，2026-10-17】待编码帧队列（采集线程 → 编码线程）。
+     *
+     * 只在编码忙不过来时堆积；满则丢最旧（保最新），避免延迟越积越大。
+     * 深度取 2 就够：投屏要的是"最新画面"，不是"不丢帧"。
+     */
+    private val encodeQueue = java.util.concurrent.LinkedBlockingDeque<Pair<Bitmap, Long>>(2)
+    private var encodeThread: Thread? = null
+    private var encodeRunning = false
+
+    /** 采集回调调用：把转好的 Bitmap 交给编码线程（满则丢最旧）。 */
+    private fun encodeQueuePush(bmp: Bitmap, capturedAt: Long) {
+        if (encodeQueue.size >= 2) {
+            val old = encodeQueue.pollFirst()
+            // 丢掉的帧必须回收，否则每帧一张 540x1170 位图（~2.5MB）会迅速吃爆内存
+            old?.first?.let { if (it !== paddedBitmap) it.recycle() }
+            encodeDropped++
+        }
+        encodeQueue.offerLast(bmp to capturedAt)
+    }
+
+    private fun startEncoder() {
+        if (encodeRunning) return
+        encodeRunning = true
+        encodeThread = Thread({
+            while (encodeRunning || encodeQueue.isNotEmpty()) {
+                val item = try {
+                    encodeQueue.pollFirst(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (e: InterruptedException) {
+                    break
+                } ?: continue
+                val (bmp, ts) = item
+                try {
+                    if (isRunning && mirrorMode != MODE_AUDIO_ONLY) {
+                        encodeAndEnqueue(bmp, ts)
+                    } else {
+                        if (bmp !== paddedBitmap) bmp.recycle()
+                    }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "编码帧失败", e)
+                    if (bmp !== paddedBitmap) bmp.recycle()
+                }
+            }
+        }, "mirror-encode")
+        encodeThread?.isDaemon = true
+        encodeThread?.start()
+    }
+
+    private fun stopEncoder() {
+        encodeRunning = false
+        try { encodeThread?.interrupt() } catch (_: Throwable) {}
+        encodeThread = null
+        // 清掉还没编码的帧，别让位图泄漏
+        while (true) {
+            val it = encodeQueue.pollFirst() ?: break
+            if (it.first !== paddedBitmap) it.first.recycle()
+        }
+    }
+
+    /**
+     * **瓦片差分** → 压缩 → 入队。在**编码线程**执行（优化 #4），不碰网络。
      *
      * 增量策略（向日葵那套的核心）：
      *   把画面切成 [TILE_SIZE] 见方的瓦片，和**上一帧**逐瓦片比对，
@@ -740,17 +1216,16 @@ class PhoneHubMirrorService : Service() {
      * 什么时候退回整帧：
      *   · 首帧（电脑端还没有底图，必须给一张完整的）
      *   · 分辨率变化（底图尺寸对不上）
-     *   · 变化瓦片过多（超过 [FULL_FRAME_TILE_RATIO]）—— 此时增量没有收益，
+     *   · 变化瓦片过多（超过 [EARLY_FULL_FRAME_RATIO]）—— 此时增量没有收益，
      *     反而多了一堆小 JPEG（每张小图还有各自的 JPEG 头开销）。
      *
      * 为什么用瓦片而不是精确到矩形：瓦片对齐后拷贝和贴图都是整块内存操作，
      * 不需要处理任意边界，CPU 开销稳定可预测；代价只是略微多传一点边缘像素。
+     * （优化 #2 起，编码前会把同一行相邻脏瓦片合并成大矩形，见 [mergeDirtyRects]。）
      */
-    private fun encodeAndEnqueue(img: Image, capturedAt: Long) {
+    private fun encodeAndEnqueue(src: Bitmap, capturedAt: Long) {
         val t0 = SystemClock.elapsedRealtime()
-
-        val src = imageToSendBitmap(img)
-        val t1 = SystemClock.elapsedRealtime()
+        val t1 = t0      // 转换已在采集回调里做过（优化 #4），这里不再计时
 
         val w = src.width
         val h = src.height
@@ -764,6 +1239,7 @@ class PhoneHubMirrorService : Service() {
             sentFullFrame = true
             lastDirtyTiles = 0
             lastTotalTiles = 0
+            lastLastDirtyRects = 0
             lastFullFrameBytes = data.size
             enqueue(seq, capturedAt, data, null)
             msConvert = t1 - t0
@@ -784,8 +1260,19 @@ class PhoneHubMirrorService : Service() {
         lastDirtyTiles = dirty.size
         lastTotalTiles = totalTiles
 
-        // 变化太多 → 增量不划算，直接整帧（一张大 JPEG 比几百张小 JPEG 省得多）
-        if (dirty.isEmpty() || dirty.size > (totalTiles * FULL_FRAME_TILE_RATIO).toInt()) {
+        // ⚠️ 2026-10-17（优化 #1）：**变化太多就提前走整帧，不要先编瓦片再丢弃**。
+        //
+        // 原逻辑是"先把所有脏瓦片编完 → 发现合计字节 ≥ 整帧 → 丢掉、重新编码整帧"，
+        // 等于**一帧做两遍 JPEG 编码**。播视频/滚动时这个分支几乎每帧都命中，
+        // 实测手机端因此只有 11fps（荣耀 9X，540x1170）：
+        //   diffTiles 6~12ms + 脏瓦片逐块编码(白干) + 整帧重编码 25~45ms
+        // 现在：脏块数超过阈值就直接编整帧，那段"白干的瓦片编码"完全不存在。
+        //
+        // 阈值用 [FULL_FRAME_TILE_RATIO] 的**更保守**版本（0.35 而不是 0.55）：
+        //   实测 720p 下 20 块（占 527 块的 3.8%）编出 14.8KB ≈ 整帧 19.4KB 的 76%，
+        //   即"块数占比"远小于"字节占比"。35% 以后增量基本不可能赢，提前放弃最划算。
+        val earlyFullFrameLimit = (totalTiles * EARLY_FULL_FRAME_RATIO).toInt().coerceAtLeast(1)
+        if (dirty.isEmpty() || dirty.size > earlyFullFrameLimit) {
             val data = compressFrameWithCap(src)
             rememberFrame(src)
             // 变化为空也把快照更新掉（内容其实一样，更新无副作用）
@@ -794,23 +1281,27 @@ class PhoneHubMirrorService : Service() {
             msCompress = SystemClock.elapsedRealtime() - t3
             lastFrameBytes = data.size
             lastFullFrameBytes = data.size
+            lastLastDirtyRects = 0
             capturedCount++
             reportStats(capturedAt)
             if (src !== paddedBitmap) src.recycle()
             return
         }
 
-        // ---- 只编码变化的瓦片 ----
-        val (body, meta) = encodeTiles(src, dirty)
-
-        // ⚠️ 编完再判一次：**按实际字节数**和整帧比，增量不划算就丢掉重发整帧。
+        // ---- 优化 #2：把脏瓦片**合并成大矩形**再编码 ----
         //
-        // 为什么不能只靠前面的"瓦片数量占比"：
-        //   每张小 JPEG 都有自己的头（几百字节）和独立的熵编码重置。实测 720p 下
-        //   20 个小瓦片编出来 14.8KB，而一整帧只要 19.4KB —— 数量占比才 8%，
-        //   字节数却已经到 76%，省不下多少。全屏滚动时更夸张：391 块编出来
-        //   282KB，是整帧的 **5.25 倍**（数量占比 62%）。
-        //   所以真正的判据是字节数：只要比整帧大，就整帧发，绝不发更贵的增量包。
+        // 原来每块 64x64 单独 compressJpeg：每块都有自己的 JPEG 头（几百字节）
+        // 和独立的熵编码重置，所以"几百块小图"的合计反而**大于**一整张大图
+        // （实测 391 块 = 282KB，是整帧的 5.25 倍）—— 这就是增量在视频场景
+        // 完全不划算的根因。
+        // 现在按行把**相邻的脏瓦片并成一条矩形**（同排连续脏块 → 一个宽矩形），
+        // 于是"几百块"变成"几块~几十块"，JPEG 头开销与熵编码重置大幅减少。
+        val rects = mergeDirtyRects(dirty, w, h)
+        lastLastDirtyRects = rects.size
+        val (body, meta) = encodeRects(src, rects)
+
+        // 编完再兜一层：**按实际字节数**比，增量不划算就改发整帧。
+        // （合并后很少走到这里；保留是为了防御"整屏渐变"这类特例。）
         if (body.size >= lastFullFrameBytes) {
             val data = compressFrameWithCap(src)
             rememberFrame(src)
@@ -819,6 +1310,7 @@ class PhoneHubMirrorService : Service() {
             msCompress = SystemClock.elapsedRealtime() - t3
             lastFrameBytes = data.size
             lastFullFrameBytes = data.size
+            lastLastDirtyRects = 0
             capturedCount++
             reportStats(capturedAt)
             if (src !== paddedBitmap) src.recycle()
@@ -909,11 +1401,20 @@ class PhoneHubMirrorService : Service() {
      * 不是「有任何一个像素不同」就算变 —— JPEG 本身有损、屏幕也有噪声，
      * 那样会导致整屏永远被判为"脏"。这里要求：差异明显的像素达到一定数量，
      * 或者出现单个差异极大的像素（比如一行新文字）。
+     *
+     * 【优化 #3，2026-10-17】采样比对：以 [PIXEL_SAMPLE_STEP] 为步长取样，
+     * 并把"需要多少个差异像素才算脏"按采样密度等比缩小。
+     * 为什么可以这么做：投屏判脏只要"别漏掉明显变化"就够了，逐像素是过度精确；
+     * 视频/滚动时几乎整屏都在变，漏掉几个像素也照样判脏。
+     * 步长 2 时比对量降到 1/4（横竖都隔一个取），实测省 2~4ms/帧。
      */
     private fun tileDiffers(
         cur: IntArray, old: IntArray, stride: Int,
         x0: Int, y0: Int, tw: Int, th: Int
     ): Boolean {
+        val step = sampleStep
+        // 采样后"有效像素数"变少，阈值等比缩小（至少 1），避免采样导致漏判
+        val need = maxOf(1, TILE_DIRTY_PIXELS / (step * step))
         var changed = 0
         var y = y0
         while (y < y0 + th) {
@@ -931,15 +1432,93 @@ class PhoneHubMirrorService : Service() {
                     if (d >= PIXEL_DIFF_BIG) return true      // 一个像素差很多 → 立刻判脏
                     if (d >= PIXEL_DIFF_MIN) changed++
                 }
-                x++
+                x += step
             }
-            y++
+            y += step
         }
-        return changed >= TILE_DIRTY_PIXELS
+        return changed >= need
     }
 
     /**
-     * 把变化瓦片编码成**一个** JPEG 拼接体 + 元信息。
+     * 【优化 #2，2026-10-17】把脏瓦片按行合并成**尽量少的矩形**。
+     *
+     * 背景：原来每个 64x64 脏瓦片单独编码。每张小 JPEG 都有自己的头
+     * （几百字节）和独立的熵编码重置，所以"几百块小图"的合计反而**大于**
+     * 一整张大图 —— 实测 720p 下 391 块编出 282KB，是整帧的 5.25 倍。
+     * 这就是增量传输在视频/滚动场景下完全不划算、被迫退回整帧的根因。
+     *
+     * 做法：同一行里**连续**的脏瓦片并成一个宽矩形（宽度上限 [MERGE_MAX_RECT_W]，
+     * 超过就断开），行与行之间**不做纵向合并**（纵向合并容易退化成整屏矩形，
+     * 反而失去局部性）。这样"几十~几百块"通常只剩"几~几十个矩形"，
+     * JPEG 头与熵编码重置的开销按矩形个数成比例下降。
+     *
+     * 输入 dirty 是 (x,y) 像素坐标、已按 TILE_SIZE 对齐（见 [diffTiles]）。
+     * 返回 (x, y, w, h) 像素矩形列表，顺序按 y 再按 x。
+     */
+    private fun mergeDirtyRects(
+        dirty: List<Pair<Int, Int>>, frameW: Int, frameH: Int
+    ): List<IntArray> {
+        if (dirty.isEmpty()) return emptyList()
+        // 按 (y, x) 排序，才能顺序扫描出"同一行连续"的块
+        val sorted = dirty.sortedWith(compareBy({ it.second }, { it.first }))
+
+        val out = ArrayList<IntArray>(sorted.size)
+        var runX = -1            // 当前连续段的起始 x
+        var runY = -1
+        var runEnd = -1          // 当前连续段的右边界（不含）
+
+        for ((x, y) in sorted) {
+            val tw = minOf(TILE_SIZE, frameW - x)
+            if (y == runY && x == runEnd && (x + tw - runX) <= MERGE_MAX_RECT_W) {
+                // 与上一块同行且紧邻、且没超宽 → 延长当前段
+                runEnd = x + tw
+                continue
+            }
+            // 收掉上一段
+            if (runX >= 0) {
+                val rw = minOf(runEnd, frameW) - runX
+                val rh = minOf(TILE_SIZE, frameH - runY)
+                if (rw > 0 && rh > 0) out.add(intArrayOf(runX, runY, rw, rh))
+            }
+            runX = x; runY = y; runEnd = x + tw
+        }
+        if (runX >= 0) {
+            val rw = minOf(runEnd, frameW) - runX
+            val rh = minOf(TILE_SIZE, frameH - runY)
+            if (rw > 0 && rh > 0) out.add(intArrayOf(runX, runY, rw, rh))
+        }
+        return out
+    }
+
+    /**
+     * 把**合并后的矩形**编码成一个 JPEG 拼接体 + 元信息。
+     *
+     * 与旧的 [encodeTiles] 相比：编码次数从"脏瓦片个数"降到"矩形个数"，
+     * 每个矩形的 JPEG 头/熵编码重置开销因此被摊薄。协议格式不变
+     * （仍是 `fw,fh,tw,th;x,y,len;...`），电脑端无需区分"瓦片"还是"矩形"。
+     */
+    private fun encodeRects(src: Bitmap, rects: List<IntArray>): Pair<ByteArray, TileMeta> {
+        val w = src.width
+        val h = src.height
+        val out = java.io.ByteArrayOutputStream(64 * 1024)
+        val metas = ArrayList<Triple<Int, Int, Int>>(rects.size)
+
+        for (r in rects) {
+            val x = r[0]; val y = r[1]; val rw = r[2]; val rh = r[3]
+            // createBitmap 带子区域会新建对象；每帧几次~几十次分配交给 GC 即可，
+            // 不做位图池（池化会引入跨帧生命周期 bug，收益也不大）。
+            val tile = Bitmap.createBitmap(src, x, y, rw, rh)
+            val bytes = compressJpeg(tile, currentJpegQuality)
+            tile.recycle()
+            out.write(bytes)
+            metas.add(Triple(x, y, bytes.size))
+        }
+        // tileW/tileH 仍写 TILE_SIZE：它只是给电脑端的提示，贴图按 (x,y,len) 定位
+        return out.toByteArray() to TileMeta(w, h, TILE_SIZE, TILE_SIZE, metas)
+    }
+
+    /**
+     * 把变化瓦片编码成**一个** JPEG 拼接体 + 元信息（保留：未合并路径/兼容用）。
      *
      * 为什么把瓦片拼成一个 body 而不是每个瓦片一个 HTTP 请求：
      * 一次请求省掉 N 次 TCP/HTTP 往返和 N 份请求头，小图尤其明显。
@@ -953,8 +1532,6 @@ class PhoneHubMirrorService : Service() {
         for ((x, y) in dirty) {
             val tw = minOf(TILE_SIZE, w - x)
             val th = minOf(TILE_SIZE, h - y)
-            // createBitmap 带子区域会新建对象；每帧几十次分配交给 GC 即可，
-            // 不做位图池（池化会引入跨帧生命周期 bug，收益也不大）。
             val tile = Bitmap.createBitmap(src, x, y, tw, th)
             val bytes = compressJpeg(tile, currentJpegQuality)
             tile.recycle()
@@ -965,14 +1542,17 @@ class PhoneHubMirrorService : Service() {
     }
 
     /** 统一入队（含丢旧帧策略）。 */
-    private fun enqueue(seq: Long, capturedAt: Long, data: ByteArray, meta: TileMeta?) {
+    private fun enqueue(
+        seq: Long, capturedAt: Long, data: ByteArray, meta: TileMeta?,
+        isH264: Boolean = false, isKey: Boolean = false
+    ) {
         for (s in senders) {
             if (!s.alive) continue
             if (s.frameQ.size >= SEND_QUEUE_CAP) {
                 s.frameQ.pollFirst()
                 droppedCount++
             }
-            s.frameQ.offerLast(FramePacket(seq, capturedAt, data, meta))
+            s.frameQ.offerLast(FramePacket(seq, capturedAt, data, meta, isH264, isKey))
         }
     }
 
@@ -1059,37 +1639,140 @@ class PhoneHubMirrorService : Service() {
     }
 
     private fun uploadLoop(s: PcSender) {
+        // ⚠️⚠️ 批状态必须**每个上传线程各有一份**（局部变量）。
+        //    原来用类字段共享，3 个线程互相清空对方正在用的列表，
+        //    触发 `NoSuchElementException: List is empty` 直接把进程崩掉
+        //    （实测挂了三次，见 logcat crash）。局部变量天然线程安全。
+        val batch = ArrayList<FramePacket>(BATCH_MAX_COUNT)
+        val bytesRef = IntArray(1)
+        val keyRef = BooleanArray(1)
+
         while (uploadersRunning || s.frameQ.isNotEmpty()) {
             val p = try {
-                s.frameQ.pollFirst(200, TimeUnit.MILLISECONDS)
+                // ⚠️ 超时必须很短（2026-10-18 踩坑）：
+                // 原来用 200ms，配合"攒批"会变成**每 200ms 才发一批**
+                // → 实测帧率崩到 5.4fps。改成 3ms：队列空时快速返回。
+                s.frameQ.pollFirst(3, TimeUnit.MILLISECONDS)
             } catch (e: InterruptedException) {
                 break
-            } ?: continue
+            }
+            if (p == null) {
+                // 队列空了：手上还有攒的批就发出去（避免画面停住）
+                if (batch.isNotEmpty()) {
+                    flushH264Batch(s, batch, bytesRef, keyRef)
+                    if (!s.alive) return
+                }
+                continue
+            }
+
+            // ══════════════════════════════════════════════════════════
+            // 【NAL 批量合并，2026-10-18】
+            // 编码器一次 dequeue 常常只吐出一小段 NAL（几十~几百字节），
+            // 如果每段都发一个 HTTP 请求，请求头（几百字节）开销比数据本身还大，
+            // 实测每帧 110~135KB 里绝大部分是这种开销。
+            //
+            // 做法：H.264 片段先攒进 batch，把**队列里已经现成的**数据顺手合并，
+            // 攒够上限就合成**一个**请求发出。⚠️ 绝不主动等待（见下面的实现注释）。
+            //   · 攒够 BATCH_MAX_BYTES（够大能摊薄头开销）
+            //   · 攒够 BATCH_MAX_COUNT 段
+            //   · 队列空了 / 遇关键帧 → 立刻发（保证低延迟与快速起解）
+            //   · 这批含关键帧（必须尽快送达，电脑端才能起解）
+            // ⚠️ 不能用"队列空了就发"：60fps 下队列几乎总是空的，
+            //    那样等于没批量，回到每段一个请求的老问题。
+            if (p.isH264) {
+                batch.add(p)
+                bytesRef[0] += p.data.size
+                if (p.isKey) keyRef[0] = true
+
+                // ══════════════════════════════════════════════════════
+                // 攒批策略（2026-10-18 二次修正）
+                //
+                // 第一版靠"等 4ms"攒批 → 实测帧率反而掉到 9.8fps：
+                // 因为每个上传线程都在**串行等待**，攒批时间直接变成了发送间隔。
+                //
+                // 现在的做法：**永不主动等待**，只把"已经躺在队列里"的数据顺带合并。
+                //   · 队列里还有货 → 继续合并（不花额外时间，本来就该发）
+                //   · 队列空了      → 立刻把手上这批发出去
+                // 这样批量只是"顺手多拿几段"，不会给发送路径增加任何延迟。
+                // 只有攒够上限或遇关键帧时才提前结束合并。
+                while (batch.size < BATCH_MAX_COUNT && bytesRef[0] < BATCH_MAX_BYTES) {
+                    val nx = s.frameQ.peekFirst() ?: break
+                    if (!nx.isH264) break          // 后面是 JPEG 帧，留给下一轮
+                    if (nx.isKey) break            // 关键帧单独发，尽快送达
+                    s.frameQ.pollFirst() ?: break
+                    batch.add(nx)
+                    bytesRef[0] += nx.data.size
+                }
+                // ⚠️ 不用等：上面要么队列已空、要么已达上限，现在发都是最优时机
+                if (batch.isNotEmpty()) {
+                    flushH264Batch(s, batch, bytesRef, keyRef)
+                    if (!s.alive) return
+                }
+                continue
+            }
 
             val t0 = SystemClock.elapsedRealtime()
-            val err = uploadFrame(s, p.data, p.tsMs, p.seq, p.tiles)
-            val dt = SystemClock.elapsedRealtime() - t0
-            if (err == null) {
-                msUpload = dt
-                okCount++
-                s.ok++
-                s.consecFail = 0
-            } else {
-                failCount++
-                s.fail++
-                s.consecFail++
-                s.lastErr = err
-                if (s.consecFail == 1 || s.consecFail % 30 == 0) {
-                    sendResult("[$s] 上传失败(${s.consecFail} 次): $err")
-                }
-                if (s.consecFail >= MAX_CONSEC_FAIL) {
-                    s.alive = false
-                    sendResult("[$s] 连续失败 ${s.consecFail} 次，已停止向它发送")
-                    if (senders.all { !it.alive }) {
-                        sendResult("所有电脑都失联，停止投屏。最后错误: $err")
-                        mainHandler.post { stopMirror() }
-                    }
-                    return   // 该 PC 的发送线程退出，其余 PC 不受影响
+            val err = uploadFrame(s, p.data, p.tsMs, p.seq, p.tiles, false, false)
+            handleUploadResult(s, err, SystemClock.elapsedRealtime() - t0)
+            if (!s.alive) return
+        }
+    }
+
+    /** 把当前攒的 H.264 批合并成**一个**请求发出去（发完清空）。 */
+    private fun flushH264Batch(s: PcSender, batch: ArrayList<FramePacket>,
+                               bytesRef: IntArray, keyRef: BooleanArray) {
+        // ⚠️⚠️ 批次状态必须**按线程**持有（用调用方的 batch/bytesRef/keyRef），
+        //    不能共用一个字段 —— 3 个上传线程共享时会出现：
+        //    线程 A 刚清空列表，线程 B 紧接着 last() → NoSuchElementException: List is empty
+        //    直接崩掉上传线程、进而整个投屏进程（实测崩了三次，见 logcat crash）。
+        //    这里同时做一次安全检查，双保险。
+        if (batch.isEmpty()) return
+        val merged = ArrayList(batch)
+        val key = keyRef[0]
+        val data = concatNal(merged)
+        batch.clear()
+        bytesRef[0] = 0
+        keyRef[0] = false
+        val t0 = SystemClock.elapsedRealtime()
+        val err = uploadFrame(s, data, merged[merged.size - 1].tsMs,
+                              merged[merged.size - 1].seq, null, true, key)
+        handleUploadResult(s, err, SystemClock.elapsedRealtime() - t0)
+    }
+
+    /** 把若干 H.264 片段首尾相接（Annex-B 本身就是可拼接的 NAL 序列）。 */
+    private fun concatNal(packets: List<FramePacket>): ByteArray {
+        var total = 0
+        for (p in packets) total += p.data.size
+        val out = ByteArray(total)
+        var off = 0
+        for (p in packets) {
+            System.arraycopy(p.data, 0, out, off, p.data.size)
+            off += p.data.size
+        }
+        return out
+    }
+
+    /** 上传结果的统一处理（成功/失败计数、连续失败停机）。 */
+    private fun handleUploadResult(s: PcSender, err: String?, dt: Long) {
+        if (err == null) {
+            msUpload = dt
+            okCount++
+            s.ok++
+            s.consecFail = 0
+        } else {
+            failCount++
+            s.fail++
+            s.consecFail++
+            s.lastErr = err
+            if (s.consecFail == 1 || s.consecFail % 30 == 0) {
+                sendResult("[$s] 上传失败(${s.consecFail} 次): $err")
+            }
+            if (s.consecFail >= MAX_CONSEC_FAIL) {
+                s.alive = false
+                sendResult("[$s] 连续失败 ${s.consecFail} 次，已停止向它发送")
+                if (senders.all { !it.alive }) {
+                    sendResult("所有电脑都失联，停止投屏。最后错误: $err")
+                    mainHandler.post { stopMirror() }
                 }
             }
         }
@@ -1105,8 +1788,10 @@ class PhoneHubMirrorService : Service() {
      * 连接池被下一帧复用，省掉每帧一次 TCP 三次握手。
      */
     private fun uploadFrame(
-        s: PcSender, data: ByteArray, tsMs: Long, seq: Long, tiles: TileMeta?
+        s: PcSender, data: ByteArray, tsMs: Long, seq: Long, tiles: TileMeta?,
+        isH264: Boolean = false, isKey: Boolean = false
     ): String? {
+        val t0 = SystemClock.elapsedRealtime()      // RTT 起点（自适应码率用）
         return try {
             val conn = URL("${s.base}/upload").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
@@ -1115,20 +1800,34 @@ class PhoneHubMirrorService : Service() {
             conn.readTimeout = 3000
             // 5423 已加鉴权：与主服务同一个 token
             conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
-            conn.setRequestProperty("Content-Type", "image/jpeg")
             conn.setRequestProperty("Connection", "keep-alive")
             conn.setRequestProperty("X-Capture-Ts", tsMs.toString())
             conn.setRequestProperty("X-Seq", seq.toString())
             conn.setRequestProperty("X-Ctrl", if (ctrlReady()) "1" else "0")
-            // 增量帧：带上瓦片布局。头长度有限（几百块 → 几 KB），远小于 body，安全。
-            if (tiles != null) {
-                conn.setRequestProperty("X-Tiles", tiles.headerValue())
-                conn.setRequestProperty("X-Tile-Format", "jpeg")
+            if (isH264) {
+                // H.264 裸流片段（Annex-B）。电脑端据此走 ffmpeg 解码。
+                // X-Key=1 表示这段是关键帧（自带 SPS/PPS，可从它起解）。
+                conn.setRequestProperty("Content-Type", "application/x-ph-h264")
+                conn.setRequestProperty("X-H264", "1")
+                conn.setRequestProperty("X-Key", if (isKey) "1" else "0")
+                // ⚠️ 必须上报**编码器实际输出**的尺寸（按 4 对齐后的），不是采集尺寸：
+                //    编码器要求 4 对齐，540x1170 实际编成 540x1168。电脑端把这个值
+                //    当画面尺寸用，报大了会让 /status 和窗口缩放拿到错的值。
+                conn.setRequestProperty("X-Frame-W", H264Encoder.alignedW(capW).toString())
+                conn.setRequestProperty("X-Frame-H", H264Encoder.alignedH(capH).toString())
+            } else {
+                conn.setRequestProperty("Content-Type", "image/jpeg")
+                // 增量帧：带上瓦片布局。头长度有限（几百块 → 几 KB），远小于 body，安全。
+                if (tiles != null) {
+                    conn.setRequestProperty("X-Tiles", tiles.headerValue())
+                    conn.setRequestProperty("X-Tile-Format", "jpeg")
+                }
             }
             conn.setFixedLengthStreamingMode(data.size)
             conn.outputStream.use { it.write(data) }
 
             val code = conn.responseCode
+            val t1 = SystemClock.elapsedRealtime()
             var resp: ByteArray? = null
             try {
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -1137,6 +1836,12 @@ class PhoneHubMirrorService : Service() {
             }
             if (code in 200..299) {
                 execRemoteCmds(resp)   // 反向控制命令搭响应的顺风车
+                // ═══ 自适应码率的探针（2026-10-18）═══
+                // measureRtt() 记录这一次请求的 RTT；
+                // maybeAdaptBitrate() 据此加减码率。拆成两步是为了"测量"和"决策"
+                // 可以分别观察（出问题一眼看出是哪一环）。
+                measureRtt(t0, t1)
+                maybeAdaptBitrate()
                 null
             } else if (code == 409) {
                 // 电脑端说"没有底图可贴"（它刚起来 / 尺寸对不上）。
@@ -1154,29 +1859,42 @@ class PhoneHubMirrorService : Service() {
     // ───────────────────────── 统计上报 ─────────────────────────
 
     private fun reportStats(now: Long) {
+        // ⚠️ 调试信息默认**关闭**（设置页可开，见 getDebugInfo）：这行长统计只用于
+        //    排查卡顿，平时会把投屏页占得很乱。关掉时直接不更新状态行。
+        if (!showDebugInfo) return
         windowFrames++
-        val span = now - fpsWindowStart
+        // ⚠️⚠️ 时间基准必须与 [statsWindowStart] 一致（2026-10-17 修的真 bug）：
+        //   原来传进来的 `now` 是 `capturedAt = elapsedRealtime() - mirrorStartMs`
+        //   （**相对**时刻，沿投屏起点），而基准是 elapsedRealtime()（**绝对**时刻）。
+        //   两者相减得到一个很大的负数 → `span < 1000` 永远成立 → 早年直接 return，
+        //   **整行统计信息从来不刷新**，手机投屏页那一栏永远是空白。
+        //   现在整函数统一用 elapsedRealtime() 绝对时刻：调用方传 capturedAt 也没关系，
+        //   这里自己取一次绝对时刻即可（取一次开销可忽略）。
+        val nowAbs = SystemClock.elapsedRealtime()
+        val span = nowAbs - statsWindowStart
         if (span < 1000) return
 
         val captureFps = windowFrames * 1000.0 / span
         windowFrames = 0
-        fpsWindowStart = now
+        statsWindowStart = nowAbs
 
-        val dt = now - lastOkSnapshotTs
+        val dt = nowAbs - lastOkSnapshotTs
         val deliverFps = if (dt > 0) (okCount - lastOkSnapshot) * 1000.0 / dt else 0.0
         lastOkSnapshot = okCount
-        lastOkSnapshotTs = now
+        lastOkSnapshotTs = nowAbs
 
         // 状态回传界面（替代参考工程的 LocalBroadcastManager 广播）
-        // 增量传输时把「变化瓦片/总瓦片」也显示出来，一眼能看出省了多少
+        // 增量传输时把「变化瓦片/总瓦片 + 合并后矩形数」也显示出来，
+        // 一眼能看出省了多少（矩形数远小于脏瓦片数就说明"合并"在起作用）。
         val tileInfo = if (lastTotalTiles > 0) {
-            " | 瓦片 $lastDirtyTiles/$lastTotalTiles"
+            " | 瓦片 $lastDirtyTiles/$lastTotalTiles→${lastLastDirtyRects}块"
         } else ""
+        val dropInfo = if (encodeDropped > 0) " 编码丢${encodeDropped}" else ""
         _fpsFlow.value = String.format(
-            "采集 %.1f | 送达 %.1f | ok %d / 失败 %d / 丢 %d | 队列 %d | %dx%d | 转换 %d 压缩 %d 上传 %d ms | %.0fKB%s",
+            "采集 %.1f | 送达 %.1f | ok %d / 失败 %d / 丢 %d | 队列 %d | %dx%d | 转换 %d 压缩 %d 上传 %d ms | %.0fKB%s%s",
             captureFps, deliverFps, okCount, failCount, droppedCount,
             senders.sumOf { it.frameQ.size }, capW, capH,
-            msConvert, msCompress, msUpload, lastFrameBytes / 1024.0, tileInfo
+            msConvert, msCompress, msUpload, lastFrameBytes / 1024.0, tileInfo, dropInfo
         )
     }
 
@@ -1292,6 +2010,7 @@ class PhoneHubMirrorService : Service() {
             currentAudioSampleRate = PhoneHubMirrorService.getCurrentAudioSampleRate(this)
             currentAudioChunkMs = PhoneHubMirrorService.getCurrentAudioChunkMs(this)
             mirrorMode = PhoneHubMirrorService.getMirrorMode(this)
+        showDebugInfo = PhoneHubMirrorService.getDebugInfo(this)   // 调试信息开关（默认关）
 
             // 重启音频采集（音质在启动时读取，必须重启才生效）
             stopAudioCapture()
@@ -1344,6 +2063,10 @@ class PhoneHubMirrorService : Service() {
         captureHandler = null
         try { captureThread?.quitSafely() } catch (_: Throwable) {}
         captureThread = null
+        // H.264 编码器：必须先释放（它持有 input Surface），否则下次重建会拿不到
+        try { h264?.stop() } catch (_: Throwable) {}
+        h264 = null
+        usingH264 = false
     }
 
     private fun releaseCapture() {
@@ -1389,6 +2112,7 @@ class PhoneHubMirrorService : Service() {
     }
 
     private fun stopUploaders() {
+        stopEncoder()                   // 优化 #4：编码线程也要收掉（否则位图泄漏）
         uploadersRunning = false
         for (s in senders) {
             s.frameQ.clear()

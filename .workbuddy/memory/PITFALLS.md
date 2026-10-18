@@ -366,3 +366,279 @@ print(r.tk.call('font', 'actual', 'TkDefaultFont'))   # → Microsoft YaHei UI 9
 → 于是"来回切"的设计是：adb 可用就全自动（先 `settings get secure
 default_input_method` 判断当前是哪个再决定切哪边）；adb 不通时只能
 「切回」这一半自动、"切过去"那半弹选择器。
+
+---
+
+## T. H.264 硬编码投屏（2026-10-18）—— 编码器/ffmpeg 管道/队列/定时器
+
+### T1. 手机端 MediaCodec 参数只留最基础 4 个
+麒麟 810（荣耀 9X / HLK-AL10 / Android 10）实测：
+- **`KEY_PRIORITY` / `KEY_LATENCY` / `KEY_PREPEND_HEADER_TO_SYNC_FRAMES` 一律不能加**
+  → `MediaCodec$CodecException: Error 0x80001001`（"不支持的配置"）。
+- 只保留 `KEY_COLOR_FORMAT=COLOR_FormatSurface` + `KEY_BIT_RATE` + `KEY_FRAME_RATE` + `KEY_I_FRAME_INTERVAL`
+  （这是所有 Android 编码器都保证支持的集合）。
+- **分辨率必须按 4 对齐**（该机 `<Limit name="alignment" value="4x4"/>`）：540×1170 → 540×**1168**。
+- 编码器 bitrate 范围 `280000-30000000`，concurrent-instances 上限 16。
+- 规格文件在 `/vendor/etc/media_codecs_performance*.xml`，可查实测帧率区间。
+
+### T2. ffmpeg 管道解码 H.264 的 5 个致命坑
+| 坑 | 现象 | 结论 |
+|---|---|---|
+| **加 `-fflags nobuffer`** | 管道解码**一帧都出不来** | 绝对不能用（文件解码却正常，极具误导性）|
+| `-probesize 32` / `-analyzeduration 0` | 0 帧 | 必须给足 `200000` |
+| **`read(n)` 而非 `read1(n)`** | 长时间阻塞、解不出帧 | `read(n)` 等读满才返回；流式管道用 `read1` |
+| 输出 `rawvideo`(bgr24) | 帧率钉死 8.6fps | 540p 每帧 1.9MB × 60fps = **113MB/s** 过管道，Python 拷贝不过来 → **改输出 mjpeg**（1.8MB/s）|
+| **`-q:v 5`** | **画面"糊成屎"** | `-q:v` 是 **qscale 语义：2=最高，31=最差** |
+
+**可用命令**：
+```
+ffmpeg -hide_banner -loglevel error -probesize 200000 -analyzeduration 200000
+  -f h264 -i pipe:0 -vsync passthrough
+  -f mjpeg -q:v 2 -huffman optimal -flush_packets 1 pipe:1
+```
+- `-vsync passthrough`：裸 H.264 管道**无时间戳**，默认 vsync 会按 25fps 猜并复制帧。
+- `-q:v 2` 每帧约 60~70KB（比 q=5 大 50%），显示质量接近无损；代价只是带宽，对 fps 无影响。
+- 读取按 **JPEG 边界**切帧（SOI `\xff\xd8` … EOI `\xff\xd9`），**必须 `while` 不能 `if`**（一次 read 可能带回多帧）。
+
+### T3. Windows 定时器精度 —— 60fps 的头号隐形杀手
+**Windows 默认定时器精度 15.6ms，`time.sleep(16.67ms)` 会被向上量化成 31.2ms。**
+```
+实测：sleep(1/60) 平均 31.24ms；2 秒只循环 65 次 = 32.2 Hz
+调 timeBeginPeriod(1) 后：58 Hz
+```
+- **`live_window.py` 早就有 `ctypes.windll.winmm.timeBeginPeriod(1)`，但 `mirror_server.py`
+  这个独立进程从来没调过** → 这就是"投屏帧率比一开始还低"的真因（早期版本没有那个 sleep 循环）。
+- 每个进程**各调一次**，不通用。启动时调、退出时 `timeEndPeriod(1)` 还回。
+- 同理适用于任何 Python/Qt 里做定频循环的地方。
+
+### T4. `/stream` 输出模型：用「最新帧覆盖」而不是队列+节拍器
+| 方案 | 结果 |
+|---|---|
+| 节拍器（`next_due` 按 1/60s 吐）| ❌ 输出 15-20fps < 输入 45-50fps → 队列堆满 64 → 延迟 3-4 秒 + 撕裂 |
+| 限长队列 + 丢最旧/丢中间 | ❌ maxq 小了把刚到的一批砍掉大半，大了延迟压不住；还易与 `starved` 判定打架 |
+| **`_live_jpeg` 覆盖模型** | ✅ **唯一可用** |
+
+覆盖模型要点：
+- 生产者每解一帧就覆盖 `_live_jpeg`；`/stream` 按 60Hz 取最新帧推出。
+- 旧帧被覆盖天然就是节流：输入再快，输出也只有 60Hz。
+- 多消费者（窗口 + 浏览器/自检）读同一槽位，**互不干扰、永不积压**；队列模型会互相偷帧。
+- 延迟硬上限 ≈ 1 帧，不会随网络恶化膨胀。
+
+**实测**（满负荷 + ±18ms 抖动）：
+| 指标 | 关缓冲 | 开覆盖模型 |
+|---|---|---|
+| fps | 13.6 | 19.3 |
+| 帧间隔 std | 169.8ms | 32.7ms |
+| **最大间隔** | **1859ms** | **141ms** |
+
+### T5. Python 缺 `global` 是当天的头号 Silent Failure
+同一个错犯了**三次**，每次症状都不同且极具误导性：
+| 位置 | 症状 |
+|---|---|
+| `_h264_reader_loop` 缺 `global _h264_last_jpg` | 解出帧了但 `if last:` 永远为假 → 只显示第一帧 |
+| `_ingest_cast_bgr` 缺 `global _live_seq` | `UnboundLocalError` → **所有帧静默丢弃** |
+| `_h264_reader_loop` 又缺 `global _live_seq` | 同上 |
+| `/stream` gen() 缺 `global _h264_dropped` | `UnboundLocalError` → 生成器静默崩溃 → `/stream` 0 part |
+
+**规律**：任何在函数里 `+= 1` 或赋值的模块级变量都必须声明 global。
+**自检**：`grep -n "_xxx" file | grep -v global` 逐个核对。
+
+### T6. 持锁写管道 = 死锁
+```
+_h264_push 持 _h264_lock → p.stdin.write()
+  → ffmpeg stdout 管道满（读线程没排空）→ ffmpeg 阻塞不再读 stdin
+  → stdin 管道也满 → write() 永久阻塞，**但仍持着 _h264_lock**
+  → 读线程要同一把锁 → 双方永久等待
+```
+症状：**ffmpeg 进程在但 CPU 空闲、received=0、画面不动**。
+**修法**：锁只保护"读/写这几个引用"，真正的 `stdin.write` 在**锁外**做。
+**另一条**：先放 `_h264_lock` 再碰 `_live_lock`，**绝不要嵌套两把锁**。
+
+### T7. Kotlin 多线程共享可变状态 → 直接崩进程
+3 个上传线程共享同一个批次 `ArrayList`：
+线程 A 刚 `clear()`，线程 B 紧接着 `.last()` →
+`java.util.NoSuchElementException: List is empty` → **整个投屏进程崩掉**。
+**修法**：批状态改成 `uploadLoop` 里的**局部变量**（`batch` / `bytesRef` / `keyRef`），天然线程安全。
+**另外**：`merged.last()` 改成 `merged[merged.size - 1]` 只是治标，治本是消除共享。
+
+### T8. 帧几何不匹配 → 画面发虚/撕裂
+`_target_size()` 用 `int(src_w * ratio)` 算出的尺寸，与 QLabel 实际可用区比例差 2.7%
+→ QLabel **每帧自己对 pixmap 再做一次缩放插值** → 边缘发虚/撕裂。
+**修法**：按可用区比例精确裁 + 偶数对齐，让 pixmap 与可用区比例一致，Qt 只做 1:1 平铺。
+
+### T9. `QTimer` 周期本身就是显示帧率上限
+`timer.start(20)` → 硬上限 50fps；`timer.start(8)` 才够覆盖 60fps。
+但光调小不够 —— 还必须配 `timeBeginPeriod(1)`（见 T3），否则 Windows 粗定时器把 20ms 合并成 ~31ms，
+帧率被钉死在 30fps 以下。
+
+---
+
+## U. Windows Miracast 官方 Sink API —— 第三方用不了（2026-10-18 实测）
+
+**结论先行：`Windows.Media.Miracast.MiracastReceiver` 存在、可激活、可创建 Session，
+但 `Start()` 对第三方进程恒拒绝。别再重复试。**
+
+### U1. API 确实存在且可激活
+```
+注册表：HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\
+        Windows.Media.Miracast.MiracastReceiver
+DLL   ：C:\Windows\System32\MiracastReceiver.dll  (1233 KB, 10.0.19041.4522)
+```
+实测：
+- `RoGetActivationFactory` → **0x00000000**
+- `new MiracastReceiver()` → 成功（PS 5.1 与 Python winsdk 都行）
+- `GetStatus()` / `GetCurrentSettings()` → 成功（`FriendlyName=DESKTOP-DYJ5418`）
+- `CreateSession(null)` → **返回真实 `MiracastReceiverSession`**（C# null 封送可以）
+
+### U2. 但 Start() 恒拒绝
+| 机器 | Start() |
+|---|---|
+| A 机（AIC8800D80 USB WiFi）| `UNKNOWN_FAILURE (1)` |
+| B 机（Intel AX201）| **`MIRACAST_NOT_SUPPORTED (2)`** |
+
+枚举含义（`winsdk` 读出的真实值）：`0=SUCCESS 1=UNKNOWN_FAILURE 2=MIRACAST_NOT_SUPPORTED 3=ACCESS_DENIED`。
+
+### U3. 根因：restricted capabilities 按 PackageSid 硬锁
+`Microsoft.PPIProjection`（系统「无线显示器」）的 `AppxManifest.xml`：
+```xml
+<rescap:Capability Name="teamEditionExperience" />
+<rescap:Capability Name="inputForegroundObservation"/>
+```
+`rescap:` = **Restricted Capability，只有微软签名的应用能获得**。
+
+授权记录（按包 SID 硬绑定，二进制）：
+```
+HKLM\SOFTWARE\Microsoft\SecurityManager\CapAuthz\ApplicationsEx\
+  Microsoft.PPIProjection_10.0.22621.1_neutral_neutral_cw5n1h2txyewy
+    PackageSid : S-1-15-2-1162584699-...
+    CapSids    : {13, 0, 0, 0...}
+```
+**全机 250 个 AppX 应用里，只有 `Microsoft.PPIProjection` 一个持有这些 rescap。**
+
+### U4. 已试过并失败的绕过路径（都别再试）
+| 尝试 | 结果 |
+|---|---|
+| PS 5.1 WinRT 投影 `new` | ✅ 成功（但只到创建对象）|
+| `CreateSession(null)` 绕过 CoreApplicationView | ✅ 返回真 Session |
+| Python `winsdk` 全链路 | ❌ `create_session` 严格类型检查；`CoreApplicationView` **不可实例化**（`not activatable`）|
+| 管理员权限 | ❌ 仍拒绝（`IsAdmin=True` 已试）|
+| 开发模式（`AllowDevelopmentWithoutDevLicense=1` 已开）| ❌ 无用 |
+| 先跑系统 Receiver 初始化 sink 栈 | ❌ 仍拒绝 |
+| 自签 MSIX 声明 rescap | ❌ **PackageSid 不匹配** |
+
+**决定性对照**：同一时刻系统 `Receiver.exe` 能正常跑（`Start-Process shell:AppsFolder\<AUMID>`），
+第三方调同一个 API 被拒 → **证明是 API 权限层封锁，与硬件/驱动无关**。
+（B 机 `Wireless Display Supported: Yes (Graphics Driver: Yes, Wi-Fi Driver: Yes)` 双 Yes 也一样被拒。）
+
+### U5. 如果非要 Miracast：只能借系统接收端 + 抓屏
+`desktop/cast_receive.py`（128 行）：
+- 启动系统接收端：`explorer.exe` 携载 `shell:AppsFolder\<AUMID>`
+  - AUMID：`Microsoft.PPIProjection_cw5n1h2txyewy!Microsoft.PPIProjection`
+  - **必须先 `taskkill /IM Receiver.exe`**，否则新启动**静默失败**（系统认为已在运行）
+- 定位窗口：`EnumWindows` + 按 **PID** 筛（**不能按标题**，实际标题是「连接」不是「无线显示器」）
+- 抓屏：`mss.grab()`（**`PrintWindow` 对 UWP 抓不到内容，实测非黑像素 0.0%**）
+- 音频：PyAudio **WASAPI loopback**（`as_loopback=True`，Win10+ 自带）
+- ⚠️ `ctypes.wintypes` 必须显式 `import ctypes.wintypes as _wt`，否则 `AttributeError`
+
+**硬限制**：`PrintWindow` 抓不到 UWP → 系统窗口**必须露在屏幕上**，
+无法做到"只显示 PhoneHub 自己的窗口"。
+
+---
+
+## V. B 机远程执行：进程无法常驻（2026-10-18 实测）
+
+**现象**：通过 SSH 在 B 机启动的 Python 进程，**SSH 会话一结束就被回收**
+→ 手机端 `Connection reset` → 投屏中断。
+
+| 方式 | 结果 |
+|---|---|
+| `Start-Process` | ❌ 随会话结束被杀 |
+| WMI `Invoke-CimMethod Win32_Process Create` | ⚠️ 有时能存活 |
+| `schtasks /SC ONCE /ST <时刻>` | ❌ 时间点已过就不执行 |
+| `schtasks /RU SYSTEM` | ❌ 无桌面会话，GUI 起不来 |
+| `cmd /c start` | ❌ 阻塞 SSH 通道（paramiko 超时）|
+| `Start-Job` | ❌ 随会话结束 |
+| **WMI Create + 输出重定向到文件** | ✅ **唯一稳定成功** |
+
+**最终做法**：让用户在 B 机本地双击启动最可靠 —— 已放
+`C:\Users\华为\Desktop\启动PhoneHub.bat` + 启动组副本。
+
+### V1. B 机 `live_window` 抓不到日志的三个原因
+1. `pythonw.exe` 下 `sys.stdout` 是 `None` → 所有 `_log` 丢失（`_log` 有 try/except 保护，不会报错）
+2. 换 `python.exe` 但子进程被 `kill()` 时**缓冲未 flush** → 文件看起来是空的
+3. 加 `-u`（无缓冲）也不够，因为窗口没跑到打日志那一步就被杀了
+
+**判断**：这些是**测试 harness 的问题，不是产品缺陷**。
+进程内直接验（`desktop/test_client_parse.py`）证明客户端收帧正常（`seq=471`）。
+想验真实窗口，必须给足 Qt 事件循环时间（≥8 秒）且让进程自然退出。
+
+### V2. PowerShell 传中文到远程会被破坏
+`remote.py` 走 `-EncodedCommand`（base64 UTF-16LE），但本地写 `.ps1` 时若编码不对，
+远程收到的脚本内容会乱码 → 引号解析错 → 一堆 ParserError。
+**修法**：脚本内**输出信息用纯 ASCII**；或只传不含中文的输出。
+（另：`Set-Content -Encoding UTF8` 写出的 .ps1 是**无 BOM UTF-8**，PS 5.1 按 ANSI 读会乱码。）
+
+### V3. 启动「无线显示器」的正确命令
+```powershell
+# Start-Process "shell:AppsFolder\<AUMID>"   ← 会失败：系统找不到文件
+& explorer.exe ("shell:AppsFolder\" + $aumid)   # ← 成功
+```
+AUMID 用 `Shell.Application` 枚举 `shell:AppsFolder` 找标题含「无线显示器」的项最稳
+（注册表 `ActivatableClassId` 也能查，键名本身就是 `<PackageFamilyName>!<AppId>`）。
+
+---
+
+## W. 写本地测试脚本的两个反复出现的坑（2026-10-18）
+
+1. **脚本放 `F:\PhoneHub\.tmp\` 时 `sys.path.insert(0, HERE)` 会指向 `.tmp`**
+   → `ModuleNotFoundError: No module named 'mirror_server'`。
+   **修法**：`HERE = r"F:\PhoneHub\desktop"` **硬编码**，别用 `os.path.dirname(__file__)`。
+
+2. **测试里"自动打开的 live_window"会变成幽灵第二消费者**
+   → 统计 `/stream` 帧数时被它分走一半，得出错误的低帧率结论。
+   **修法**：`os.environ['PHONEHUB_LIVE_WINDOW']='0'` + `ms.LIVE_AUTO_OPEN=False`。
+
+3. **"灌太快"会测出虚假低帧率**
+   4 秒灌完 5 秒内容 → `/stream` part 数偏少，误判成产品缺陷。
+   **修法**：严格按 `time.sleep(1.0/60)` 节奏灌，或直接量"每秒推出的帧数"。
+
+---
+
+## X. 构建性能：Kotlin daemon 回退（2026-10-18）
+
+`gradle.properties` 已加：
+```properties
+org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8
+org.gradle.daemon=true
+org.gradle.parallel=true
+org.gradle.caching=true
+org.gradle.configureondemand=true
+kotlin.daemon.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=384m
+kotlin.daemon.dir=F:/PhoneHub/.kotlin-daemon
+kotlin.compiler.execution.strategy=daemon
+```
+⚠️ **但 Kotlin daemon 仍未成功连接**，报：
+```
+AccessDeniedException: C:\Users\Administrator\AppData\Local\kotlin\daemon\
+  kotlin-daemon-client-tsmarker*.tmp
+Daemon compilation failed: Could not connect to Kotlin compile daemon
+```
+`kotlin.daemon.dir` 属性确认被识别（`:app:properties` 能看到），但仍回退到 in-process
+→ **真实改代码的构建仍是 ~7 分钟**。
+
+⚠️ **教训（我犯过的错）**：我曾据"1.2~1.3 分钟的构建"宣称"快 5.6 倍"——
+**那是无改动的增量空跑**（实测无改动重建只要 **0.2 分钟**），不是真加速。
+**判断构建是否真的跑了，必须看有没有 Kotlin 编译任务执行。**
+
+**可用的构建命令**（前台、`F:\PhoneHub`）：
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='java.exe'" |
+  Where-Object { $_.CommandLine -like '*Gradle*' -or $_.CommandLine -like '*kotlin*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+New-Item -ItemType Directory -Force -Path 'F:\PhoneHub\.tmp','F:\PhoneHub\.kotlin-daemon' | Out-Null
+$env:GRADLE_USER_HOME='F:\PhoneHub\.gradle-home'
+$env:TEMP='F:\PhoneHub\.tmp'; $env:TMP='F:\PhoneHub\.tmp'
+& 'F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat' :app:assembleDebug --console=plain `
+    "-Dorg.gradle.java.home=F:\PhoneHub\jdk17"
+```
+（沙箱里 `desktop/ffmpeg`、`desktop/python` 写工作区外会被拒，`GRADLE_USER_HOME`/`TEMP` 必须指到工程内。）

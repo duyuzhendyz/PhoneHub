@@ -12,7 +12,11 @@ from ui.compat import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
 
 
 # 截图保存目录（电脑端，自动创建；优先使用接收目录，避免硬编码盘符导致无法使用）
-SCREENSHOT_SAVE_DIR = r"F:\desk\手机上传\截图"
+# 默认保存目录：本机 F:\desk 不存在时（换电脑）自动回退到 ~/PhoneHub/截图
+_RC_DEFAULT_DIR = r"F:\desk\手机上传\截图"
+if not os.path.isdir(_RC_DEFAULT_DIR) and not os.path.isdir(os.path.dirname(_RC_DEFAULT_DIR)):
+    _RC_DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "PhoneHub", "截图")
+SCREENSHOT_SAVE_DIR = _RC_DEFAULT_DIR
 
 # 功能键布局：(显示文字, 手机端 key 名, 占几列)
 # key 名必须与手机端 phonehubaccessibilityservice.kt performKeyInput 的

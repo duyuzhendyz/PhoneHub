@@ -3,7 +3,9 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-set "ADB=%~dp0android-sdk\platform-tools\adb.exe"
+set "ADB=%~dp0desktop\adb\adb.exe"
+REM 兼容旧布局：desktop\adb 不存在时退回 android-sdk\platform-tools
+if not exist "%ADB%" set "ADB=%~dp0android-sdk\platform-tools\adb.exe"
 set "APK=%~dp0app\build\outputs\apk\debug\app-debug.apk"
 set "PHONE=192.168.3.60:5555"
 

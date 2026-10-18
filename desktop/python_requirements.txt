@@ -1,0 +1,95 @@
+# PhoneHub 桌面端 —— 工程内置运行时（desktop/python/）说明与重建清单
+#
+# ── 这是什么 ──────────────────────────────────────────────────────────
+# desktop/python/ 是一份**便携 Python 3.8 运行时 + 桌面端全部依赖**，
+# 随工程一起走。有它以后，目标电脑上**不装 Python、不装 adb、不装 ffmpeg、
+# 不配任何环境变量**，双击 start_desktop.bat 就能跑。
+#
+# 它**不入 git**（见根目录 .gitignore 的 desktop/python/ 规则），
+# 因为它是 595 MB 的二进制 + 第三方包，可按下文随时重建。
+# 本文件入库，就是那份"怎么重建"的说明书。
+#
+# ── 目录结构 ──────────────────────────────────────────────────────────
+#   desktop/python/python.exe            解释器（pythonw.exe 同目录）
+#   desktop/python/Lib/site-packages/    依赖包
+#   desktop/adb/adb.exe                  随工程走的 adb（+ 2 个配套 DLL）
+#   desktop/ffmpeg/bin/ffmpeg.exe        随工程走的 ffmpeg（+ 一组 av*/sw* DLL）
+#   desktop/toolpaths.py                 统一解析上面这些路径（代码只认它）
+#
+# ── 重建方法 ──────────────────────────────────────────────────────────
+# 前提：在一台**已经装好 Python 3.8**（且装齐 desktop/requirements.txt）的机器上，
+# 从该解释器目录复制骨架 + 实际用到的依赖包。
+#
+# 1) 复制解释器骨架（排除体积巨大的无关内容）
+#    robocopy "<PY38>" desktop\python /E ^
+#        /XD site-packages test __pycache__ Doc Tools libs include opt
+#    然后删掉 python\Library\bin 下的 Intel OpenCL / 编译器巨物（约 542 MB）
+#    和 python\share 下的 kivy/jupyter/sdl2 等无关数据（约 42 MB）：
+#    精简后骨架约 60 MB。
+#
+# 2) 只复制**运行时真正加载**的依赖包到 desktop\python\Lib\site-packages\
+#    判定方法：跑 desktop/_scan_deps.py（遍历 sys.modules 反查包来源）
+#
+# 3) 别漏掉这三样"不在同名目录里"的东西：
+#    · 根目录单文件模块：typing_extensions.py、sounddevice.py、_sounddevice.py、
+#      socks.py、sockshandler.py、brotli.py、_cffi_backend*.pyd、
+#      _portaudio*.pyd、_portaudiowpatch*.pyd
+#    · pywin32.pth + pywin32_bootstrap.py
+#      （靠它把 win32\ 和 win32\lib 加进 sys.path，缺了就 import win32api 失败）
+#    · pywin32_system32\ 下的 pythoncom38.dll / pywintypes38.dll
+#
+# 4) 自检：
+#    desktop\python\python.exe desktop\toolpaths.py
+#    desktop\python\python.exe desktop\_scan_deps.py
+#
+# ── 实测结果（本机 2026-10-10）──────────────────────────────────────────
+#   portable python 合计 594.5 MB / 9025 文件
+#   PATH 清空到只剩 C:\Windows\System32 时，桌面端 29 个模块全部 import 成功，
+#   toolpaths 解析到的 adb/ffmpeg/python 全部指向 desktop\ 内部。
+#
+# ── 不需要复制的外部程序（说明）────────────────────────────────────────
+# 下面这些是 **Windows 自带组件**，属于操作系统的一部分，不能也不该复制：
+#   shutdown.exe / taskkill.exe / rundll32.exe / explorer.exe / osk.exe /
+#   TabTip.exe（屏幕键盘）/ msedge.exe（可选浏览器）
+# 代码里按名字调用它们，任何 Windows 机器上都在。
+#
+# cloudflared（Cloudflare 隧道）**不由代码拉起**：本工程只在「设置」页
+# 提示用户自己填公网地址，隧道程序由用户自行安装运行，故不纳入。
+
+# ── 依赖包清单（即第 2 步要复制的东西）────────────────────────────────
+# 括号内是实测占用，供核对；版本以 desktop/requirements.txt 为准。
+PyQt5==5.15.11                 # 274.1 MB
+PyQtWebEngine==5.15.7
+PyQt-Fluent-Widgets==1.11.2    # qfluentwidgets 9.6 MB
+opencv-python==4.11.0.86       # cv2 104.2 MB
+numpy==1.24.4                  # 59.3 MB
+pillow==10.2.0                 # PIL 6.8 MB
+pywin32                        # win32/win32com/win32comext/pywin32_system32 共 10.1 MB
+psutil==5.9.6
+flask==2.0.1
+werkzeug==2.2.3
+jinja2
+itsdangerous
+click
+blinker
+markupsafe
+requests==2.31.0
+urllib3
+certifi
+idna
+charset_normalizer
+chardet
+pyperclip==1.8.2
+sounddevice==0.5.5
+cffi
+pycparser
+websockets==10.4
+pyaudio==0.2.14
+pyaudiowpatch==0.2.12.8
+simplejson
+darkdetect
+colorama
+defusedxml
+typing_extensions
+brotli
+PySocks                # socks.py / sockshandler.py

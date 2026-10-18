@@ -7276,6 +7276,20 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 Toast.LENGTH_SHORT
             ).show()
         }
+        // 投屏调试信息开关（默认关）：控制投屏页那行长统计 + "N 秒没出帧"提示。
+        // 值存在 PhoneHubMirrorService 的 mirror_prefs 里（服务启动时会读一次）。
+        val swMirrorDebug = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.zWMirrorDebug)
+        swMirrorDebug?.isChecked = PhoneHubMirrorService.getDebugInfo(this)
+        swMirrorDebug?.setOnCheckedChangeListener { _, checked ->
+            PhoneHubMirrorService.setDebugInfo(this, checked)
+            Toast.makeText(
+                this,
+                if (checked) "已开启投屏调试信息（投屏页显示详细统计）"
+                else "已关闭投屏调试信息",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
         // ===== 界面背景 =====
         AppBackground.load(this)
         val tvBgStatus = v.findViewById<TextView>(R.id.tvBgStatus)
@@ -8571,7 +8585,10 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         val audio = v.findViewById<android.widget.Spinner>(R.id.mirAudio)
         val mode = v.findViewById<android.widget.Spinner>(R.id.mirMode)
 
-        val qualityOptions = arrayOf("流畅 · 400宽", "标清 · 720宽", "高清 · 1080宽", "原生 · 2340宽")
+        // ⚠️ 选项直接取自 PhoneHubMirrorService.QUALITY_LABELS（与画质数组同序等长）。
+        //   以前这里硬编码了 ["流畅 · 400宽", ...]，而实际数组早就改成了 720 起 ——
+        //   标签和真实分辨率对不上，用户按"400宽"选、其实拿到的是 720/q55。别再写死。
+        val qualityOptions = PhoneHubMirrorService.QUALITY_LABELS
         val qAdapter = android.widget.ArrayAdapter(this, R.layout.item_simple_list, qualityOptions)
         qAdapter.setDropDownViewResource(R.layout.item_simple_list)
         quality.adapter = qAdapter

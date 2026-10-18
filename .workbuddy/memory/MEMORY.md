@@ -1,6 +1,7 @@
 # PhoneHub 项目长期记忆
 
-> 详细踩坑见同目录 **`PITFALLS.md`**。本文件只放「每次动手前必须过一遍」的高频铁律。
+> 详细踩坑见同目录 **`PITFALLS.md`**（§T = H.264 投屏、§U = Miracast、§V = B 机远程、§W = 测试脚本、§X = 构建）。本文件只放「每次动手前必须过一遍」的高频铁律。
+> 当日工作日志见 `YYYY-MM-DD.md`。
 
 ## 零、⚠️ 电脑端有**两个版本**，改任何一边都要同步另一边（最高优先级）
 
@@ -135,3 +136,109 @@
 
 - 🔴 **抓屏后端已换 DXGI Desktop Duplication（ddagrab）**：`cs_apps/VirtualDisplay/pc/server.py` 默认 `PHONEHUB_VD_BACKEND=auto`（优先 ddagrab）。ddagrab 是 libavfilter 源，须 `-f lavfi -i "ddagrab=output_idx=N"` 且输出 d3d11 硬件帧 → 必须 `-vf "hwdownload,format=bgra,scale=W:-2"` + `-pix_fmt yuvj420p` 才能喂 mjpeg。带 ddagrab 的 ffmpeg 在 `D:\Program Files\ffmpeg-master-latest-win64-gpl-shared\bin\`（PATH 那个没有）。虚拟屏实测真 60fps（gdigrab 只 55.5），码率更高（960/Q10≈2.0、720/Q12≈1.2 MB/s）。`output_idx` 自动探测（尺寸+内容 MAE 匹配），歧义用 `PHONEHUB_VD_OUTPUT_IDX` 强制。
 - 🔴 **副屏延迟 0.5s 根因修正**：曾误判为 ffmpeg muxer 攒包（`_bench_concurrent.py` 用「写文件」验证，是错的类比——文件可寻址会攒、管道不可寻址必逐帧写）。`_bench_pipe.py` 严格按 server 真实路径（ffmpeg→stdout 管道→同款 read 循环）复测：无 flush/flush/flush+max_interleave_delta 三种逐帧到达间隔都是中位 1.5ms、最大 ~12ms → **PC 侧管道本就实时**，`-flush_packets 1 -avioflags direct` 在真实路径**无用**（已加但无害）。**真正剩余延迟在手机端解码/显示或 Wi-Fi**：App 流线程逐帧 `BitmapFactory.decodeByteArray` 覆盖 `latest`、UI 12ms 贴最新，解码慢会撑大 TCP 接收缓冲→延迟≈解码耗时。最快无重编手段=降 `WIDTH/QSCALE`（同时减解码耗时与码率）；正解=改 `MainActivity.kt` 解码/渲染（需用户重编）。`/stream` 已加 `Cache-Control: no-cache`+`X-Accel-Buffering: no`。
+
+## 二、位置服务优化批（2026-10-11）—— 9 项改动全部完成并已推送
+
+**目标**：降耗电（radio 尾持 + WakeLock 长期占用）、降 jank（主线程 Binder+SQLite）、降抖动（每颗点都回调的冗余）。
+
+### 核心改动清单
+
+| # | 改动 | 关键代码位置 | 收益 |
+|---|------|------------|------|
+| 1 | **minDistance=15m**（系统级源头过滤）+ 采样间隔 **移动 2s→5s / 静止 30s→60s** | `TrackService.kt`: MOVE_INTERVAL_MS, STILL_INTERVAL_MS, MIN_DIST_SYSTEM_M | 定位次数降至 ~40%；原地抖动由系统过滤不回调进 App |
+| 2 | **回调跑在专用 HandlerThread（TrackLoc）** | `onCreate()` 建 Thread；`requestUpdates(listener, locHandler)` | onFix 内的 netOk()（Binder）、SQLite 写盘不再占主线程 → 掉帧/ANR 风险清零 |
+| 3 | **删“每入库一个点就单发 HTTP"** → 改为 **30 秒 ticker 批量补传**（最多 BATCH=300） | `onFix()` 删除 `if (hasNet) uploadNow()`；`ticker` 每 30s 调一次 | radio 尾持功耗↓至 30 秒一次批量握手；GPS 之外的第二大耗电项消除 |
+| 4 | **计数走内存增量 + 每 30 秒真 COUNT 校准**（deleteAll 旁路的兜底） | `localCounter` (AtomicInteger)；`syncCounter()` / `recalibrateCount()`；删每秒/每点全表扫 | CPU/磁盘 I/O 显著减少；显示数字仍准确 |
+| 5 | **WakeLock 按模式持有**：**移动模式持长锁（10 分钟）**；**静止模式不持锁让系统进 Doze** | `applyWakeLock(timeoutMs)`；`wakeForMode()` | 静止期系统能睡，整机电量放血停止；靠"帧时间戳 + 10 分钟补发兜底"依然能拼回轨迹 |
+| 6 | **低精度过滤**（ACC_LOW_M=100m）+ **计数器上报** | `onFix()` 丢高 accuracy 点；`droppedLowAcc++`；轨迹页显示 | 冷启动/隧道口垃圾点不污染 anchor；用户可见丢弃比例 |
+| 7 | **sampler 从 1s→5s** | `sampler.run()` 里 `postDelayed(5000L)` | 更少的 UI 刷新唤醒（本来注释写"不必那么勤"） |
+| 8 | **文案动态化**：通知栏与轨迹页的"模式（X 秒/点）"从常量推导 | `sampleLabel(m)`；`trackNotifTitle()` 改用 `sampleLabel(mode)` | 改常量即生效，避免"显示 2 秒、实际早已 5 秒"的脱节 |
+| 9 | **新计数器供验证**：`fixCount`（总帧数）、`droppedLowAcc`、`skippedNear` | `mainactivity.kt` 轨迹页 UI 追加这些字段 | 通过 ratio 可肉眼确认 minDistance=15m 是否生效 |
+
+### 装机后观察点（向用户展示的数字变化）
+
+- `droppedLowAcc > 0`（冷启动首帧、隧道口附近出现高 accuracy 时）
+- `skippedNear` 快速上升（原地走动时"近距跳过"的数字在涨）
+- `fixCount` 增长平稳：**静止时应接近 0~2 次/分钟**（而不是每秒都有回调）→ 说明 minDistance=15m 在源头起作用
+
+### ROM 差异应对
+
+不同 ROM 对 `minTime/minDistance` 的 AND/OR 语义有差异：
+- **AND 处理**（Google 官方文档默认行为）：必须两个条件都满足才回调 → 静止期大幅降低回调频率（当前部署方案）
+- **OR 处理**（某些厂商定制 ROM）：任一条件满足就回调 → 静止期仍高频回调（fixCount 一直涨得快）
+- **验证方法**：手机静置 2 分钟后看轨迹页 `fixCount`；若远大于期望值（比如持续快速上涨），说明该 ROM 按 OR 处理，可能需要回调方案（如切换 provider 或使用 FusedLocationProvider API）
+
+### 实施记录
+
+- **文件变更**：`app/src/main/java/com/phonehub/livemap/TrackService.kt`（主要）、`app/src/main/java/com/phonehub/mainactivity.kt`（UI 显示同步）
+- **编译验证**：Kotlin 编译通过（无新增 error，仅旧 warning 保留）；Robolectric 测试通过（15 个单元测试全绿）
+- **打包安装**：APK 就绪于 `app\build\outputs\apk\debug\app-debug.apk`；待用户连接设备后执行 `adb install -r` + 无障碍开关
+- **Git 提交**：已推送到远程仓库（commit `36b9d52`），消息："位置服务优化批（2026-10-11）—— 降耗电、降 jank、降无线电"
+
+---
+
+## 七、投屏 H.264 化（2026-10-18）—— 每次动投屏前必读
+
+**现状**：投屏已从「软件 JPEG 逐帧」改为「手机**硬件 H.264 编码** → ffmpeg 管道解码 → MJPEG 入 `/stream`」，
+帧率 20fps → **57~74fps**。细节在 PITFALLS.md **§T**。
+
+### 🔴 铁律 1：`mirror_server.py` 必须调 `timeBeginPeriod(1)`
+Windows 定时器精度 15.6ms 会把 `sleep(16.67ms)` 量化成 **31.2ms** → `/stream` 被钉死在 **32fps**。
+`live_window.py` 早就有，但**服务端是另一个进程，得自己调**。启动时调、退出时 `timeEndPeriod(1)` 还回。
+（这是"帧率比一开始还低"的真因，查了半天。）
+
+### 🔴 铁律 2：`/stream` 用「最新帧覆盖」模型，别做队列+节拍器
+生产者每解一帧覆盖 `_live_jpeg`，`/stream` 按 60Hz 取最新帧推。
+- 队列+节拍器实测**灾难**：输出 15-20fps < 输入 45-50fps → 队列堆满 → **延迟 3-4 秒 + 撕裂**
+- 覆盖模型：延迟硬上限 ≈1 帧、多消费者互不干扰、旧帧被覆盖天然就是节流
+
+### 🔴 铁律 3：Python 缺 `global` 是当天头号 Silent Failure
+同一个错犯三次，症状各不同（只显示第一帧 / 帧全丢 / `/stream` 0 part）。
+**任何函数里 `+= 1` 或赋值的模块级变量都必须声明 global。**
+
+### 🔴 铁律 4：ffmpeg 管道解码 H.264 的参数是定死的，别乱调
+```
+-probesize 200000 -analyzeduration 200000 -vsync passthrough
+-f mjpeg -q:v 2 -huffman optimal -flush_packets 1
+```
+- ❌ **不能加 `-fflags nobuffer`**（管道解码直接 0 帧，文件解码却正常，极具误导性）
+- ❌ 不能输出 `rawvideo`（113MB/s 过管道，帧率钉死 8.6fps）
+- ❌ **`-q:v` 是 qscale：2=最好，31=最差**。写 5 会"糊成屎"
+- ❌ 读取不能 `read(n)`，必须 `read1(n)`（`read` 等读满才返回）
+
+### 🔴 铁律 5：MediaCodec 参数只留最基础 4 个
+`KEY_COLOR_FORMAT` + `KEY_BIT_RATE` + `KEY_FRAME_RATE` + `KEY_I_FRAME_INTERVAL`。
+加 `KEY_PRIORITY`/`KEY_LATENCY`/`KEY_PREPEND_HEADER_TO_SYNC_FRAMES` → `Error 0x80001001`。
+分辨率**必须 4 对齐**（该机 `alignment 4x4`）→ 540×1170 实际编成 540×**1168**。
+
+### 🔴 铁律 6：Kotlin 多线程别共享可变状态
+3 个上传线程共享批次 `ArrayList` → A 刚 `clear()` B 就 `.last()` →
+`NoSuchElementException` → **整个投屏进程崩掉**。批状态必须是 `uploadLoop` 的**局部变量**。
+
+### 🔴 铁律 7：Miracast 官方 API 第三方用不了，别再试
+`Windows.Media.Miracast.MiracastReceiver` 能激活、能 `CreateSession(null)`，但 **`Start()` 恒拒绝**
+（被 `rescap:Capability` 按 PackageSid 硬锁，全机只有系统 `Microsoft.PPIProjection` 持有授权）。
+管理员权限/开发模式/自签 MSIX 全试过，无效。细节 PITFALLS.md **§U**。
+要 Miracast 只能借系统接收端 + `mss` 抓屏（`desktop/cast_receive.py`，但 `PrintWindow` 抓不到 UWP，
+系统窗口必须露着）。
+
+### 手机端三项优化（已实现）
+| 优化 | 位置 | 关键参数 |
+|---|---|---|
+| **自适应码率 ABR** | `phonemirrorservice.kt` `measureRtt()` + `maybeAdaptBitrate()` | RTT<25ms 好、>45ms 差；降 ×0.8 立即、升 ×1.1 需连续 12 次好样本；限流 500ms；800Kbps~6Mbps。日志 `[ABR] RTT ewma=... → 码率 ...` |
+| **省带宽档** | `isEcoTier()` / `mirror_eco_tier`（默认**关**）| 720×1560 @800Kbps（`ECO_MAX_BPS`），竖屏原生比例无黑边 |
+| **抗抖动** | 服务端覆盖模型（见铁律 2）| 实测最大帧间隔 1859ms → **141ms**，std 改善 **5.2×** |
+
+### ⚠️ 遗留未解决：`/stream` 只到 28fps（目标 60）
+已排除 9 个因素（解码 115fps、PIL 110fps、sleep 58Hz、裸 socket 56/s、纯 werkzeug 55/s、
+复刻 `/stream` 结构 54.5/s、锁竞争 57Hz、去重逻辑、帧对象唯一性），
+但**真实 `mirror_server.stream` 比结构完全相同的复刻版慢一半**（23~28 vs 54.5）。
+下次开机第一优先级：给 `gen()` 内部打时间戳逐行计时，或查 `before_request`/`after_request` 钩子、GIL 竞争。
+
+### 当天新建的测试工具（可复用）
+`desktop/test_h264_local.py`（H.264 端到端 + MD5 验画面在更新）、`test_stream_tearing.py`（粘包检测）、
+`test_client_parse.py`（客户端收帧，进程内验不需窗口）、`test_jitter_e2e.py`（抗抖动对照 + 抖动注入）、
+`test_frame_geometry.py`、`test_live_window_e2e.py`、`test_cast_ingest.py`、`test_cast_grab.py`、
+`phone_start_mirror.py`（手机自动化）、`_ui_parse.py`（uiautomator XML 解析）。
+⚠️ 写这类脚本：`HERE` 要**硬编码** `F:\PhoneHub\desktop`（放 `.tmp` 会 import 失败）；
+且必须 `PHONEHUB_LIVE_WINDOW=0` + `LIVE_AUTO_OPEN=False` 关掉幽灵第二消费者。

@@ -5,6 +5,7 @@
 设置 `Qt.AA_ShareOpenGLContexts`（或先 import QtWebEngineWidgets）——这件事在 main.py 里做。
 如果哪天发现本页只显示"内嵌地图不可用"，先看这里打印的那行日志和 main.py 的初始化顺序。
 """
+import os
 import webbrowser
 
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFrame
@@ -70,6 +71,7 @@ class LocationMapPage(QWidget):
         self._web_tried = False       # 内嵌浏览器只尝试创建一次
         self._t_load0 = 0.0
         self._profile = None          # 必须持有引用：profile 被 GC 掉页面就白了
+        self._manual_click = False    # 用户点过「加载内嵌地图」（放行崩溃计数闸门）
         self._setup_ui()
 
     def _setup_ui(self):
@@ -94,9 +96,16 @@ class LocationMapPage(QWidget):
         tl.addWidget(title)
         tl.addStretch(1)
 
-        self._hint = BodyLabel("进入页面后自动加载地图…")
+        self._hint = BodyLabel("点「加载内嵌地图」或「在浏览器中打开」查看路线")
         self._hint.setStyleSheet(_hint_style())
         tl.addWidget(self._hint)
+
+        # ⛔ 内嵌浏览器不再自动创建（本机曾因此原生崩溃闪退，2026-10-10）：
+        #   加一个手动按钮，用户自己决定要不要试。
+        self._embed_btn = PushButton("加载内嵌地图")
+        self._embed_btn.setFixedHeight(30)
+        self._embed_btn.clicked.connect(self._manual_load)
+        tl.addWidget(self._embed_btn)
 
         self._open_btn = PushButton("在浏览器中打开")
         self._open_btn.setFixedHeight(30)
@@ -141,6 +150,26 @@ class LocationMapPage(QWidget):
         """
         if self._web_tried:
             return self._web
+        # ⛔ 默认**永不自动到这里**——showEvent 已不再自动加载，只有用户主动点
+        #   「加载内嵌地图」或设了 PHONEHUB_MAP_EMBED=1 才会走到这。
+        #   下面两道闸是"手动点了也先拦一下"的兜底，别再往上加自动路径。
+        # ⚠️ 本机若已连续因内嵌浏览器原生崩溃过（main.py 记账），这里直接不创建：
+        #   QtWebEngine 初始化崩的是**进程本身**，try/except 拦不住，闪退就是这么来的。
+        #   地图功能不受影响——顶部提示会引导用「在浏览器中打开」。
+        try:
+            _n = int((open(os.path.join(os.path.expanduser("~"), "PhoneHub", "data",
+                                        "webengine_crashes.txt")).read() or "0").strip() or 0)
+        except Exception:
+            _n = 0
+        # ⚠️ 这道闸**不能把用户的手动点击也拦掉**——否则「加载内嵌地图」按钮永远灰着，
+        #   那台电脑就彻底没机会再试内嵌视图了。只有自动路径（PHONEHUB_MAP_EMBED=1）
+        #   才尊重崩溃计数；手动点击一律放行（崩了由 main.py 的记账继续降级）。
+        if _n >= 2 and not getattr(self, '_manual_click', False)                 and os.environ.get("PHONEHUB_MAP_EMBED") != "1":
+            self._web_tried = True
+            self._web = None
+            self._log("本机内嵌浏览器已崩溃 %d 次，本次不创建内嵌视图（请用右上角「在浏览器中打开」）" % _n)
+            self._hint.setText("内嵌地图在本机不稳定，点右上角「在浏览器中打开」")
+            return None
         self._web_tried = True
         import time
         t0 = time.time()
@@ -194,10 +223,25 @@ class LocationMapPage(QWidget):
         self._load_map()
 
     def showEvent(self, event):
-        # 首次显示时加载地图（程序启动时本页隐藏，不会触发）；上次加载失败则重试
-        if (not self._loaded) or (not self._load_ok):
-            self._loaded = True
-            self._load_map()
+        # ⛔ 2026-10-10 用户拍板：**进页面也不自动创建内嵌浏览器**。
+        #   那台电脑上一进「移动路线图」页（showEvent → _ensure_web → QWebEngineView）
+        #   就原生崩溃——和预热是同一条 Chromium 初始化路径，崩的是进程本身，
+        #   try/except 拦不住。所以这里改成：默认只显示提示 + 「在浏览器中打开」按钮，
+        #   **必须由用户手动点一下**才创建内嵌视图（点了还崩的机器就用外部浏览器）。
+        #   想恢复旧行为（进页面即自动加载）：设环境变量 PHONEHUB_MAP_EMBED=1。
+        if os.environ.get("PHONEHUB_MAP_EMBED") == "1":
+            if (not self._loaded) or (not self._load_ok):
+                self._loaded = True
+                self._load_map()
+        else:
+            # 默认：进页面**什么都不加载**。只有用户点了「加载内嵌地图」才创建视图；
+            # 已经手动加载成功过、之后又切回来时不重复加载（_loaded 仍为 True）。
+            if not self._loaded:
+                try:
+                    self._hint.setText("内嵌浏览器不会自动启动（本机曾因此闪退）。"
+                                       "可点「加载内嵌地图」再试，或「在浏览器中打开」。")
+                except Exception:
+                    pass
         super().showEvent(event)
 
     def _load_map(self):
@@ -240,6 +284,26 @@ class LocationMapPage(QWidget):
         self._log(f"渲染进程退出: status={status} code={code}"
                   "（若本机 Chromium 因这类原因起不来，可设环境变量"
                   " QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox 或 --disable-gpu 再试）")
+
+    def _manual_load(self):
+        """「加载内嵌地图」按钮：用户主动点击才创建 QWebEngineView。"""
+        if self._web is not None and self._load_ok:
+            return
+        self._manual_click = True   # 绕过下面的崩溃计数闸门（见 _ensure_web 注释）
+        try:
+            self._hint.setText("正在启动内嵌浏览器…")
+            from PyQt5.QtWidgets import QApplication
+            QApplication.processEvents()
+        except Exception:
+            pass
+        self._loaded = True
+        self._load_map()
+        if self._web is None:
+            # _ensure_web 已把失败原因写进日志并给了提示；这里补一句兜底文案
+            try:
+                self._hint.setText("内嵌地图不可用，点右上角「在浏览器中打开」")
+            except Exception:
+                pass
 
     def _open_browser(self):
         try:

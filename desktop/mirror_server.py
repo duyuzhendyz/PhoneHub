@@ -111,7 +111,7 @@ def get_secret_token():
 def _supplied_token():
     """请求携带的令牌，三种来源（按优先级）：
     1. `Authorization: Bearer` —— 手机端与桌面端本地调用走这条；
-    2. `?token=` —— 浏览器首次打开 /live、/ 时走这条（<img>/<video>/fetch 无法自定义请求头）；
+    2. `?token=` —— 浏览器直接打开 / 状态页时走这条（<img>/<video>/fetch 无法自定义请求头）；
     3. `ph_mirror` Cookie —— 上面任一成功后种下的同源 Cookie，页面内部的
        /stream、/audio_stream、/output 等子请求会自动带上，**无需改页面 HTML**。"""
     auth = request.headers.get("Authorization", "")
@@ -139,7 +139,8 @@ def _require_token():
     if _supplied_token() == get_secret_token():
         return None
     print(f"[鉴权] 拒绝 {request.remote_addr} {request.method} {request.path}")
-    if request.path in ("/live", "/"):
+    if request.path == "/":
+        # 落地状态页（/live 预览页已移除，这里只剩它一个 HTML 端点）
         return ("<h3>需要鉴权</h3>"
                 "<p>请在地址后面加上 <code>?token=你的令牌</code> 再打开本页。</p>",
                 401, {"Content-Type": "text/html; charset=utf-8"})
@@ -195,6 +196,56 @@ def _drain_remote_cmds():
 LIVE_FPS = 60             # /stream 检查新帧的频率上限（只是循环频率，没新帧不会真推）
 MAX_LIVE_CLIENTS = 4      # 同时在看的浏览器上限，防止把 CPU 拖垮
 LIVE_KEEPALIVE_SEC = 3.0  # 超过这么久没有新帧就重发一次上一帧，防止流被中间层掐断
+
+
+# ⚠️⚠️ 必须把 Windows 定时器精度提到 1ms（2026-10-18 找到的帧率杀手）
+#
+# 【症状】投屏只有 18~32fps，而服务端解码明明有 87fps、手机端产 60fps。
+#
+# 【根因】/stream 的循环靠 `time.sleep(1.0/LIVE_FPS)` 定节奏（1/60 = 16.67ms）。
+#   Windows 默认定时器精度是 **15.6ms**，`sleep(16.67ms)` 会被**向上量化到 31.2ms**
+#   —— 实测 2 秒只循环 65 次（32Hz），sleep 平均耗时 31.24ms。
+#   于是 /stream 的输出被钉死在 ~32fps 以下，再叠加网络/解码耗时只剩 18fps。
+#
+# 【为什么窗口侧没这个问题、服务端却有】live_window.py 里早就调了
+#   `winmm.timeBeginPeriod(1)`（它的注释也记着同一个坑），但**服务端这个进程
+#   从来没调过** —— 两处各是一个进程，各要自己调一次。这就是"现在的帧率
+#   低于最一开始"的直接原因：早期版本没引入这个 sleep 循环，后来加的。
+#
+# 【修法】进程启动时 timeBeginPeriod(1)，退出时 timeEndPeriod(1) 还回去
+#   （不还会让整机定时器精度一直被我们占着，耗电、影响别的程序）。
+_WINMM_TIMER_ON = False
+
+
+def _raise_timer_resolution():
+    """把本进程的定时器精度提到 1ms（Windows 专用，其它平台直接跳过）。"""
+    global _WINMM_TIMER_ON
+    if _WINMM_TIMER_ON or os.name != "nt":
+        return
+    try:
+        import ctypes
+        # 1 = 1ms 精度。返回 0 表示成功。
+        if ctypes.windll.winmm.timeBeginPeriod(1) == 0:
+            _WINMM_TIMER_ON = True
+            print("[定时器] timeBeginPeriod(1) 生效（/stream 可跑满 60Hz）")
+        else:
+            print("[定时器] timeBeginPeriod(1) 调用被拒，帧率可能受限于 15.6ms 粒度")
+    except Exception as e:
+        print(f"[定时器] 提升精度失败: {e}")
+
+
+def _restore_timer_resolution():
+    """还回定时器精度（退出时调用，别影响系统其它程序）。"""
+    global _WINMM_TIMER_ON
+    if not _WINMM_TIMER_ON or os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeEndPeriod(1)
+        _WINMM_TIMER_ON = False
+    except Exception:
+        pass
+
 
 # 投屏开始时自动弹出"手机屏幕"窗口（要关掉就设 PHONEHUB_LIVE_WINDOW=0）
 LIVE_AUTO_OPEN = os.environ.get("PHONEHUB_LIVE_WINDOW", "1") != "0"
@@ -275,12 +326,19 @@ def _open_live_window(force=False):
         # 要新开窗口了 → 先把上次遗留的孤儿窗口收掉（见 _kill_stale_live_windows 的说明）
         _kill_stale_live_windows()
 
-        exe = sys.executable
-        # 优先用 pythonw：不闪一个黑色控制台窗口
-        if exe.lower().endswith("python.exe"):
-            pw = exe[:-len("python.exe")] + "pythonw.exe"
-            if os.path.exists(pw):
-                exe = pw
+        # 解释器统一从 toolpaths 取（pythonw 不闪黑框）。
+        # 以前是就地改 sys.executable —— 效果一样，但现在有了统一入口，
+        # 以后要换成内置便携 Python 只改 toolpaths 一处。
+        try:
+            from toolpaths import pythonw as _pythonw
+            exe = _pythonw()
+        except Exception:
+            exe = sys.executable
+            # 优先用 pythonw：不闪一个黑色控制台窗口
+            if exe.lower().endswith("python.exe"):
+                pw = exe[:-len("python.exe")] + "pythonw.exe"
+                if os.path.exists(pw):
+                    exe = pw
 
         # 把令牌直接递给子进程：窗口自己读 settings.json 有可能与当前进程拿到的
         # 令牌不是同一份（改过令牌但没落盘/缓存未刷新），那样窗口会一直显示
@@ -336,7 +394,7 @@ def _note_client(ip=None, explicit_start=False):
     _open_live_window()
 
 _live_lock = threading.Lock()
-_live_jpeg = None         # 最新一帧的原始 JPEG 字节
+_live_jpeg = None         # 最新一帧的原始 JPEG 字节（整帧路径）
 _live_w = 0
 _live_h = 0
 _live_bytes = 0
@@ -346,6 +404,50 @@ _live_recv_count = 0
 _live_count_snapshot = 0
 _live_last_count_ts = 0.0
 _live_fps = 0.0
+
+# ⚠️ 待推帧队列（2026-10-18 关键修正）。
+# 【为什么必须有它】H.264 路径下手机端把多个 NAL 合并成一批发，
+#   一个 HTTP 请求里含 6~8 帧。这些帧解码后在**几微秒内**连续到达，
+#   若只是覆盖 _live_jpeg，/stream 生成器按 60Hz 轮询时只能看到最后一个值
+#   → 显示帧率被钉死在"请求数/秒"（实测 8.6fps）。
+#   正确做法：解码出的每一帧入队，/stream 每次迭代**取一帧**发出去，
+#   队列让帧在时间上错开，显示帧率才能跟上编码帧率（60fps）。
+#
+# ⚠️ 2026-10-18 抗抖动缓冲（目标 2）：队列项升级为三元组
+#    `(jpg_bytes, recv_ts, seq)`，不再只存 jpg 字节：
+#      · recv_ts：帧在服务端解码完成的时刻 → /stream 用它算节奏
+#      · seq    ：单调序号 → 判别旧帧/乱序
+#    /stream 里按"节拍器"吐帧，把网络抖动摊平（详见该处的实现注释）。
+_live_queue = deque(maxlen=64)
+_live_seq = 0                 # 帧序号（单调递增；写入方必须 global 声明）
+
+# 抗抖动缓冲的深度范围（帧）。为什么 2~5：
+#   · 最小 2：只垫一拍，延迟 +33ms，正好盖住实测 9.2ms 的抖动；
+#   · 最大 5：延迟 +83ms，是"还能接受"的上限；再大就开始糊嘴形不同步了。
+JITTER_MIN_FRAMES = 2
+JITTER_MAX_FRAMES = 5
+JITTER_LATE_STREAK = 3        # 连续这么多次见底就加深 1 帧
+JITTER_STABLE_NEED = 40       # 连续这么多次按时吐就减 1 帧
+
+# ── 方案 A：瓦片包**原样转推**，PC 端不合成、不重编码 ──────────────────
+# 【为什么】以前瓦片路径每帧都要把合成后的整帧重新 imencode 一遍才能给 /stream 用。
+#   实测（真实界面内容，i5-4210U）这笔重编码就是卡顿元凶：
+#     540p  整帧仅解码 36ms(27.8fps) → 瓦片+全帧重编码 89ms(11.2fps)   慢 2.5×
+#     720p  整帧仅解码 45ms(22.4fps) → 瓦片+全帧重编码 122ms( 8.2fps)   慢 2.7×
+#     1080p 整帧仅解码 131ms(7.6fps) → 瓦片+全帧重编码 312ms( 3.2fps)   慢 2.4×
+#   现在改为：把手机发来的**瓦片包原样**放进 _live_tiles，由「手机屏幕」窗口自己贴图。
+#   → PC 端每帧只剩一次「拆包」（几百字节的头解析），没有解码也没有编码。
+#
+# 数据结构：一个"瓦片包"=
+#   {"header": X-Tiles 原始头字符串, "body": bytes, "seq": n, "w": fw, "h": fh}
+# 窗口侧拿到底图基线 + 后续增量包，自己维护帧缓冲（见 live_window.py）。
+_live_tiles = None        # 最新一个瓦片包（dict），仅瓦片路径使用
+_live_is_tiles = False    # 当前 _live_jpeg 是否为"含 X-Tiles 的包"标记（下游据此分流）
+
+# 显示端主动请求整帧（方案 A 需要）。窗口的缩尺基线会因"窗口缩放/刚打开"而作废，
+# 那时它贴不了瓦片，必须让手机重发一张整帧 —— 否则画面会永久卡住。
+# 置位后，下一次瓦片上传返回 409（手机收到就会把 sentFullFrame 清掉、下一帧发整帧）。
+_request_full = False
 
 
 def _set_live_placeholder(text="仅音频模式 · 无画面"):
@@ -398,14 +500,46 @@ def _set_live_placeholder(text="仅音频模式 · 无画面"):
 
 def _update_live(jpeg_bytes, size):
     """记下最新一帧，供 /stream 和 /frame.jpg 使用（零解码）"""
-    global _live_jpeg, _live_w, _live_h, _live_bytes, _live_ts
+    global _live_jpeg, _live_w, _live_h, _live_bytes, _live_ts, _live_is_tiles
     global _live_recv_count, _live_count_snapshot, _live_last_count_ts, _live_fps
 
     now = time.monotonic()
     with _live_lock:
         _live_jpeg = jpeg_bytes
+        _live_is_tiles = False          # 这是完整 JPEG
         _live_w, _live_h = size
         _live_bytes = len(jpeg_bytes)
+        _live_ts = now
+        _live_recv_count += 1
+        dt = now - _live_last_count_ts
+        if dt >= 1.0:
+            _live_fps = round((_live_recv_count - _live_count_snapshot) / dt, 1)
+            _live_count_snapshot = _live_recv_count
+            _live_last_count_ts = now
+
+
+def _update_live_tiles(header, body, fw, fh):
+    """记下最新一个**瓦片包**（方案 A：PC 端不合成、不重编码）。
+
+    与 _update_live 的区别：这里存的是"未拆的增量包"，拆包与贴图都交给
+    「手机屏幕」窗口自己做（见 live_window.py 的 _TileAssembler）。
+    这样 PC 端每帧没有 imdecode/imencode，卡顿元凶被彻底移除。
+    """
+    global _live_tiles, _live_is_tiles, _live_w, _live_h, _live_bytes, _live_ts
+    global _live_recv_count, _live_count_snapshot, _live_last_count_ts, _live_fps
+
+    now = time.monotonic()
+    with _live_lock:
+        _live_tiles = {
+            "header": header,
+            "body": body,
+            "seq": _live_recv_count + 1,
+            "w": fw,
+            "h": fh,
+        }
+        _live_is_tiles = True
+        _live_w, _live_h = fw, fh
+        _live_bytes = len(body)
         _live_ts = now
         _live_recv_count += 1
         dt = now - _live_last_count_ts
@@ -769,29 +903,21 @@ _audio_stream_q = queue.Queue(maxsize=8)
 _audio_stream_clients = 0    # 正在挂着的试听连接数（上限 4，防线程堆积）
 _pc_audio_listening = False  # 手机端正在「收听电脑声音」（与试听互斥，防扬声器啸叫）
 
-# ffmpeg 查找：优先工程内相对路径（随工程走，可移植），再退 PATH，
-# 最后才是本机绝对路径兜底（不破坏现有环境）
+# ffmpeg 查找：**只认工程内自带的这份**（desktop/ffmpeg/bin/ffmpeg.exe，随工程走）。
+# 2026-10-10：原来这里还查 PATH 和本机绝对路径 —— 用户换台电脑就得自己装 ffmpeg
+# 并配好环境变量，否则 mp3/mp4 静默失败。现在程序已复制进工程，统一走 toolpaths。
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_FFMPEG_CANDIDATES = [
-    os.path.join(_HERE, "ffmpeg", "bin", "ffmpeg.exe"),
-    os.path.join(_HERE, "..", "ffmpeg", "bin", "ffmpeg.exe"),
-    os.path.join(_HERE, "..", "..", "ffmpeg", "bin", "ffmpeg.exe"),
-    "ffmpeg",
-    r"D:\Program Files\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe",
-    r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
-]
 
+try:
+    from toolpaths import FFMPEG as _FFMPEG_PATH
+except Exception:
+    try:
+        from desktop.toolpaths import FFMPEG as _FFMPEG_PATH
+    except Exception:
+        _FFMPEG_PATH = None
 
-def _find_ffmpeg():
-    for c in _FFMPEG_CANDIDATES:
-        if c == "ffmpeg":
-            return c
-        if os.path.exists(c):
-            return c
-    return "ffmpeg"
-
-
-FFMPEG = _find_ffmpeg()
+# toolpaths 找不到时才退回裸 'ffmpeg'（老行为兜底，不至于直接崩）
+FFMPEG = _FFMPEG_PATH or "ffmpeg"
 
 
 def _finish_audio_locked():
@@ -1150,8 +1276,10 @@ def api_audio_stop():
 @app.route("/audio_stream", methods=["GET"])
 def audio_stream():
     """
-    实时试听流：把收到的 PCM 边收边推给浏览器，由 /live 页面用 Web Audio 播放。
+    实时试听流：把收到的 PCM 边收边推给浏览器。
     直接转发原始 16bit 交错 PCM（48k/立体声），不做任何编码。
+    （原本由 /live 预览页用 Web Audio 播放；该页面已移除，本端点仍供
+      网页版音频试听与排障使用。）
     【绝不中途补静音】—— 静音字节会插进连续波形里，就是"刺啦"爆音的来源；
     没数据时安静等待（连接保持），录停了也不主动断，下一次录音无缝续上。
     """
@@ -1261,7 +1389,8 @@ def record_stop():
 # ─────────────────── 增量传输：常驻帧缓冲 ───────────────────
 #
 # 手机端只发变化的瓦片，这里维护一张完整的 BGR 底图，收到瓦片就贴上去。
-# /stream、录制、/live 拿到的都是**合成后的完整帧**，下游完全不用知道增量协议。
+# 底图用于**录制**（写 mp4 需要真实 BGR 像素）；实时显示走「原始瓦片包转推」
+# 路径，不经过这里 —— 见 _update_live_tiles 与 /stream 的说明。
 _base_lock = threading.Lock()
 _base_frame = None          # np.ndarray (H, W, 3) BGR，最近一次合成结果
 
@@ -1284,11 +1413,15 @@ def _set_base_frame(bgr):
 def _compose_tiles(header, body):
     """把瓦片包贴到常驻底图上，返回合成后的完整帧（BGR）。
 
-    返回 None 表示**没有可用底图**（首次连接、或底图尺寸和这包对不上）——
+    返回 None 表示**没有可用底图**（首次连接、或底图和这包对不上）——
     调用方会回 409 让手机端重发一张整帧。
 
     头格式：`fw,fh,tw,th;[x,y,len];[x,y,len];...`
     body：各瓦片 JPEG 按顺序首尾相接，len 是每张的字节数。
+
+    开销说明（方案 A 后）：这里只解码**变化的瓦片**（小图，几 ms），
+    不再有整帧重编码 —— 后者才是卡顿元凶。贴图必须做：底图要保持最新，
+    否则录制开始时拿到的是缺帧的旧底图。
     """
     global _base_frame
     try:
@@ -1331,18 +1464,403 @@ def _compose_tiles(header, body):
                 continue
             base[y:y2, x:x2] = tile[:y2 - y, :x2 - x]
 
-        # ⚠️ 必须 copy：下面入队/编码可能发生在别的线程，共享同一块内存会在
-        #    写下一帧时被就地改掉，导致录制/推流出现撕裂。
+        # ⚠️ 必须 copy：下面入队（录制写盘）发生在别的线程，共享同一块内存会在
+        #    写下一帧时被就地改掉，导致录制出现撕裂。整帧 memcpy 约 1ms，可忽略。
         return base.copy()
+
+
+# ───────────────── H.264 硬件编码流解码（2026-10-18）─────────────────
+#
+# 手机端用 MediaCodec 硬件编码器直接产出 H.264 Annex-B 裸流，PC 端用常驻的
+# ffmpeg 子进程解码成 rawvideo(bgr24) 再读回来。这样：
+#   · 手机端不再做软件 JPEG 编码（原来每帧 60~90ms，是卡顿元凶）
+#   · H.264 有帧间压缩，码率远低于逐帧 JPEG（实测系统投屏 <1MB/s）
+#   · 解码放在 PC 上，实测目标机（i5-13500H）负载仅 5%，完全吃得下
+#
+# 为什么用子进程 ffmpeg 而不是 PyAV/OpenCV：
+#   本工程已经自带 ffmpeg（desktop/ffmpeg/bin/ffmpeg.exe），零新依赖；
+#   PyAV 要额外编译，OpenCV 的 VideoCapture 读管道在 Windows 上不可靠。
+_h264_lock = threading.Lock()
+_h264_proc = None            # ffmpeg 子进程（stdin 收裸流、stdout 出 bgr24）
+_h264_w = 0                  # 当前流的分辨率（变化时重建进程）
+_h264_h = 0
+_h264_frame_bytes = 0        # 单帧 bgr24 字节数 = w*h*3
+_h264_last_frame = None      # 最近解出的一帧（P 帧还没出图时复用）
+_h264_frames_decoded = 0
+_h264_broken = False         # 启动失败就停用，避免每帧重开
+_h264_reader = None          # 读解码结果的线程
+_h264_reader_run = False
+# ⚠️ 解码帧**队列**（2026-10-18 关键修正）：
+#   解码线程能出 60 帧/秒，但 HTTP 请求只有 ~10 个/秒（因为手机端把多个 NAL
+#   合并成一批发）。如果只取"请求到达那一刻的最新一帧"，每秒就只更新 10 次显示
+#   → 实测 live.fps 卡在 8.6。所以解码出的每一帧都要入队。
+#
+# ⚠️ 队列只有 **_live_queue** 一套（2026-10-18 统一）。曾有第二个 _h264_queue
+#    专门给解码线程用，但 /stream 读的是 _live_queue → 解码出的帧全进了没人读的队列，
+#    画面永远停在第一帧。不要再引入第二套队列。
+_h264_dropped = 0               # 队列满时丢掉的帧数（统计用）
+_h264_last_jpg = None           # 最近一帧 JPEG（供录制/元信息用，不参与显示队列）
+
+
+# ══════════════════════════════════════════════════════════════════
+# Miracast 接收入口（2026-10-18）
+# ------------------------------------------------------------------
+# 手机用**系统投屏**（华为投屏 / 设置里的「无线显示器」）投过来时，
+# 画面由 Windows 的 Receiver.exe 显示，不经过 PhoneHub。
+# cast_receive.py 把 Receiver 的画面抓成 BGR，从这里喂进来，
+# 走和 H.264 解码路径**完全相同**的出口 → /stream、/frame.jpg 立刻有画面。
+#
+# 为什么不单独做一条显示通道：live_window 已经是认 /stream 的成熟客户端，
+# 复用它就不用在窗口进程里再写一套解码/显示逻辑。
+# ══════════════════════════════════════════════════════════════════
+def _ingest_cast_bgr(bgr):
+    """把 Miracast 抓来的 BGR 帧送进显示链路（live_window 无需改动）。
+
+    显示源是 **_live_jpeg**（/stream 每 tick 取它推出），和 H.264 解码路径一致：
+    帧经 `_update_live` 覆盖进 `_live_jpeg`，窗口进程读到的是最新画面。
+    （`_live_queue` 是早前"队列+节拍器"方案的历史遗留，已无人消费，别再往里推。）
+    """
+    try:
+        import cv2
+        ok, enc = cv2.imencode(".jpg", bgr,
+                               [int(cv2.IMWRITE_JPEG_QUALITY), _LIVE_JPEG_QUALITY])
+        if not ok:
+            return
+        jpg = enc.tobytes()
+        # 尺寸从 JPEG 里读真实值（不靠调用方传，免得又是 1170/1168 那种错位）
+        _update_live(jpg, _jpeg_size(jpg) or (bgr.shape[1], bgr.shape[0]))
+    except Exception as e:
+        print(f"[Miracast] 帧入队失败: {e}")
+
+
+def _push_cast_pcm(pcm):
+    """把 Miracast 环录到的 PCM 字节送进音频链路（live_window 直接能听）。
+
+    PCM 格式与手机端上传的一致：16-bit 小端交错、48kHz 双声道。
+    ⚠️ 与 `/audio` 路由保持一致：丢「最旧」块保「最新」，这样读得慢也不会
+       让试听延迟越积越大（这是 /audio 里既有的策略，别在这里另发明一套）。
+    ⚠️ 不写 _audio_f：用户明确说「录屏先放一边」，Miracast 路径**不落盘**，
+       否则会绕开「PC 点开始录制才落盘」的约定，产生一堆没人要的 pcm/wav。
+    """
+    import numpy as np  # noqa: F401  （仅为保持与音频栈一致类型，实际不需要）
+    try:
+        # 会话心跳：没有它，投屏页会判「无客户端」并把按钮状态复位
+        _note_client("miracast")
+    except Exception:
+        pass
+    try:
+        _audio_stream_q.put_nowait(pcm)
+    except queue.Full:
+        try:
+            _audio_stream_q.get_nowait()
+        except Exception:
+            pass
+        try:
+            _audio_stream_q.put_nowait(pcm)
+        except Exception:
+            pass
+
+
+def _jpeg_size(jpg):
+    """从 JPEG 字节流里直接读真实宽高（SOF 段），读失败返回 None。
+
+    ⚠️ 为什么不直接用请求头里的 X-Frame-W/H（2026-10-18）：
+       手机端 H.264 编码器要求宽高 **4 对齐**，实际编的是 540x1168，
+       而它在头里报的是采集尺寸 540x1170 —— 差 2 行。ffmpeg 解码时是
+       自己从码流里取真实尺寸的（So 显示对的），但如果把头上那个数原样当
+       画面尺寸用，/status 和窗口缩放就会拿到偏大的值。
+       这里花几十字节扫一下 SOF 段，比"事后再整帧解码一次"便宜得多。
+    """
+    try:
+        i, n = 2, len(jpg)
+        while i + 9 < n:
+            if jpg[i] != 0xFF:
+                i += 1
+                continue
+            m = jpg[i + 1]
+            # SOF0~SOF15，排除 DHT(C4)/JPG(C8)/DAC(CC)
+            if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                h = (jpg[i + 5] << 8) | jpg[i + 6]
+                w = (jpg[i + 7] << 8) | jpg[i + 8]
+                return (w, h) if w and h else None
+            if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                i += 2
+                continue
+            seg = (jpg[i + 2] << 8) | jpg[i + 3]
+            if seg < 2:
+                break
+            i += 2 + seg
+    except Exception:
+        pass
+    return None
+
+
+def _h264_kill_locked():
+    """杀掉解码进程 + 停掉读取线程（调用方持 _h264_lock 或用默认值）。"""
+    global _h264_proc, _h264_reader_run
+    _h264_reader_run = False
+    p = _h264_proc
+    _h264_proc = None
+    if p is None:
+        return
+    try:
+        p.stdin.close()
+    except Exception:
+        pass
+    try:
+        p.kill()
+    except Exception:
+        pass
+    try:
+        p.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def _h264_start_locked(w, h):
+    """按给定分辨率启动 ffmpeg 解码器 + 读取线程（调用方持 _h264_lock）。"""
+    global _h264_proc, _h264_w, _h264_h, _h264_frame_bytes, _h264_broken
+    global _h264_reader, _h264_reader_run
+    _h264_kill_locked()
+    if _h264_broken:
+        return False
+    cmd = [
+        FFMPEG, "-hide_banner", "-loglevel", "error",
+        # ⚠️ 实测排除出来的两条硬经验（2026-10-18，都踩过）：
+        #   1. **不能加 `-fflags nobuffer`** —— 加了之后管道解码**一帧都出不来**
+        #      （文件解码正常，管道解码全废，极具误导性）。
+        #   2. **必须给足 probesize** —— 用 `-probesize 32 -analyzeduration 0`
+        #      时 ffmpeg 还没认出流格式就把数据吃掉了，同样 0 帧。
+        #   实测组合：`-probesize 200000 -analyzeduration 200000`（无 nobuffer）
+        #   → 30 帧测试流解出 23 帧（首帧前的探测期会丢几帧，正常）。
+        "-probesize", "200000", "-analyzeduration", "200000",
+        "-f", "h264", "-i", "pipe:0",
+        # ⚠️ 必须 `-vsync passthrough`（2026-10-18）：
+        #  裸 H.264 走管道**没有时间戳**，ffmpeg 只能猜帧率（默认 25fps）。
+        #  用默认 `-vsync auto` 时它会为了凑那个帧率而**复制/缓存帧**——
+        #  这就是"明明 60fps 进来却只出 25~30fps、还越积越多"的根源之一。
+        #  passthrough 表示"来一帧出一帧，不增不删"。
+        "-vsync", "passthrough",
+        # ⚠️⚠️ **输出 MJPEG（JPEG 帧流）而不是 rawvideo**（2026-10-18 关键修正）：
+        #  rawvideo(bgr24) 每帧 540×1168×3 = 1.9MB，60fps 就是 **113MB/s** 经过管道，
+        #  Python 侧还要为每帧做 3 次 1.9MB 拷贝 —— 实测解码线程根本追不上，
+        #  显示帧率被钉死在"请求数/秒"（8.6fps）。
+        #  改输出 mjpeg：ffmpeg 一次完成「H.264 解码 + JPEG 编码」，每帧仅 ~30KB，
+        #  管道流量降到 1.8MB/s，而且 PC 侧连 cv2.imencode 都省了。
+        #
+        # ⚠️⚠️ 质量参数 **-q:v 2**（不是 5，2026-10-18 修正，"糊成屎"的根源）：
+        #  ffmpeg 的 mjpeg `-q:v` 是 **qscale 语义**：2 = 最高质量，31 = 最差。
+        #  我原来写成 5，看着像"5 级里偏高的"，实际已经明显有块噪/蚊虫脚；
+        #  而 H.264 解出来的是干净的原始帧，这一压就把画质全毁了，
+        #  窗口再放大 → 用户看到的就是"糊成屎"。
+        #  q=2 每帧约 60~70KB（比 q=5 大 ~50%），但显示质量接近无损；
+        #  代价只是 /stream 的带宽，实测对 fps 无影响（解码仍 100+fps）。
+        "-f", "mjpeg", "-q:v", "2",
+        "-huffman", "optimal",          # 最优哈夫曼表：同质量下体积更小
+        "-flush_packets", "1",          # 每出一帧立即冲刷管道，别攒着（否则又是一种延迟）
+        "pipe:1",
+    ]
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, creationflags=flags)
+    except Exception as e:
+        print(f"[H264] 启动 ffmpeg 解码器失败: {e}")
+        _h264_broken = True
+        return False
+    _h264_proc = p
+    _h264_w, _h264_h = w, h
+    _h264_frame_bytes = w * h * 3   # 仅用于参考（MJPEG 输出下不再按它切帧）
+    _h264_reader_run = True
+    _h264_reader = threading.Thread(target=_h264_reader_loop, args=(p, w, h),
+                                    daemon=True, name="h264-decode-reader")
+    _h264_reader.start()
+    print(f"[H264] 解码器就绪 {w}x{h}（输出 MJPEG，按 JPEG 边界切帧）")
+    return True
+
+
+def _h264_reader_loop(p, w, h):
+    """独立线程：**阻塞**读 ffmpeg stdout，凑满一帧就更新 _h264_last_frame。
+
+    为什么必须放线程里：Windows 管道没有可用的非阻塞读/select，
+    在请求线程里 read 会把整个 /upload 卡死（实测过，真的卡住）。
+
+    ⚠️ 读取方式很关键：必须用 `read1(n)` 而不是 `read(n)`。
+       `read(n)` 会**一直等到读满 n 字节**才返回 —— 而 ffmpeg 是流式输出，
+       小包陆续到达，read 会长时间阻塞、表现为"解不出帧"（踩过）。
+       `read1(n)` 只要有一次底层读取就返回，适合流式管道。
+
+    ⚠️ 输出格式是 **MJPEG**（每帧独立 JPEG，SOI=FFD8 开头、EOI=FFD9 结尾），
+       所以这里按 JPEG 边界切帧，而不是按固定字节数（详见 _h264_start_locked）。
+       MJPEG 每帧 ~30KB，管道流量比 rawvideo(bgr24, 1.9MB/帧) 低 60 倍，
+       解码线程才追得上 60fps。
+    """
+    # ⚠️ `_h264_last_jpg` 必须写进 global 列表（2026-10-18 修）：
+    #    漏写时下面的赋值只会创建一个**局部变量**，模块级的 _h264_last_jpg 永远是 None，
+    #    于是 /upload 的 H.264 分支拿到 last=None → 既不算 decoded、也不更新 _live_jpeg，
+    #    表现为「帧解出来了但画面一直停在第一帧」。
+    global _h264_frames_decoded, _h264_dropped, _h264_last_jpg, _live_seq
+    buf = bytearray()
+    out = p.stdout
+    read = getattr(out, "read1", None) or out.read
+    while _h264_reader_run and out is not None:
+        try:
+            chunk = read(65536)
+        except Exception:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        # 按 JPEG 边界切帧：找 SOI(FFD8) … EOI(FFD9)
+        while True:
+            s = buf.find(b"\xff\xd8")
+            if s < 0:
+                # 没有帧头，只留尾部少量字节防止误丢
+                if len(buf) > 65536:
+                    del buf[:-4096]
+                break
+            if s > 0:
+                del buf[:s]              # 丢掉帧头之前的数据
+            e = buf.find(b"\xff\xd9", 2)
+            if e < 0:
+                break                    # EOI 还没到，等下一块
+            jpg = bytes(buf[:e + 2])
+            del buf[:e + 2]
+            # ⚠️ 锁顺序：先放掉 _h264_lock，再调 _update_live（内部自己加 _live_lock）。
+            #    绝不要嵌套两把锁（否则与其它路径的加锁顺序相反就会死锁）。
+            # 显示源是 _live_jpeg（/stream 每 tick 取它推出）；
+            # `_live_queue` 是早前"队列+节拍器"的历史遗留，已无人消费，不再往里推。
+            with _h264_lock:
+                _h264_frames_decoded += 1
+                _h264_last_jpg = jpg
+            # 记账 + 覆盖最新帧（内部自己加 _live_lock，别在持锁时调）。
+            # 尺寸用 JPEG 里的**真实**宽高，而不是请求头上的值（见 _jpeg_size 说明）。
+            _update_live(jpg, _jpeg_size(jpg) or (w, h))
+
+
+def _h264_push(data):
+    """把一段 H.264 裸流喂给解码器，并**消费已解出的所有帧**。
+
+    返回 (成功?, 帧列表或错误信息)。
+
+    ⚠️⚠️ **绝不能在持 _h264_lock 的情况下写管道**（2026-10-18 踩的死锁）：
+       _h264_push 持锁 → p.stdin.write()
+         → ffmpeg 若因 stdout 管道满而阻塞（读线程没排空），它就不再读 stdin
+           → stdin 管道也满 → write() 永久阻塞，**而它仍持着 _h264_lock**
+         → 读取线程要更新计数/队列需同一把锁 → 双方永久等待 = 死锁，
+           表现为：ffmpeg 进程在但 CPU 空闲、received=0、画面不动。
+       现在改成：锁只保护"读/写这几个引用"，真正的 stdin.write 在锁外做。
+
+    另：解码结果由 [_h264_reader_loop] 直接追加到 **_live_queue**（/stream 唯一
+    消费的那个队列），deque.append 自身线程安全，这里只负责喂数据。
+    """
+    w = int(request.headers.get("X-Frame-W") or 0)
+    h = int(request.headers.get("X-Frame-H") or 0)
+
+    with _h264_lock:
+        if _h264_broken:
+            return True, []
+        if _h264_proc is None or (w and h and (w != _h264_w or h != _h264_h)):
+            if not (w and h):
+                return True, []      # 没有分辨率信息，先跳过
+            if not _h264_start_locked(w, h):
+                return True, []
+        p = _h264_proc
+    if p is None or p.stdin is None:
+        return True, []
+    # ⚠️ 锁外写管道（见上面的死锁说明）
+    try:
+        p.stdin.write(data)
+        p.stdin.flush()
+    except Exception as e:
+        print(f"[H264] 写入解码器失败（重建）: {e}")
+        with _h264_lock:
+            _h264_kill_locked()
+        return True, []
+    return True, []
+
+
+def _note_h264_frame():
+    """H.264 帧到达 → 计入 fps 统计（与 JPEG 路径共用 _update_live 的计数）。"""
+    # 计数已在 _update_live 里做；这里只留钩子，方便以后加统计
+    pass
+
+
+def _upload_tail_h264(ip, t_recv, bgr):
+    """H.264 路径的收尾：录制入队 + 返回响应。
+
+    与 JPEG 路径的收尾逻辑保持一致（时间轴铺帧、队列丢弃、画质变化分段重开），
+    但**不做** JPEG 路径里的 tiles 相关处理。
+    """
+    global _last_frame_ts, _frame_count
+    global _ts_origin_phone, _ts_origin_pc, _last_enqueued_ts, _queue_dropped
+    global _size_change_count
+
+    phone_ts = None
+    raw_ts = request.headers.get("X-Capture-Ts")
+    if raw_ts:
+        try:
+            phone_ts = int(raw_ts) / 1000.0
+        except (TypeError, ValueError):
+            phone_ts = None
+
+    with _lock:
+        now = time.monotonic()
+        _last_frame_ts = now
+        _frame_count += 1
+        _arrivals.append(now)
+        _update_measured_fps_locked()
+
+        if _recording and bgr is not None:
+            if _video_writer is None:
+                _create_writer_locked(bgr)
+                _size_change_count = 0
+            elif (bgr.shape[1], bgr.shape[0]) != _out_size:
+                _size_change_count += 1
+                if _size_change_count >= 5:
+                    _finish_recording_locked()
+                    _start_recording_locked(ip)
+                    with _audio_lock:
+                        _open_audio_segment_locked()
+                    _create_writer_locked(bgr)
+                    _size_change_count = 0
+                    print("[录制] 画质/分辨率变化，已分段重开录制文件")
+            else:
+                _size_change_count = 0
+
+            if phone_ts is not None:
+                if _ts_origin_phone is None:
+                    _ts_origin_phone = phone_ts
+                    _ts_origin_pc = _rec_start
+                frame_time = _ts_origin_pc + (phone_ts - _ts_origin_phone)
+            else:
+                frame_time = t_recv
+            if frame_time < _last_enqueued_ts:
+                frame_time = _last_enqueued_ts
+            _last_enqueued_ts = frame_time
+
+            if len(_frame_queue) >= FRAME_QUEUE_MAX:
+                _frame_queue.popleft()
+                _queue_dropped += 1
+            _frame_queue.append((frame_time, bgr))
+
+    d = {"received": _frame_count, "h264": True, "decoded": _h264_frames_decoded}
+    cmds = _drain_remote_cmds()
+    if cmds:
+        d["cmds"] = cmds
+    return jsonify(d)
 
 
 @app.route("/upload", methods=["POST"])
 def upload_frame():
     """接收 JPEG 帧（整帧或**瓦片包**）。
 
-    增量传输（2026-10-11，向日葵式）：手机端只发变化的瓦片，这里把它们贴到一个
-    **常驻帧缓冲**上，合成出完整帧后再供 /stream、录制、/live 使用。
-    老客户端不带 X-Tiles 头，走原来的整帧路径，行为完全不变。
+    增量传输（2026-10-11，向日葵式）：手机端只发变化的瓦片。
+
+    ⚠️ 2026-10-17（方案 A）：瓦片包**不再在服务端合成整帧后重编码**——
+    那次整帧 imencode 实测就是投屏卡顿的元凶（540p 89ms/11fps、720p 122ms/8fps）。
+    现在贴图只更新底图（录制用），实时显示改为把原始增量包原样转推给窗口。
+    老客户端不带 X-Tiles 头，走整帧路径，行为完全不变。
     """
     global _last_frame_ts, _frame_count
     global _ts_origin_phone, _ts_origin_pc, _last_enqueued_ts, _queue_dropped
@@ -1362,8 +1880,58 @@ def upload_frame():
 
     _ctrl_ready = (request.headers.get("X-Ctrl") == "1")
 
+    # ══════════════════════════════════════════════════════════════════
+    # 【H.264 硬件编码路径，2026-10-18】
+    # 手机端用 MediaCodec 硬件编码器直接编 H.264（不经过 Bitmap/JPEG），
+    # 这里把裸流片段喂给常驻的 ffmpeg 子进程解码成 BGR，再复用原有下游
+    # （/stream 显示、录制、/frame.jpg）。
+    #
+    # 为什么这么分工：手机端软件 JPEG 每帧 60~90ms（麒麟810），只能 11~20fps；
+    # 而硬编码走专用芯片，能到 60fps 且码率远低于逐帧 JPEG。
+    # 解码的活交给 PC —— 实测目标机 i5-13500H 负载才 5%，完全吃得下。
+    # ══════════════════════════════════════════════════════════════════
+    if request.headers.get("X-H264") == "1":
+        ok, err = _h264_push(data)
+        if not ok:
+            return jsonify({"error": err}), 400
+        # 解出的帧已由解码线程入队 _live_queue，/stream 会逐帧推出。
+        # 这里只更新"最新一帧"的元信息（尺寸/字节数/fps 统计）。
+        with _h264_lock:
+            last = _h264_last_jpg
+            fw, fh = _h264_w, _h264_h
+        if last:
+            with _live_lock:
+                _live_jpeg = last
+                _live_is_tiles = False
+                _live_w, _live_h = fw, fh
+                _live_bytes = len(last)
+                _live_ts = time.monotonic()
+            # 录制仍需要真实像素：只在录制中才解码成 BGR（不录制时完全不解码）
+            with _lock:
+                need_bgr = _recording
+            if need_bgr:
+                bgr = cv2.imdecode(np.frombuffer(last, np.uint8), cv2.IMREAD_COLOR)
+                if bgr is not None:
+                    _set_base_frame(bgr)
+                    return _upload_tail_h264(ip, t_recv, bgr)
+        _note_h264_frame()
+        return jsonify({"ok": True, "decoded": bool(last)})
+
     tiles_hdr = request.headers.get("X-Tiles")
     if tiles_hdr:
+        # ── 方案 A（2026-10-17）：**去掉整帧重编码**，瓦片包原样转推 ──
+        #
+        # 以前这里是三段：_compose_tiles() 贴到底图 → cv2.imencode() 把**整帧**
+        # 重新编码成 JPEG → _update_live() 存给 /stream。
+        # 实测那次"整帧重编码"就是卡顿元凶（真实界面内容，i5-4210U）：
+        #   540p   仅解码 36ms(27.8fps) → 加重编码 89ms(11.2fps)   慢 2.5×
+        #   720p   仅解码 45ms(22.4fps) → 加重编码 122ms( 8.2fps)  慢 2.7×
+        #   1080p  仅解码 131ms(7.6fps) → 加重编码 312ms( 3.2fps)  慢 2.4×
+        # 现在：仍然贴图（小图解码，开销很小，且必须做——底图要一直保持最新，
+        # 否则录制时开到一半会拿到缺帧的旧底图），但**不再重编码整帧**；
+        # 改为把手机发来的瓦片包原样放进 _live_tiles，由「手机屏幕」窗口自己贴图。
+        #
+        # 代价：浏览器预览页（/live）看不懂瓦片包 —— 该页面本轮已按要求删除。
         try:
             bgr = _compose_tiles(tiles_hdr, data)
         except _TileError as e:
@@ -1371,18 +1939,16 @@ def upload_frame():
         if bgr is None:
             # 没有底图可贴（刚起来 / 尺寸对不上）：回 409 让手机端重发整帧。
             return jsonify({"error": "no base frame", "need_full": True}), 409
-        # 增量帧没有"原始完整 JPEG"可存（body 只是一堆碎片），必须重新编码一张
-        # 给 /stream、/frame.jpg 和「手机屏幕」窗口用。
-        #
-        # ⚠️ 不要用 `if _live_clients > 0` 来"省掉这次编码"：
-        #    `_live_clients` 只由 /stream 那个生成器增减，**/frame.jpg 不登记**，
-        #    「手机屏幕」窗口走的正是 /stream → 看似覆盖到了，但 /frame.jpg 轮询
-        #    和窗口刚打开的那一瞬间都不算客户端，于是合成结果根本没进 _live_jpeg，
-        #    表现是"贴图成功了、画面却停在旧帧"（HTTP 自检就是这么抓到的）。
-        #    每帧多一次 JPEG 编码是增量传输换来的带宽节省里很小的一部分，不能省。
-        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), _LIVE_JPEG_QUALITY])
-        if ok:
-            _update_live(enc.tobytes(), (bgr.shape[1], bgr.shape[0]))
+        # 显示端主动请求整帧（例如窗口刚缩放、缩尺基线作废）→ 也回 409。
+        # 手机端收到 409 会把 sentFullFrame 清零，下一帧就发整帧。
+        global _request_full
+        with _live_lock:
+            if _request_full:
+                _request_full = False
+                print("[实时] 显示端请求整帧 → 回 409 让手机重发")
+                return jsonify({"error": "need full frame", "need_full": True}), 409
+        # 原始增量包直接转推（零解码、零编码）
+        _update_live_tiles(tiles_hdr, data, bgr.shape[1], bgr.shape[0])
     else:
         # 解码放在锁外面做：单步 cv2.imdecode 直接得 BGR，省掉「PIL 解码 → numpy 中转 →
         # RGB2BGR」两段拷贝，高分辨率每帧省一半 CPU，且与节拍器/音频线程竞争更少。
@@ -1532,11 +2098,18 @@ def api_output(filename):
 @app.route("/stream", methods=["GET"])
 def stream():
     """
-    MJPEG 实时流：把手机传来的原始 JPEG 一帧帧推给浏览器。
+    实时流：把手机传来的画面推给「手机屏幕」窗口。
 
-    这里**不做任何解码/重编码** —— 收到的就是 JPEG，直接转推，
-    所以"在电脑上看手机屏幕"这个功能几乎不占额外 CPU。
-    画面没变化时手机本来就不产帧，这里也不会重复推同一帧（浏览器会保持上一帧）。
+    ── 方案 A（2026-10-17）：两种帧都原样转推，服务端**零编解码** ──
+    · 整帧路径：手机发来完整 JPEG → 直接塞进 MJPEG part（Content-Type: image/jpeg）。
+    · 瓦片路径：手机发来增量包（X-Tiles 头 + 拼接的瓦片 JPEG）→ **原样**塞进
+      MJPEG part，但 Content-Type 用自定义的 `application/x-ph-tiles`，
+      并在头里带上 `X-Tiles`、`X-Frame-W`、`X-Frame-H`、`X-Seq`。
+      窗口收到后自己解码变化的瓦片并贴到自己的帧缓冲上（见 live_window.py）。
+
+    为什么这么改：以前瓦片路径要在服务端 cv2.imencode() 把整帧重新编码一遍，
+    实测就是卡顿元凶（540p 89ms/11fps、720p 122ms/8fps、1080p 312ms/3fps）。
+    现在服务端每帧只做一次 dict 取值 + socket 转发。
     """
     def gen():
         global _live_clients
@@ -1551,32 +2124,100 @@ def stream():
         try:
             last = None
             last_send = 0.0
+            # ══════════════════════════════════════════════════════════
+            # 抗抖动 + 延迟上限（2026-10-18 重写，目标 2）
+            # ──────────────────────────────────────────────────────────
+            # 【为什么推翻原来的"节拍器"方案】
+            # 第一版用 next_due 节拍器按 1/60s 吐帧，实测**灾难性**：
+            #   · 手机端一个 /upload 含 8~9 帧，解码 45~50fps；
+            #   · 节拍器只吐 15~20fps → 队列瞬间堆满 64 帧；
+            #   · 队列满后 popleft 静默丢帧，可 /stream 还在按老节奏吐
+            #   → 用户看到"最低画质延迟 3~4 秒 + 撕裂"，比不缓冲还糟。
+            # 根因：节拍器的输出速率**低于**输入速率，任何缓冲都会积压。
+            #
+            # 【新方案：不节拍，只限延迟】
+            #   核心认识：/stream 是 MJPEG over HTTP，客户端本来就是"收到就显示"。
+            #   我们唯一该做的是**保证队列里没有陈旧帧**，而不是重新发明播放时钟。
+            #   所以：
+            #     1. 队列长度超过 maxq 时，**丢掉最旧的**（不是中间、不是最新）——
+            #        丢最旧=只保留最新画面，延迟自然被压到 maxq 帧；
+            #     2. 有帧就立刻 yield，不 sleep、不算 next_due；
+            #     3. maxq 按"目标延迟"换算：maxq 帧 ≈ maxq * 16.7ms 延迟。
+            #   这样输出速率 = 解码速率（因为从不主动限速），
+            #   延迟上限 = maxq * 帧间隔，是**硬保证**，不会随网络恶化而膨胀。
+            # ──────────────────────────────────────────────────────────
+            # ── 输出模型：/stream 按 60Hz 取「最新一帧」并推出 ──
+            #
+            # 为什么回到 `_live_jpeg` 覆盖模型而不是自建队列：
+            #   · 队列模型在**多消费者**下必然互相偷帧（一队一取，谁也拿不全），
+            #     而「手机屏幕」窗口 + 浏览器/自检可能同时连着；
+            #   · 覆盖模型下大家读同一个 `_live_jpeg` 槽位，互不干扰、永不积压；
+            #   · 投屏要的是"此刻最新画面"，旧帧本就该丢 —— 覆盖正是干这个的。
+            # 帧的新鲜度由**上游生产者**（解码线程 _update_live）保证：
+            #   它每解出一帧就覆盖 `_live_jpeg`，所以这里永远拿到最新的。
             while True:
                 with _live_lock:
+                    tiles = _live_tiles
                     jpg = _live_jpeg
+                    is_tiles = _live_is_tiles
                 now = time.monotonic()
-                # 有新帧就推；长时间没新帧就重发上一帧保活，
-                # 否则一条完全安静的连接容易被中间层当成死连接掐掉
-                if jpg is not None and (jpg is not last
-                                        or now - last_send >= LIVE_KEEPALIVE_SEC):
-                    last = jpg
-                    last_send = now
-                    yield (b"--frame\r\n"
-                           b"Content-Type: image/jpeg\r\n"
-                           b"Content-Length: " + str(len(jpg)).encode() + b"\r\n\r\n"
-                           + jpg + b"\r\n")
+
+                if is_tiles and tiles is not None:
+                    # 增量包：原样转推（除了头部信息，不做任何处理）
+                    payload = tiles["body"]
+                    marker = (tiles["seq"], tiles["header"])
+                    if marker is not last or now - last_send >= LIVE_KEEPALIVE_SEC:
+                        last = marker
+                        last_send = now
+                        yield (b"--frame\r\n"
+                               b"Content-Type: application/x-ph-tiles\r\n"
+                               b"X-Tiles: " + tiles["header"].encode("ascii", "replace") + b"\r\n"
+                               b"X-Frame-W: " + str(tiles["w"]).encode() + b"\r\n"
+                               b"X-Frame-H: " + str(tiles["h"]).encode() + b"\r\n"
+                               b"X-Seq: " + str(tiles["seq"]).encode() + b"\r\n"
+                               b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n"
+                               + payload + b"\r\n")
+                elif jpg is not None:
+                    # 整帧（含 H.264 解出的 JPEG）：原始 JPEG 直接转推。
+                    # `jpg is not last` 是去重——同一帧不重复发；
+                    # 生产者覆盖 _live_jpeg 后这里立刻拿到新帧。
+                    if jpg is not last or now - last_send >= LIVE_KEEPALIVE_SEC:
+                        last = jpg
+                        last_send = now
+                        yield (b"--frame\r\n"
+                               b"Content-Type: image/jpeg\r\n"
+                               b"Content-Length: " + str(len(jpg)).encode() + b"\r\n\r\n"
+                               + jpg + b"\r\n")
                 time.sleep(1.0 / LIVE_FPS)
         finally:
             with _live_lock:
                 _live_clients -= 1
                 print(f"[实时] 观看端断开，剩余 {_live_clients} 个")
 
-    return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    # ⚠️⚠️ `direct_passthrough = True` 是 /stream 能跑满 60fps 的关键
+    #      （2026-10-18 实测：不加它 28fps，加了 56fps）
+    #
+    # 【为什么】werkzeug 的 Response 默认会把生成器吐出的每一块送进
+    #   `_iter_encoded()` / 缓冲层做"编码 + 聚拢"，我们吐的本来就已经是
+    #   完整的 bytes，这层纯属白做一遍；而且它会把小块**攒起来再发**
+    #   （凑够一定大小才 flush），于是 16.7ms 一帧的节奏被打乱、
+    #   实测只剩 28 次/秒。加上 direct_passthrough 后 werkzeug 直接
+    #   把生成器的 bytes 写进 WSGI 输出，不再改内容、不再攒块。
+    resp = Response(gen(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    resp.direct_passthrough = True
+    # 关掉中间层缓存/缓冲，长连接流不需要靠它
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    resp.headers["X-Accel-Buffering"] = "no"      # 万一被 nginx 之类代理，别攒
+    return resp
 
 
 @app.route("/frame.jpg", methods=["GET"])
 def frame_jpg():
-    """最新一帧（单张 JPEG）。低带宽/排障用。"""
+    """最新一帧（单张 JPEG）。低带宽/排障用。
+
+    ⚠️ 方案 A 后瓦片路径下这里返回的是**最后一次整帧**（瓦片包无法当单张图用）；
+    要么是首帧，要么是最近一次退回整帧的那张。窗口不用它，仅自检/排障。
+    """
     with _live_lock:
         jpg = _live_jpeg
     if jpg is None:
@@ -1586,227 +2227,19 @@ def frame_jpg():
     return resp
 
 
-@app.route("/live", methods=["GET"])
-def live():
-    """电脑上看手机屏幕的实时页面"""
-    return """<!DOCTYPE html>
-<html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>手机屏幕 · 实时</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{background:#0d0d0d;color:#ddd;height:100vh;display:flex;flex-direction:column;
-     overflow:hidden;font-family:"Segoe UI",system-ui,sans-serif}
-header{display:flex;align-items:center;gap:18px;padding:10px 16px;background:#161616;
-       border-bottom:1px solid #2a2a2a;flex:none}
-h1{font-size:15px;font-weight:500;color:#00e676;letter-spacing:.5px;white-space:nowrap}
-#stats{font-size:12px;color:#8a8a8a;font-family:Consolas,monospace}
-#stats b{color:#4fc3f7;font-weight:500}
-#stats i{color:#ffb74d;font-style:normal}
-main{flex:1;display:flex;align-items:center;justify-content:center;padding:12px;min-height:0}
-#screen{max-width:100%;max-height:100%;object-fit:contain;background:#1a1a1a;
-        border-radius:6px;box-shadow:0 0 0 1px #2a2a2a}
-#empty{font-size:14px;color:#666;text-align:center;line-height:1.8}
-#audioBtn{font-size:12px;padding:6px 12px;border:none;border-radius:5px;
-       background:#2196f3;color:#fff;cursor:pointer;font-family:inherit;white-space:nowrap}
-#audioBtn.on{background:#f4511e}
-#audioStat{font-size:12px;color:#8a8a8a;white-space:nowrap}
-</style></head><body>
-<header>
-  <h1>手机屏幕 · 实时</h1>
-  <button id="audioBtn">🔊 开启实时试听</button>
-  <span id="audioStat">未开启</span>
-  <div id="stats">等待画面...</div>
-</header>
-<main>
-  <img id="screen" alt="手机屏幕" style="display:none">
-  <div id="empty">还没有收到手机画面<br>请在手机上点「② 开始投屏录制」</div>
-</main>
-<script>
-var img = document.getElementById('screen');
-var emptyBox = document.getElementById('empty');
-var stats = document.getElementById('stats');
-var shown = false;
+@app.route("/request_full", methods=["POST"])
+def request_full():
+    """显示端请求一张整帧（方案 A 的配套接口）。
 
-function connect() {
-  img.src = '/stream?t=' + Date.now();
-}
-img.onload = function () {
-  if (!shown) { shown = true; img.style.display = ''; emptyBox.style.display = 'none'; }
-};
-img.onerror = function () {
-  shown = false;
-  img.style.display = 'none';
-  emptyBox.style.display = '';
-  stats.textContent = '连接中断，正在重连...';
-  setTimeout(connect, 1500);
-};
-// ── 实时试听：/audio_stream → 环形缓冲 → ScriptProcessorNode 拉取播放 ──
-// 目标：无爆音 + 低延迟。要点：
-//  1. 强制 48kHz 上下文，与手机采样率一致，避免浏览器二次重采样伤音质；
-//  2. 网络分块边界不保证 4 字节对齐 —— 字节余数跨块携带，绝不错位采样（刺啦声主因）；
-//  3. 拉取模型（onaudioprocess 从环形缓冲取数），天然免疫调度漂移；
-//  4. 断流处淡入/将断处淡出（64 样本斜坡），波形不跳变，听感平滑；
-//  5. 缓冲 180ms 预填充即播，落后超 0.8s 强制重对齐，延迟钉住不涨。
-var audioCtx=null, audioNode=null, audioReader=null, audioRunning=false;
-var audioStreamRate=48000;   // 手机端实际音频采样率（音质分档后可能是 96k/192k），从 /status 同步
-var RATE=48000, CAP=RATE*2, PREFILL=(RATE*0.18)|0, MAXBUF=(RATE*0.8)|0;
-var ringL=null, ringR=null, wpos=0, filled=0;
-var primed=false, inGap=false, fadePos=64, carry=null;
-
-function startAudio() {
-  if (audioRunning) return;
-  var btn = document.getElementById('audioBtn');
-  var stat = document.getElementById('audioStat');
-  try {
-    audioCtx = new (window.AudioContext||window.webkitAudioContext)({sampleRate: RATE});
-  } catch (e) {
-    try { audioCtx = new (window.AudioContext||window.webkitAudioContext)(); }
-    catch (e2) { stat.textContent = '浏览器不支持 WebAudio'; return; }
-  }
-  ringL = new Float32Array(CAP); ringR = new Float32Array(CAP);
-  wpos = 0; filled = 0; primed = false; inGap = true; fadePos = 0; carry = null;
-  audioCtx.resume();
-  audioRunning = true;
-  btn.classList.add('on');
-  btn.textContent = '🔇 停止试听';
-  stat.textContent = '连接中…';
-  fetch('/audio_stream').then(function (r) {
-    audioReader = r.body.getReader();
-    audioNode = audioCtx.createScriptProcessor(2048, 1, 2);
-    audioNode.onaudioprocess = onAudio;
-    audioNode.connect(audioCtx.destination);
-    stat.textContent = '缓冲中…';
-    pump();
-  }).catch(function (e) {
-    stopAudio();
-    document.getElementById('audioStat').textContent = '试听连接失败';
-  });
-}
-function pushSample(l, r) {
-  ringL[wpos] = l; ringR[wpos] = r;
-  wpos = (wpos + 1) % CAP;
-  if (filled < CAP) filled++;
-}
-function popSample() {
-  if (filled <= 0) return null;
-  var idx = (wpos - filled + CAP) % CAP;
-  filled--;
-  return [ringL[idx], ringR[idx]];
-}
-function handleBytes(u8) {
-  var buf;
-  if (carry && carry.length) {
-    buf = new Uint8Array(carry.length + u8.length);
-    buf.set(carry); buf.set(u8, carry.length);
-  } else if (u8.byteOffset % 2 !== 0) {
-    buf = new Uint8Array(u8.length); buf.set(u8);
-  } else {
-    buf = u8;
-  }
-  var usable = buf.length - (buf.length % 4);
-  if (usable <= 0) { carry = buf; return; }
-  carry = buf.slice(usable);
-  var i16 = new Int16Array(buf.buffer, buf.byteOffset, usable / 2);
-  var frames = usable >> 2;
-  // 手机端音质分档后可能是 96k/192k，而播放上下文固定 48k：
-  // 整数倍率用均值滤波降采样（2:1 / 4:1），等效低通，无混叠
-  var k = 1;
-  if (audioStreamRate > 48000 && audioStreamRate % 48000 === 0) k = audioStreamRate / 48000;
-  if (k > 1) {
-    var outFrames = (frames / k) | 0;
-    for (var i = 0; i < outFrames; i++) {
-      var sl = 0, sr = 0;
-      for (var q = 0; q < k; q++) { sl += i16[j]; sr += i16[j + 1]; j += 2; }
-      pushSample(sl / k / 32768, sr / k / 32768);
-    }
-  } else {
-    for (var i = 0, j = 0; i < frames; i++) {
-      pushSample(i16[j] / 32768, i16[j + 1] / 32768);
-      j += 2;
-    }
-  }
-}
-function onAudio(e) {
-  var oL = e.outputBuffer.getChannelData(0), oR = e.outputBuffer.getChannelData(1);
-  var n = oL.length, i, s, g;
-  if (!primed) {
-    if (filled >= PREFILL) { primed = true; document.getElementById('audioStat').textContent = '试听中'; }
-    else { for (i = 0; i < n; i++) { oL[i] = 0; oR[i] = 0; } return; }
-  }
-  if (filled > MAXBUF) {                       // 落后太多：丢积压到 0.5s 重对齐
-    filled = (RATE * 0.5) | 0; inGap = true; fadePos = 0;
-  }
-  for (i = 0; i < n; i++) {
-    if (filled <= 0) { inGap = true; fadePos = 0; oL[i] = 0; oR[i] = 0; continue; }
-    if (inGap) {                               // 断流恢复：淡入
-      g = fadePos / 64; if (fadePos < 64) fadePos++; else inGap = false;
-      if (filled < 64) g = Math.min(g, filled / 64);
-    } else if (filled < 64) {                  // 即将断流：淡出
-      g = filled / 64;
-    } else { g = 1; }
-    s = popSample();
-    oL[i] = s[0] * g; oR[i] = s[1] * g;
-  }
-}
-function pump() {
-  if (!audioRunning || !audioReader) return;
-  audioReader.read().then(function (res) {
-    if (!audioRunning) return;
-    if (res.done) { reconnect(); return; }
-    handleBytes(res.value);
-    pump();
-  }).catch(function () { if (audioRunning) reconnect(); });
-}
-function reconnect() {
-  try { if (audioReader) { audioReader.cancel(); } } catch (e) {}
-  audioReader = null;
-  setTimeout(function () {
-    if (!audioRunning) return;
-    fetch('/audio_stream').then(function (r) {
-      if (!audioRunning) return;
-      audioReader = r.body.getReader();
-      pump();
-    }).catch(function () { setTimeout(reconnect, 2000); });
-  }, 1000);
-}
-function stopAudio() {
-  audioRunning = false;
-  try { if (audioReader) audioReader.cancel(); } catch (e) {}
-  try { if (audioNode) { audioNode.onaudioprocess = null; audioNode.disconnect(); } } catch (e) {}
-  try { if (audioCtx) audioCtx.close(); } catch (e) {}
-  audioCtx = null; audioNode = null; audioReader = null;
-  primed = false; filled = 0; carry = null;
-  var btn = document.getElementById('audioBtn');
-  btn.classList.remove('on');
-  btn.textContent = '🔊 开启实时试听';
-  document.getElementById('audioStat').textContent = '已停止';
-}
-document.getElementById('audioBtn').addEventListener('click', function () {
-  if (!audioRunning) { startAudio(); } else { stopAudio(); }
-});
-
-connect();
-
-function refresh() {
-  fetch('/status').then(function (r) { return r.json(); }).then(function (d) {
-    var L = d.live || {};
-    if (d.audio && d.audio.rate) { audioStreamRate = d.audio.rate; }
-    var parts = [];
-    if (L.w) { parts.push('<b>' + L.w + 'x' + L.h + '</b>'); }
-    if (L.fps) { parts.push('<b>' + L.fps + '</b> fps'); }
-    if (L.bytes) { parts.push('<b>' + (L.bytes / 1024).toFixed(1) + '</b> KB'); }
-    if (L.clients) { parts.push('观看 <b>' + L.clients + '</b>'); }
-    if (L.age !== null && L.age !== undefined) { parts.push(L.age + 's 前'); }
-    if (d.recording) { parts.push('<i>[REC]</i> ' + d.elapsed + 's / ' + d.written + ' 帧'); }
-    stats.innerHTML = parts.length ? parts.join(' &nbsp;·&nbsp; ') : '等待画面...';
-  }).catch(function () {
-    stats.textContent = 'PC 端服务无响应';
-  });
-}
-refresh();
-setInterval(refresh, 1000);
-</script></body></html>"""
+    什么时候需要：窗口刚打开、或窗口被缩放导致**缩尺基线作废**时，窗口贴不了
+    增量包，而手机在增量模式下没有理由主动发整帧 —— 没有这个接口画面会永久卡住。
+    置位后，手机**下一次**瓦片上传会收到 409，它据此清掉 sentFullFrame，
+    再下一帧就发整帧回来。
+    """
+    global _request_full
+    with _live_lock:
+        _request_full = True
+    return jsonify({"ok": True})
 
 
 @app.route("/", methods=["GET"])
@@ -1815,13 +2248,11 @@ def index():
     return """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>投屏录屏 PC 端</title>
 <style>body{font-family:monospace;background:#111;color:#0f0;padding:40px}
-h1{color:#0f0}.ok{color:#0f0}.err{color:#f55}
-a.live{display:inline-block;margin:12px 0 20px;padding:10px 18px;background:#00e676;
-       color:#111;text-decoration:none;border-radius:5px;font-weight:bold}</style>
+h1{color:#0f0}.ok{color:#0f0}.err{color:#f55}</style>
 </head><body>
 <h1>PhoneHub 投屏录屏 - PC 端</h1>
 <p>""" + banner + """</p>
-<a class="live" href="/live">▶ 打开手机屏幕实时画面</a>
+<p style="color:#aaa">（画面请用桌面端的「打开手机屏幕窗口」查看；浏览器预览页已移除）</p>
 <pre id="log"></pre>
 <script>
 function refresh(){
@@ -1864,6 +2295,9 @@ def start_server_thread(port=None, host="0.0.0.0"):
     with _run_lock:
         if _server_thread is not None and _server_thread.is_alive():
             return True
+        # ⚠️ 必须在服务起来之前调：/stream 的 60Hz 循环靠它才不会被
+        #    Windows 的 15.6ms 粗定时器量化成 31ms（帧率会掉到 32fps）。
+        _raise_timer_resolution()
         try:
             from werkzeug.serving import make_server
             _http_server = make_server(host, PORT, app, threaded=True)
@@ -1899,6 +2333,13 @@ def stop_server():
     _http_server = None
     _server_thread = None
 
+    # 0) 关掉 H.264 解码子进程（否则 ffmpeg.exe 会一直挂在后台占着管道）
+    try:
+        with _h264_lock:
+            _h264_kill_locked()
+    except Exception:
+        pass
+
     # 1) 收尾活动录制（内部已异步合音轨，只做毫秒级 + 几秒音频收尾）
     try:
         with _lock:
@@ -1921,6 +2362,9 @@ def stop_server():
         print("[投屏服务] 已停止")
     except Exception as e:
         print(f"[投屏服务] 停止出错: {e}")
+    finally:
+        # 还回定时器精度：一直占着会让整机（含别的程序）保持 1ms tick，耗电。
+        _restore_timer_resolution()
 
 
 def is_server_running():

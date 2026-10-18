@@ -169,6 +169,26 @@
                 android:textSize="11sp"
                 android:layout_marginTop="4dp" />
 
+            <!-- 投屏调试信息开关（2026-10-17）。
+                 ⚠️ 同上面那个开关：必须用 MaterialSwitch，老式 <Switch> 拿不到 M3 造型。
+                 默认**关闭** —— 那行长统计只用于排查卡顿，平时会把投屏页占得很乱。 -->
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/zWMirrorDebug"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="显示投屏调试信息"
+                android:textColor="?attr/colorOnSurface"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="在投屏页显示采集/送达帧率、编解码耗时、瓦片统计等排查信息（默认关闭）。"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="11sp"
+                android:layout_marginTop="4dp" />
+
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

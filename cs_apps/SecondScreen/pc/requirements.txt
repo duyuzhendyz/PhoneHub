@@ -1,0 +1,6 @@
+# PhoneHub 副屏测试 · 电脑端依赖
+# 本机 F:\Program Files\python38\python.exe 已装好以下全部依赖，无需重复安装。
+flask>=2.2
+Pillow>=9.0
+mss>=6.1
+# numpy / opencv 目前非必需（抓屏与编码用 mss + Pillow 即可），保留以备扩展

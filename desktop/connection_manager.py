@@ -32,6 +32,21 @@ except Exception:
     except Exception:
         _cover_base64 = None
 
+# 工程内自带的 adb（desktop/adb/adb.exe）——不再依赖系统 PATH。
+# 这里只取一个字符串路径：本文件里所有 adb 调用点都拼在列表里用，
+# 换成绝对路径后，「电脑上没装 adb / PATH 没配」就不再影响连接。
+try:
+    from toolpaths import ADB as _ADB_PATH
+except Exception:
+    try:
+        from desktop.toolpaths import ADB as _ADB_PATH
+    except Exception:
+        _ADB_PATH = None
+
+# toolpaths 找不到（也极少见，除非 desktop/adb 被删）时才退回裸 'adb'：
+# 至少保留老行为，不会因为文件缺失让整个连接模块直接崩。
+_ADB = _ADB_PATH or 'adb'
+
 
 # ADB 命令的默认超时（秒）。`adb_command` 用它做默认值，
 # `adb_pull` 显式传 0 表示不限时 —— 2026-10-07 之前 pull 也用 15s，
@@ -1562,7 +1577,7 @@ class ConnectionManager(QObject):
     def _check_adb(self):
         """检测ADB设备并设置端口转发"""
         try:
-            result = subprocess.run(['adb', 'devices'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=3)
+            result = subprocess.run([_ADB, 'devices'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=3)
             lines = result.stdout.strip().split('\n')
             for line in lines[1:]:
                 if 'device' in line and 'unauthorized' not in line:
@@ -1582,27 +1597,27 @@ class ConnectionManager(QObject):
         try:
             # adb reverse：手机通过 127.0.0.1:58627 访问电脑 Flask 服务
             subprocess.run(
-                ['adb', '-s', device_id, 'reverse', 'tcp:58627', 'tcp:58627'],
+                [_ADB, '-s', device_id, 'reverse', 'tcp:58627', 'tcp:58627'],
                 capture_output=True, timeout=2
             )
             # 电脑声音网页服务（4598 网页 / 4599 音频 WS）：ADB 通道下手机 WebView 经 127.0.0.1 访问
             subprocess.run(
-                ['adb', '-s', device_id, 'reverse', 'tcp:4598', 'tcp:4598'],
+                [_ADB, '-s', device_id, 'reverse', 'tcp:4598', 'tcp:4598'],
                 capture_output=True, timeout=2
             )
             subprocess.run(
-                ['adb', '-s', device_id, 'reverse', 'tcp:4599', 'tcp:4599'],
+                [_ADB, '-s', device_id, 'reverse', 'tcp:4599', 'tcp:4599'],
                 capture_output=True, timeout=2
             )
             # adb forward：电脑通过 127.0.0.1:58628 向手机发消息（如果手机有HTTP服务）
             subprocess.run(
-                ['adb', '-s', device_id, 'forward', 'tcp:58628', 'tcp:58627'],
+                [_ADB, '-s', device_id, 'forward', 'tcp:58628', 'tcp:58627'],
                 capture_output=True, timeout=2
             )
             # ADB 连接成功后，自动开启无线ADB模式（adb tcpip 5555）
             # 让后续投屏和声音可以走WiFi ADB，USB插拔无感切换
             subprocess.run(
-                ['adb', '-s', device_id, 'tcpip', '5555'],
+                [_ADB, '-s', device_id, 'tcpip', '5555'],
                 capture_output=True, timeout=10
             )
         except Exception:
@@ -2239,7 +2254,7 @@ class ConnectionManager(QObject):
         if self.adb_device_id:
             try:
                 subprocess.run(
-                    ['adb', '-s', self.adb_device_id, 'tcpip', '5555'],
+                    [_ADB, '-s', self.adb_device_id, 'tcpip', '5555'],
                     capture_output=True, timeout=10
                 )
             except Exception:
@@ -2260,8 +2275,8 @@ class ConnectionManager(QObject):
             # adb shell 会把剩余参数拼成 shell 命令串，必须对每个参数做 shell 转义，
             # 否则文件名中的空格/`;`/`$()` 会造成远端命令注入
             if args and args[0] == 'shell' and len(args) > 1:
-                return ['adb', '-s', self.adb_device_id, 'shell'] + [shlex.quote(str(a)) for a in args[1:]]
-            return ['adb', '-s', self.adb_device_id] + list(args)
+                return [_ADB, '-s', self.adb_device_id, 'shell'] + [shlex.quote(str(a)) for a in args[1:]]
+            return [_ADB, '-s', self.adb_device_id] + list(args)
         def run_cmd():
             try:
                 cmd = build_cmd()
@@ -3431,7 +3446,7 @@ class ConnectionManager(QObject):
         # 清理 ADB 端口转发
         if self.adb_device_id:
             try:
-                subprocess.run(['adb', '-s', self.adb_device_id, 'forward', '--remove', 'tcp:58628'], capture_output=True, timeout=2)
-                subprocess.run(['adb', '-s', self.adb_device_id, 'reverse', '--remove', 'tcp:58627'], capture_output=True, timeout=2)
+                subprocess.run([_ADB, '-s', self.adb_device_id, 'forward', '--remove', 'tcp:58628'], capture_output=True, timeout=2)
+                subprocess.run([_ADB, '-s', self.adb_device_id, 'reverse', '--remove', 'tcp:58627'], capture_output=True, timeout=2)
             except Exception:
                 pass

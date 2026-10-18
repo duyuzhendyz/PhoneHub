@@ -1,0 +1,8 @@
+# PhoneHub 真副屏 · 电脑端依赖
+# 本机 F:\Program Files\python38\python.exe 已装好以下全部依赖，无需重复安装。
+flask>=2.2
+requests>=2.28
+Pillow>=9.0
+mss>=6.1
+psutil>=5.9  # 仅 _phone_e2e.py 用于回收测试服务器启动的 ffmpeg 子进程
+# 抓屏默认走 ffmpeg（见 README），opencv 只用于 mss 兜底路径

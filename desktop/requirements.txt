@@ -26,6 +26,16 @@
 # · ffmpeg 不是 pip 包：录制收尾转 mp3 / 合成 mp4 要用。
 #   最省事的做法是拷成 desktop/ffmpeg/bin/ffmpeg.exe（随工程走，不用配 PATH）。
 # · desktop/settings.json 里的 secret_token 两端必须一致（默认 541881452418845）。
+#
+# ── 关于"外置软件"（2026-10-10 起）─────────────────────────────────────
+# 桌面端以前依赖三个**外部**程序：系统 Python、adb、ffmpeg。现在它们都
+# 已随工程走，代码统一通过 desktop/toolpaths.py 取路径，不再读 PATH/环境变量：
+#   · adb     → desktop/adb/adb.exe（+ AdbWinApi.dll / AdbWinUsbApi.dll）
+#   · ffmpeg  → desktop/ffmpeg/bin/ffmpeg.exe（+ 一组 av*/sw* DLL）
+#   · Python  → desktop/python/python.exe（便携解释器 + 本文件列的全部依赖）
+#     └ 重建说明与依赖清单见 desktop/python_requirements.txt（该目录不入库）
+# Windows 自带组件（shutdown/taskkill/rundll32/explorer/osk）不复制，属操作系统。
+# cloudflared 不由代码拉起，仅由用户在设置页自填地址，故不纳入。
 
 PyQt5==5.15.11
 PyQtWebEngine==5.15.7

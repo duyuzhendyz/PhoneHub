@@ -10,6 +10,24 @@ android-sdk/
 gradle-dist/
 jadx-*.zip
 
+# 随工程走的外置工具（adb / ffmpeg 二进制，合计约 205 MB）
+# 说明：程序本体已复制到 desktop/ 下（desktop/adb/、desktop/ffmpeg/），
+# 代码通过 desktop/toolpaths.py 引用，不再依赖系统 PATH / 环境变量。
+# 但它们是 .exe / .dll 二进制，体积大且可重新获取，**不入库**。
+desktop/adb/
+desktop/ffmpeg/
+
+# 随工程走的 Python 运行时（便携解释器 + 依赖包，约 595 MB）
+# 说明：这是"电脑上没装 Python 也能跑"的关键 —— desktop/python/python.exe
+# 由 start_desktop.bat 与 desktop/toolpaths.py 使用，代码不再依赖系统 Python。
+# 同样是不入库的二进制/第三方包（体积大、可重新获取）。
+desktop/python/
+# 依赖清单在 desktop/python_requirements.txt（不在被忽略的目录里，正常入库）
+
+# 界面小图运行时缓存（ui/assets.py 生成到 %TEMP%，正常不入库；
+# 但当 %TEMP% 不可写时会回落到 desktop/ 下，这里兜一层，避免误入库）
+desktop/phonehub_ui_assets/
+
 # 反编译产物（可从 APK 重新生成）
 apk_decoded/
 jadx-1.5.0/
@@ -90,6 +108,14 @@ cs_apps/**/data/
 cs_apps/**/*.bak.py
 cs_apps/**/pc.zip
 
+# VirtualDisplay 的 VDD 驱动二进制与抓屏调试图（约 6 MB）
+# 说明：driver/ 下是 nefcon 安装器 + MttVDD.dll，体积大且可从官方 release 重新获取；
+#   pc/_*.jpg 是 ddagrab/gdigrab 抓帧探针留下的调试截图（单张 2~3 MB），纯临时产物。
+#   源码（Kotlin / py / ps1 / bat / xml）仍正常入库。
+cs_apps/VirtualDisplay/driver/
+cs_apps/VirtualDisplay/pc/_*.jpg
+cs_apps/VirtualDisplay/pc/_*.png
+
 # 运行期数据库（本地生成，不入库）
 desktop/livemap/data/
 
@@ -122,3 +148,19 @@ demo_build/*.mp4
 demo_build/shots/
 demo_build/assets/
 demo_build/.edgeprofile/
+
+# Gradle / Kotlin 的本地 HOME 与缓存（沙箱或临时迁移时生成，单个就有 1~2 GB）
+# 说明：为绕开「沙箱内可执行文件写工作区外被拒」，构建时把 GRADLE_USER_HOME
+# 指到了工程内（见 HISTORY.md 2026-10-18 §9）。这些是纯缓存，绝不入库。
+.gradle-home/
+.gradle-saved/
+.kotlin-daemon/
+
+# SSH 私钥与配置（敏感信息，绝不入库）
+.ssh/
+
+# 跨会话的会话状态（.workbuddy 之外的另一份本地状态，含运行期数据）
+.memory/
+
+# 临时虚拟 HOME（让 Python/Qt 把 %USERPROFILE% 落到工程内，绕开沙箱限制）
+_vh/
