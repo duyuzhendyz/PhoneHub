@@ -41,6 +41,47 @@
         <Spinner android:id="@+id/mirMode" android:backgroundTint="?attr/colorPrimary" android:popupBackground="?attr/colorSurface" android:layout_width="0.0dip" android:layout_height="40.0dip" android:layout_weight="1.0" android:layout_marginStart="4.0dip" />
     </LinearLayout>
 
+    <!-- H.264 硬件编码 / eco 省带宽档（2026-10-18 新增）。
+         ⚠️ 必须用 com.google.android.material.materialswitch.MaterialSwitch：老式 <Switch>
+         会被 inflate 成 android.widget.Switch，读的是老式 switchStyle，拿不到 M3 的轨道
+         描边 + 滑块缩放造型（与 page_settings.xml 的 swShowInRecents / zWMirrorDebug 同一套）。
+         两个 id（zWMirrorH264 / zWMirrorEco）已按固定 ID 表流程登记进 public.xml。
+         运行时由 mainactivity.kt 的 setupMirrorSpinners() 绑定，设置页主题色刷新不影响这里。 -->
+    <LinearLayout android:orientation="vertical" android:background="@drawable/bg_card" android:padding="8.0dip" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="6.0dip">
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/zWMirrorH264"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="H.264 硬件编码"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="默认开启：硬件编码大幅降低 CPU 占用、帧率能到 60fps、码率远低于逐帧 JPEG。个别机型编码器异常（起不了投屏/花屏）时关掉，会自动回退逐帧 JPEG，不会导致投屏不可用。"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="11sp"
+            android:layout_marginTop="2.0dip" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/zWMirrorEco"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10.0dip"
+            android:text="抗抖动 · 720x1560"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="省带宽档：固定 720×1560、码率压到 800Kbps 封顶，弱网/抖动大的时候更稳（默认关闭；开启后忽略上面的清晰度）。"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="11sp"
+            android:layout_marginTop="2.0dip" />
+    </LinearLayout>
+
     <!-- 状态行里会带上"将投屏到哪个地址"，取代原来手填的 IP/端口 -->
     <TextView android:textSize="13.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirStatus" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="1.0dip" android:text="未开始" />
     <TextView android:textSize="11.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirFps" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="6.0dip" android:text="" />

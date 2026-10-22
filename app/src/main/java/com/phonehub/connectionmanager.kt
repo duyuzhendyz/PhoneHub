@@ -97,6 +97,14 @@ object ConnectionManager {
     private const val KEY_PENDING_FILE_ID = "pending_file_id"
     private const val KEY_PENDING_FILE_NAME = "pending_file_name"
     private const val KEY_PENDING_FILE_SIZE = "pending_file_size"
+    /**
+     * 「自动接收」开关（2026-10-20 用户要求，文件传输页有开关）。
+     *
+     * 语义：管**本机收文件**。开 = 电脑发来的文件直接下载，不再弹「开始下载」；
+     * 关 = 先弹通知/显示「开始下载」，用户点了才开始（默认关）。
+     * ⚠️ 电脑端也有一个同名开关，管它收手机发过去的文件 —— 两端各自独立。
+     */
+    private const val KEY_AUTO_RECEIVE = "auto_receive_files"
     @Volatile
     private var secretToken: String = DEFAULT_SECRET_TOKEN
     @Volatile
@@ -1292,9 +1300,15 @@ object ConnectionManager {
                 // 直接开始接收，不再弹确认 —— 否则用户要切到文件传输页再点一次「开始下载」
                 val autoAccept = data["auto_accept"]?.jsonPrimitive?.contentOrNull == "true"
                 val openAfter = data["open_after"]?.jsonPrimitive?.contentOrNull == "true"
-                if (autoAccept) {
+                // ⚠️ 2026-10-20：再加上**本机自己的「自动接收」开关**。
+                //    两个来源取或：电脑端明确要求（auto_accept，仅"手机点名下载"用）
+                //    + 用户在文件传输页开的自动接收。
+                //    电脑端右键「发送到手机」现在不再强行带 auto_accept，
+                //    所以要不要点「开始下载」完全由本机这个开关决定。
+                val autoReceive = autoAccept || isAutoReceiveEnabled()
+                if (autoReceive) {
                     if (openAfter) autoOpenAfterReceiveFileId = fileId
-                    Log.i(TAG, "send_file_head 带 auto_accept，自动开始接收: $fileName")
+                    Log.i(TAG, "自动接收（auto_accept=$autoAccept / 本机开关=${isAutoReceiveEnabled()}）: $fileName")
                     startReceiveFile(fileId, fileName, fileSize)
                 } else {
                     // S4: 先显示通知（带"开始下载"按钮），不自动开始下载
@@ -2316,6 +2330,38 @@ object ConnectionManager {
         return getPersistedPendingFile()
     }
 
+    // ─────────────────── 「自动接收」开关（2026-10-20）───────────────────
+
+    /**
+     * 「自动接收」是否开启（默认关）。
+     *
+     * 开 = 电脑发来的文件**直接下载**，不再弹「开始下载」；
+     * 关 = 先弹通知 + 文件页显示「开始下载」，用户点了才开始。
+     * 与电脑端那个同名开关各自独立（各管自己收文件）。
+     */
+    fun isAutoReceiveEnabled(): Boolean {
+        val ctx = context ?: return false
+        return try {
+            ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_RECEIVE, false)
+        } catch (e: Exception) {
+            Log.w(TAG, "读取「自动接收」失败: ${e.message}")
+            false
+        }
+    }
+
+    /** 设置「自动接收」并落盘。 */
+    fun setAutoReceiveEnabled(ctx: Context?, on: Boolean) {
+        val c = ctx ?: return
+        try {
+            c.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_AUTO_RECEIVE, on)
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "保存「自动接收」失败: ${e.message}")
+        }
+    }
+
     /** 持久化待确认文件（进程被杀后仍能恢复"开始下载"状态） */
     private fun persistPendingFile(info: PendingFileTransfer) {
         val ctx = context ?: return
@@ -2358,9 +2404,12 @@ object ConnectionManager {
      * 更新通知为下载中（带进度条）
      * 节流：间隔 ≥ 400ms 才更新一次，避免拖慢传输
      */
-    fun updateFileTransferNotification(fileName: String, received: Long, total: Long, paused: Boolean = false) {
+    fun updateFileTransferNotification(fileName: String, received: Long, total: Long, paused: Boolean = false, force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (now - lastNotifUpdateMs < 400 && !paused) return
+        // 节流 400ms（暂停/强制时不受限）。
+        // ⚠️ 2026-10-20 用户实测「小文件传完了进度条才 30% 多」：
+        //    就是这个节流把**最后一次 100% 更新**吞掉了 —— 所以完成时必须 force=true 补一刀。
+        if (!force && now - lastNotifUpdateMs < 400 && !paused) return
         lastNotifUpdateMs = now
         val ctx = context ?: return
         try {
@@ -2455,6 +2504,10 @@ object ConnectionManager {
                 .setAutoCancel(true)  // 点击后自动消失
                 .setOngoing(false)    // 不再持续显示
                 .setOnlyAlertOnce(true)
+                // ⚠️ 必须显式清掉进度条（2026-10-20 用户实测「完成后进度条卡死 100%」）：
+                //    同一个 notify id 的更新是**合并**的，不写 setProgress 的话
+                //    Android 会沿用上一版通知里的进度值，于是永远停在 100%。
+                .setProgress(0, 0, false)
                 .setContentIntent(openPi)
                 .build()
             mgr.notify(FILE_TRANSFER_NOTIF_ID, notification)
@@ -3583,6 +3636,12 @@ object ConnectionManager {
                             emitAutoOpen(published ?: fileName, if (published == null) outFile else null)
                         }
                         _fileTransferProgress.value = null
+                        // ⚠️ 完成前**强制**补一次 100% 的通知更新（2026-10-20）：
+                        //    updateFileTransferNotification 有 400ms 节流，小文件会在
+                        //    最后一次常规更新之前就传完 → 通知栏进度条停在 30% 之类的值。
+                        try {
+                            updateFileTransferNotification(fileName, fileSize, fileSize, paused = false, force = true)
+                        } catch (_: Exception) {}
                         // M1/S4: 只在应用不在前台时显示系统通知，前台仅用Toast即可
                         val ctx = context
                         if (ctx != null && !isAppInForeground(ctx)) {

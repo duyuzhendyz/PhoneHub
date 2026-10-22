@@ -48,14 +48,14 @@ class MirrorAccessibilityService : AccessibilityService() {
                     GestureDescription.Builder().addStroke(stroke).build(),
                     object : GestureResultCallback() {
                         override fun onCompleted(gestureDescription: GestureDescription?) {
-                            Log.i(TAG, "tap 已执行")
+                            MirrorLog.i(TAG, "tap 已执行")
                         }
                         override fun onCancelled(gestureDescription: GestureDescription?) {
-                            Log.w(TAG, "tap 被系统取消")
+                            MirrorLog.w(TAG, "tap 被系统取消")
                         }
                     }, null)
             } catch (e: Throwable) {
-                Log.w(TAG, "注入点击失败: ${e.message}")
+                MirrorLog.w(TAG, "注入点击失败: ${e.message}")
                 false
             }
         }
@@ -69,7 +69,7 @@ class MirrorAccessibilityService : AccessibilityService() {
                 svc.dispatchGesture(
                     GestureDescription.Builder().addStroke(stroke).build(), null, null)
             } catch (e: Throwable) {
-                Log.w(TAG, "注入滑动失败: ${e.message}")
+                MirrorLog.w(TAG, "注入滑动失败: ${e.message}")
                 false
             }
         }
@@ -78,7 +78,7 @@ class MirrorAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        Log.i(TAG, "connected")
+        MirrorLog.i(TAG, "connected")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {

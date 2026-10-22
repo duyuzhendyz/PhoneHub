@@ -1,5 +1,7 @@
 import os
 import json
+import sys
+
 # ⚠️ QSlider / Qt / bg_manager 随「界面背景」功能一起移除了（桌面端不再提供自定义外观），
 # 这里相应去掉它们的 import。QFileDialog 还在用（选接收文件夹）。
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
@@ -13,6 +15,12 @@ from ui.compat import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             setFont, FluentIcon as FIF,
                             InfoBar, InfoBarPosition, setThemeColor,
                             SmoothScrollArea)
+
+# 「右键 → 发送到 → 发送到手机」的安装/卸载逻辑（该模块不 import PyQt5）
+_DESKTOP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _DESKTOP_DIR not in sys.path:
+    sys.path.insert(0, _DESKTOP_DIR)
+import sendto_menu  # noqa: E402
 
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), "PhoneHub", "data", "settings.json")
 
@@ -247,7 +255,48 @@ class SettingsPage(QWidget):
         self.auto_open_cb.setChecked(self.settings_data.get("auto_open", False))
         recv_layout.addWidget(self.auto_open_cb)
 
+        # 「自动接收」（2026-10-20 用户要求挪到设置页）：手机发来的文件直接接收，
+        # 不用切到「文件传输」页点「接受」；关着就必须点一下才开始（默认关）。
+        # ⚠️ 手机端也有一个同名开关，管它收电脑发过去的文件 —— 两端各自独立。
+        self.auto_accept_cb = CheckBox("自动接收（手机发来文件时直接接收，不再询问）")
+        self.auto_accept_cb.setChecked(bool(getattr(self.manager, "auto_accept_receive", False)))
+        self.auto_accept_cb.stateChanged.connect(self._on_auto_accept_changed)
+        recv_layout.addWidget(self.auto_accept_cb)
+
         scroll_layout.addWidget(recv_card)
+
+        # ===== 右键菜单（发送到手机）=====
+        # 往 Windows 的「发送到」文件夹放一个 .lnk，资源管理器右键就能直接发文件给手机。
+        # 逻辑全在 sendto_menu.py（那个模块不 import PyQt5，命令行也能单独用）。
+        sendto_card = CardWidget()
+        sendto_layout = QVBoxLayout(sendto_card)
+        sendto_layout.setContentsMargins(16, 16, 16, 16)
+        sendto_layout.setSpacing(12)
+
+        sendto_title = SubtitleLabel("右键菜单")
+        sendto_layout.addWidget(sendto_title)
+
+        sendto_desc = BodyLabel(
+            "把「发送到手机」加进资源管理器的右键「发送到」菜单：\n"
+            "右键文件 → 发送到 → " + sendto_menu.MENU_NAME)
+        sendto_desc.setWordWrap(True)
+        sendto_layout.addWidget(sendto_desc)
+
+        self.sendto_status = BodyLabel(sendto_menu.status())
+        sendto_layout.addWidget(self.sendto_status)
+
+        sendto_row = QHBoxLayout()
+        sendto_row.setSpacing(10)
+        self.sendto_install_btn = PrimaryPushButton("添加到右键菜单")
+        self.sendto_install_btn.clicked.connect(self._install_sendto)
+        sendto_row.addWidget(self.sendto_install_btn)
+        self.sendto_remove_btn = PushButton("从右键菜单移除")
+        self.sendto_remove_btn.clicked.connect(self._uninstall_sendto)
+        sendto_row.addWidget(self.sendto_remove_btn)
+        sendto_row.addStretch(1)
+        sendto_layout.addLayout(sendto_row)
+
+        scroll_layout.addWidget(sendto_card)
 
         # ===== 关于 =====
         about_card = CardWidget()
@@ -421,7 +470,8 @@ class SettingsPage(QWidget):
                 self.manager.secret_token = paw_token
             # 令牌只存一处（desktop/settings.json 的 secret_token），不再另存 paw_token 副本，
             # 避免两个键不同步导致"界面显示 A、实际用 B"。
-            self.manager._save_settings_cache(secret_token=paw_token or None)
+            self.manager._save_settings_cache(secret_token=paw_token or None,
+                                              port=self.manager.port)
             # 隧道地址：由「刷新公网地址」自动填入，也可以手动粘贴
             self.manager.set_tunnel_url(self.tunnel_url_input.text())
             self.settings_data["auto_start"] = self.auto_start_cb.isChecked()
@@ -463,6 +513,44 @@ class SettingsPage(QWidget):
                 self.phone_status_label.setText("默认休眠策略")
         except Exception:
             pass
+
+    # ── 右键「发送到」菜单 ────────────────────────────────────────────
+
+    def _install_sendto(self):
+        """把菜单项装进 Windows「发送到」（成功/失败都告诉用户）。"""
+        ok, msg = sendto_menu.install()
+        self._refresh_sendto_status()
+        if ok:
+            dark_msg_box(self, QMessageBox.Information, "已添加", msg)
+        else:
+            dark_msg_box(self, QMessageBox.Warning, "添加失败", msg)
+
+    def _uninstall_sendto(self):
+        ok, msg = sendto_menu.uninstall()
+        self._refresh_sendto_status()
+        if ok:
+            dark_msg_box(self, QMessageBox.Information, "已移除", msg)
+        else:
+            dark_msg_box(self, QMessageBox.Warning, "移除失败", msg)
+
+    def _refresh_sendto_status(self):
+        try:
+            self.sendto_status.setText(sendto_menu.status())
+        except Exception:
+            pass
+
+    def _on_auto_accept_changed(self, state):
+        """「自动接收」开关：立刻生效并落盘（desktop/settings.json）。"""
+        on = bool(state)
+        try:
+            self.manager.set_auto_accept_receive(on)
+        except Exception as e:
+            dark_msg_box(self, QMessageBox.Warning, "保存失败", "「自动接收」设置没保存成功：%s" % e)
+            return
+        msg = ("已开启自动接收：手机发来的文件会直接接收" if on
+               else "已关闭自动接收：手机发来的文件需要你点「接受」")
+        InfoBar.success("自动接收", msg, parent=self, duration=3000,
+                        position=InfoBarPosition.TOP)
 
     def _browse_recv_dir(self):
         dir_path = QFileDialog.getExistingDirectory(self, "选择接收文件夹")

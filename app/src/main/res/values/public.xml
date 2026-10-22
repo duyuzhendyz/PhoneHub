@@ -4017,6 +4017,18 @@
          ⚠️ 照本文件头的规则追加：名字要同时满足「字母序在最后」和「编号连续」。
          前面最后一个是 zVSplashScreen（V 开头），所以这里用 zW*（W > V）。 -->
     <public type="id" name="zWMirrorDebug" id="0x7f0802e8" />
+    <!-- H.264 硬件编码总开关 + eco 省带宽档开关（2026-10-18，投屏页 page_screen_mirror）。
+         ⚠️ 同样照本文件头的规则追加：名字必须同时满足「字母序在最后」和「编号连续」。
+         前面最后一个是 zWMirrorDebug（第 8 字符 D），所以这里接 zWMirrorEco（E > D）、
+         再接 zWMirrorH264（H > E），编号 0x7f0802e9 / 0x7f0802ea 连续往上。
+         ⚠️ 改了本文件必须 gradle clean assembleDebug（增量会用缓存的 R 类 → NoSuchFieldError）。 -->
+    <public type="id" name="zWMirrorEco" id="0x7f0802e9" />
+    <public type="id" name="zWMirrorH264" id="0x7f0802ea" />
+    <!-- 「自动接收」开关（2026-10-20，文件传输页 page_files）。
+         ⚠️ 照本文件头的规则追加：名字必须同时满足「字母序在最后」+「编号连续」。
+         前面最后一个是 zWMirrorH264（第 8 字符 W），这里用 zX*（X > W），编号续 0x7f0802eb。
+         ⚠️ 改了本文件必须 gradle clean assembleDebug（增量会用缓存的 R 类 → NoSuchFieldError）。 -->
+    <public type="id" name="zXAutoReceiveFile" id="0x7f0802eb" />
          末尾追加、z 前缀（z* 排在 x_right 之后）、按字母序连续编号。 -->
     <public type="integer" name="abc_config_activityDefaultDur" id="0x7f090000" />
     <public type="integer" name="abc_config_activityShortDur" id="0x7f090001" />

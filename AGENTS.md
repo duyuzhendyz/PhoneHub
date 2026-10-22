@@ -385,3 +385,17 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
 1. Add Kotlin source in `app/src/main/java/com/phonehub/`.
 2. Register Activities/Services in `app/src/main/AndroidManifest.xml`.
 3. Rebuild with `run_gradlew.bat`.
+
+---
+
+## ⛔ 硬规矩：每轮对话结束必须 git 提交并 push 到云端（2026-10-22 用户要求）
+
+用户原话："每次一轮对话完成时必读要git到云端"
+
+- 每一轮工作收尾时，**必须** git add -A → git commit → git push origin master
+- 提交前先逐文件 py_compile / 构建验证，**绝不允许把编译不过的代码推上去**
+- 2026-10-22 教训：批量脚本改 Python 时连续两次改出 IndentationError，
+  三份 live_window.py 同时坏掉，用户被吓到。**批量改完必须立刻逐文件编译**，
+  不能用一次编译结果代表全部文件。
+- push 需要 GitHub PAT；凭据过期时要明确告知用户，不能默默失败。
+

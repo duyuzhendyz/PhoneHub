@@ -22,7 +22,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 os.chdir(HERE)
 
-PORT = 15489
+# ⚠️ 端口从 15489 改成 15496（2026-10-18 修）：15489 被
+#    docs/bench/bench_stream.py 占用（那是 task-1 的 /stream 帧率基准），
+#    两边同时跑会 bind 失败，表现为「服务启动失败」的假阳性。
+#    全工程测试端口分配：15491/15492/15493/15494/15495/15496/15497/15498/15499，
+#    15489 留给 bench，别再用。
+PORT = 15496
 TOKEN = "541881452418845"
 BASE = "http://127.0.0.1:%d" % PORT
 HDRS = {"Authorization": "Bearer " + TOKEN}
@@ -130,8 +135,6 @@ def main():
     saved_min, saved_max = ms.JITTER_MIN_FRAMES, ms.JITTER_MAX_FRAMES
     ms.JITTER_MIN_FRAMES = 0
     ms.JITTER_MAX_FRAMES = 0
-    with ms._live_lock:
-        ms._live_queue.clear()
     threading.Thread(target=consume, args=(stop2, b), daemon=True).start()
     time.sleep(1.2)
     print("[4] 第二轮（关抗抖动，对照）")

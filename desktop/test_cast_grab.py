@@ -126,7 +126,13 @@ def main():
     cr.running = False
     parts["stop"] = True
     sw.close()
-    cast_receive.stop_all()
+    # ⚠️ 别写成 cast_receive.stop_all() —— 那个函数**不存在**（2026-10-18 修）。
+    #    cast_receive 只提供 CastReceiver.stop()（它内部负责 taskkill 掉
+    #    Receiver.exe，见该方法的实现）。原来的写法会在这里抛
+    #    AttributeError，把下面那句 ms.stop_server() 一起跳掉 —— 服务进程
+    #    残留在 15492 上，下一次跑这个脚本就 bind 失败。
+    #    先让抓屏循环退出，再收 Receiver.exe，最后才停服务。
+    cr.stop()
     ms.stop_server()
     ok = f1 > 20 and ma != mb
     print("\n==== 结论: %s ====" % ("通过 ✓" if ok else "失败 ✗"))

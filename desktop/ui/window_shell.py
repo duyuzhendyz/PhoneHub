@@ -48,6 +48,13 @@ class PhoneHubWindow(QMainWindow):
     def __init__(self, title='PhoneHub', parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
+        # 标题栏/任务栏图标（QApplication 上设过就会继承；这里显式再来一次，
+        # 免得本窗口在 setWindowIcon 之前就被构造出来 —— 见 styles.apply_app_icon）
+        try:
+            from styles import apply_app_icon
+            apply_app_icon(self)
+        except Exception:
+            pass
 
         # 全局样式：设在 QApplication 上，这样弹窗/菜单/提示也一起生效
         app = QApplication.instance()

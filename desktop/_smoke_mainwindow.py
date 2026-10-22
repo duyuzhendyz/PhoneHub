@@ -78,6 +78,15 @@ try:
 except Exception as e:
     check(False, "ui_command 打开面板失败: %r" % (e,))
 
+print("\n=== 4.5) ui_command 的 toast 分支（右键「发送到手机」的提示）===")
+try:
+    # 右键脚本是 pythonw 无控制台，用户只能靠这条提示知道"确实发出去了"
+    win._on_ui_command("toast:测试：已发送 1 个文件到手机")
+    pump(3)
+    check(True, "toast: 前缀走通、不抛异常")
+except Exception as e:
+    check(False, "toast 分支异常: %r" % (e,))
+
 print("\n=== 5) 单例：再开一次不重复创建 ===")
 first = win._control_panel
 try:
@@ -119,10 +128,41 @@ print("\n=== 9) 关掉最后一个可见窗口不能退出程序（托盘常驻�
 # → 整个程序退出（音频服务的 asyncio 循环被关，日志出现
 # RuntimeError('cannot schedule new futures after shutdown')），
 # 表现是"关掉面板之后程序就没法用了"。
-_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
-            encoding="utf-8").read()
+_main_src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.pyw")
+if not os.path.exists(_main_src_path):
+    _main_src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
+_src = open(_main_src_path, encoding="utf-8").read()
 check("setQuitOnLastWindowClosed(False)" in _src,
-      "main.py 已设 setQuitOnLastWindowClosed(False)")
+      "main.pyw 已设 setQuitOnLastWindowClosed(False)")
+
+print("\n=== 10) 标题栏：标题 + 应用图标（不是系统默认图标）===")
+import styles as _styles  # noqa: E402
+check(win.windowTitle().startswith("PhoneHub"), "主窗口标题带 PhoneHub 前缀：%r" % win.windowTitle())
+check(not win.windowIcon().isNull(), "主窗口已设图标（非 Qt 默认）")
+_ic = _styles.app_icon()
+check(_ic is not None and not _ic.isNull(), "styles.app_icon() 拿到了 icon.ico")
+_sizes = sorted((s.width(), s.height()) for s in (_ic.availableSizes() if _ic else []))
+check(len(_sizes) >= 5,
+      "图标含多尺寸（只有 16×16 时任务栏/Alt-Tab 会被拉糊）：%s" % (_sizes,))
+check((256, 256) in _sizes or (128, 128) in _sizes, "含大尺寸供资源管理器用：%s" % (_sizes,))
+check(hasattr(_styles, "set_windows_app_id"), "有 set_windows_app_id（任务栏身份，避免归到 python.exe）")
+
+print("\n=== 11) 页面感知：角标提示窗「要不要弹」的判定 ===")
+# 规则（2026-10-20 用户补充要求）：只有「可见 + 前台 + 正显示文件传输页」才不弹；
+# 在前台但看的是别的页面 → 照样弹。
+check(hasattr(win, "is_showing_file_transfer"), "MainWindow 有 is_showing_file_transfer()")
+try:
+    win.switchTo(win.file_transfer_page)
+    pump(3)
+    check(win.is_showing_file_transfer() is True, "切到文件传输页 → 判定 True（不弹）")
+    win.switchTo(win.dashboard_page)
+    pump(3)
+    check(win.is_showing_file_transfer() is False, "切到仪表盘 → 判定 False（要弹角标）")
+    win.switchTo(win.file_transfer_page)
+    pump(3)
+    check(win.is_showing_file_transfer() is True, "再切回文件传输页 → 判定 True")
+except Exception as e:
+    check(False, "页面切换/判定异常: %r" % (e,))
 
 print("\n" + "=" * 60)
 if fails:

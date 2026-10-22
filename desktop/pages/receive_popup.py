@@ -29,6 +29,12 @@ class ReceivePopupWindow(QWidget):
         self._text_content = ""      # 文字弹窗：收到的文本
         self._text_filename = None   # 文字弹窗：来源文件名
         self.setWindowTitle(title)
+        # 标题栏图标（独立弹窗，显式设一次）
+        try:
+            from styles import apply_app_icon
+            apply_app_icon(self)
+        except Exception:
+            pass
         self.setFixedWidth(460)
         self.setStyleSheet(dark_dialog_style())
         self._setup_ui()
@@ -103,7 +109,7 @@ class ReceivePopupWindow(QWidget):
         self.text_preview.setVisible(True)
         self.btn_open.setVisible(True)
         self.btn_copy.setVisible(False)
-        self.setWindowTitle("收到文件")
+        self.setWindowTitle("PhoneHub 收到文件")
         self._restart_autoclose(30)
         self._show_pop()
 
@@ -120,7 +126,7 @@ class ReceivePopupWindow(QWidget):
         self.text_preview.setVisible(True)
         self.btn_open.setVisible(False)
         self.btn_copy.setVisible(True)
-        self.setWindowTitle("收到文字")
+        self.setWindowTitle("PhoneHub 收到文字")
         self._restart_autoclose(30)
         self._show_pop()
 

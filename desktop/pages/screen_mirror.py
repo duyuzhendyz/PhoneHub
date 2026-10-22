@@ -18,6 +18,7 @@
 
 import json
 import os
+import sys
 import threading
 import time
 import webbrowser
@@ -426,7 +427,9 @@ class ScreenMirrorPage(QWidget):
             # （2026-10-17：/live 网页预览已按要求移除），只报错说明。
             dark_msg_box(self, QMessageBox.Warning, "打开失败",
                          f"手机屏幕窗口没能打开:\n{e}\n\n"
-                         "（浏览器预览页 /live 已移除，请检查 tkinter 是否可用）")
+                         "（浏览器预览页 /live 已移除，没有兜底预览。\n"
+                         " 请查看 ~/PhoneHub/log.txt 定位真因 —— 常见原因：\n"
+                         " 投屏服务未启动、端口被占用、或「手机屏幕」窗口进程拉起失败。）")
 
     def _open_control_panel(self):
         """打开 Qt 控制面板（三栏：快捷操作 / 播放器 / 通知 / 应用启动器）。
@@ -862,8 +865,59 @@ class ScreenMirrorPage(QWidget):
         except Exception:
             pass
 
+    def _grab_mirror_frame(self):
+        """取「投屏最新一帧」的 JPEG 字节，拿不到返回 (None, 0, 0)。
+
+        优先走进程内的 `mirror_server._live_jpeg`（零拷贝、零延迟）；
+        服务不在本进程、或还没出帧，就退回 HTTP `/frame.jpg`。
+        """
+        # ① 进程内直取
+        try:
+            m = sys.modules.get("mirror_server")
+            if m is not None:
+                jpg = getattr(m, "_live_jpeg", None)
+                if jpg:
+                    return (bytes(jpg),
+                            int(getattr(m, "_live_w", 0) or 0),
+                            int(getattr(m, "_live_h", 0) or 0))
+        except Exception:
+            pass
+        # ② HTTP 兜底
+        if requests is not None:
+            try:
+                r = requests.get(f"http://127.0.0.1:{self._port}/frame.jpg",
+                                 headers=MIRROR_AUTH, timeout=3)
+                if r.status_code == 200 and r.content:
+                    return r.content, 0, 0
+            except Exception:
+                pass
+        return None, 0, 0
+
+    def _on_screenshot_ok(self, local_path, w=0, h=0, via=""):
+        """截图成功：非阻塞提示 + 告知手机端（历史里也能看到）。"""
+        try:
+            self.manager.send_action("screenshot_saved",
+                                     extra={"message": "截图已保存到电脑", "path": local_path})
+        except Exception:
+            pass
+        dim = f"（{w}×{h}）" if (w and h) else ""
+        InfoBar.success(
+            "截图已保存",
+            f"{os.path.basename(local_path)}{dim} · 取图方式：{via}",
+            parent=self, duration=4500, position=InfoBarPosition.TOP_RIGHT)
+
     def _phone_screenshot(self):
-        """手机截图：ADB模式直接截图，WiFi模式发送截图请求"""
+        """手机截图 —— 2026-10-21 换实现（用户反馈原来的方式「无法正常使用」）。
+
+        以前只有两条路：ADB `screencap`（要 ADB 连着）、或给手机发个截图请求
+        （要手机端配合、还可能没反应）。两条都不稳。
+
+        现在只有两级，**不从手机那边要图**：
+          ① **投屏最新帧**：投屏在推流时 PC 手上本来就有整帧 JPEG，直接落盘。
+             不依赖 ADB、不用手机配合、点一下就出图 —— 这是主路径。
+          ② **ADB screencap**：投屏没开、但 ADB 连着时的兜底。
+          拿不到就明确提示「先启动投屏」，**不再发截图请求**（2026-10-21 用户要求）。
+        """
         # 截图目录跟随接收目录（自动创建，具备不可用回退），避免硬编码盘符
         screenshot_dir = os.path.join(self.manager.receive_dir, "screenshots")
         try:
@@ -873,30 +927,46 @@ class ScreenMirrorPage(QWidget):
                          f"无法创建截图保存目录:\n{screenshot_dir}\n错误: {e}")
             return
 
-        if self.manager.adb_device_id:
-            timestamp = time.strftime("%Y%m%d_%H%M%S")
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+
+        # ① 投屏最新帧（主路径）
+        data, fw, fh = self._grab_mirror_frame()
+        if data:
+            local_path = os.path.join(screenshot_dir, f"phone_{timestamp}.jpg")
+            try:
+                with open(local_path, "wb") as f:
+                    f.write(data)
+            except Exception:
+                local_path = None
+            if local_path:
+                self._on_screenshot_ok(local_path, fw, fh, via="投屏最新帧")
+                return
+
+        # ② ADB screencap（兜底）
+        if getattr(self.manager, "adb_device_id", None):
             local_path = os.path.join(screenshot_dir, f"phone_{timestamp}.png")
             try:
                 self.manager.adb_screenshot(local_path)
-            except Exception as e:
-                dark_msg_box(self, QMessageBox.Warning, "截图失败", f"ADB 截图失败: {e}")
-                return
-            if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
-                dark_msg_box(self, QMessageBox.Warning, "截图失败", "截图文件未生成，请检查 ADB 连接。")
-                return
-            try:
-                self.manager.send_action("screenshot_saved",
-                                         extra={"message": "截图已保存到电脑", "path": local_path})
+                if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                    self._on_screenshot_ok(local_path, 0, 0, via="ADB")
+                    return
             except Exception:
                 pass
-            dark_msg_box(self, QMessageBox.Information, "截图成功", f"截图已保存到:\n{local_path}")
-        else:
-            try:
-                self.manager.send_action("screenshot_request")
-                dark_msg_box(self, QMessageBox.Information, "已发送截图请求",
-                             "已请求手机截图，截图完成后将自动回传至电脑。")
-            except Exception as e:
-                dark_msg_box(self, QMessageBox.Warning, "请求失败", f"发送截图请求失败: {e}")
+
+        # ③ 让手机**复用已拿到的投屏授权**抓一帧回传
+        #    2026-10-21 用户要求：投屏授权过就复用那个状态来截图，不该逼用户重新开投屏；
+        #    没有授权时手机端会自己弹系统授权框。对应实现见
+        #    手机端 ScreenshotActivity：优先借 PhoneHubMirrorService.heldProjection。
+        try:
+            self.manager.send_action("screenshot_request")
+            InfoBar.info(
+                "已让手机截图",
+                "本机没有可用画面，已通知手机用投屏授权抓一帧回传"
+                "（若还没授权过，手机上会弹一次授权框）。",
+                parent=self, duration=5000, position=InfoBarPosition.TOP_RIGHT)
+        except Exception as e:
+            dark_msg_box(self, QMessageBox.Warning, "截图失败",
+                         f"本机拿不到画面，通知手机截图也发不出去：{e}")
 
     # ==================== 电脑 → 手机 ====================
 

@@ -134,6 +134,57 @@ def _dwm_border_color():
         return None
 
 
+# ─── 应用图标（标题栏 / 任务栏 / Alt-Tab）──────────────────────────────
+# ⚠️ 2026-10-19：全工程原来**没有任何一处 setWindowIcon** —— Windows 于是给每个
+#    窗口画 Qt 的默认图标（用户反馈的"默认图标"就是这个）。
+#    图标文件 desktop/icon.ico 由 _make_icon.py 从 icon.png 生成，
+#    内含 16/24/32/48/64/128/256 全套尺寸（原来只有 16×16，任务栏会被拉糊）。
+_ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
+_app_icon = None
+
+
+def app_icon():
+    """PhoneHub 的 QIcon（desktop/icon.ico）。读不到就返回空 QIcon，绝不抛。"""
+    global _app_icon
+    if _app_icon is None:
+        try:
+            from PyQt5.QtGui import QIcon
+            _app_icon = QIcon(_ICON_PATH) if os.path.exists(_ICON_PATH) else QIcon()
+        except Exception:
+            try:
+                from PyQt5.QtGui import QIcon
+                _app_icon = QIcon()
+            except Exception:
+                return None
+    return _app_icon
+
+
+def apply_app_icon(widget):
+    """给窗口设标题栏/任务栏图标（幂等，失败静默）。
+
+    QApplication 上设一次就能覆盖同进程内**之后创建**的所有窗口；
+    这个函数是给"独立进程的窗口"（「手机屏幕」窗口）和"想早点定下来"的窗口用的。
+    """
+    try:
+        ic = app_icon()
+        if ic is not None and not ic.isNull():
+            widget.setWindowIcon(ic)
+    except Exception:
+        pass
+
+
+def set_windows_app_id(app_id="PhoneHub.Desktop"):
+    """把本进程登记成 PhoneHub，让任务栏按 PhoneHub 分组/取图标。
+
+    ⚠️ 不调这个的话，Windows 任务栏会把窗口归到 python.exe 名下 ——
+       即使 setWindowIcon 设了图标，任务栏"固定到任务栏"的图标与分组仍是 Python 的。
+    """
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
+
+
 # ─── 弹窗：全局 QSS 已经管了，这里返回空串，避免用旧配色把样式覆盖回去 ───
 def dark_dialog_style():
     return ""

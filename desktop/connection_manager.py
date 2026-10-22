@@ -47,6 +47,12 @@ except Exception:
 # 至少保留老行为，不会因为文件缺失让整个连接模块直接崩。
 _ADB = _ADB_PATH or 'adb'
 
+# 子进程一律不弹控制台窗口：本进程是 pythonw（无控制台），不指定这个标志的话，
+# adb 每被调用一次就在屏幕上闪一个黑框。
+# （nowin.py 已在进程入口统一打了补丁，这里对高频调用点再显式指定一次：
+#   _check_adb 每 5 秒跑一次，是历史上最明显的那个"黑框"来源，不能被绕过。）
+_CREATE_NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
+
 
 # ADB 命令的默认超时（秒）。`adb_command` 用它做默认值，
 # `adb_pull` 显式传 0 表示不限时 —— 2026-10-07 之前 pull 也用 15s，
@@ -57,28 +63,21 @@ logger = logging.getLogger('phonehub')
 logger.setLevel(logging.INFO)
 logger.propagate = False
 
-console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.INFO)
-
-# 日志格式：只留时间（时分秒）+ 消息，去掉长日期串，控制台更清爽。
-# 例行高频请求走 DEBUG（见 _QUIET_* 白名单），控制台/文件默认 INFO 级不会显示它们，
-# 于是日志里只剩「关键操作」：进入页面、连接/断开、文件传输、投屏、截图、错误等。
+# 日志统一交给 applog（~/PhoneHub/PhoneHub.log，100MB 滚动 × 7 份、保留 7 天）。
+# ⚠️ 这里**不要**再加自己的 FileHandler —— 以前就是各自加各自的，
+#    结果同时写了 log.txt / log_desktop.txt 两个小文件，用户要翻 7 天得看三处。
 log_format = logging.Formatter('%(asctime)s  %(message)s', datefmt='%H:%M:%S')
-console_handler.setFormatter(log_format)
 
-if not logger.handlers:
-    logger.addHandler(console_handler)
-    # 同时落盘：桌面端常用 pythonw 启动，控制台输出没人能看到。
-    # 出问题时（例如传文件只发出 64KB）必须能翻到日志，故补一个轮转文件 handler。
-    try:
-        from logging.handlers import RotatingFileHandler as _RFH
-        _fh = _RFH(os.path.join(os.path.expanduser("~"), "PhoneHub", "log_desktop.txt"),
-                   maxBytes=5 * 1024 * 1024, backupCount=2, encoding='utf-8')
-        _fh.setLevel(logging.INFO)
-        _fh.setFormatter(log_format)
-        logger.addHandler(_fh)
-    except Exception:
-        pass
+try:
+    import applog
+    applog.setup()
+except Exception:
+    # 兜底：applog 万一不可用，至少别把日志丢掉
+    if not logger.handlers:
+        _fallback = logging.StreamHandler(sys.__stderr__ if sys.__stderr__ else None)
+        _fallback.setLevel(logging.INFO)
+        _fallback.setFormatter(log_format)
+        logger.addHandler(_fallback)
 
 
 def _load_settings_from_file():
@@ -167,6 +166,12 @@ class ConnectionManager(QObject):
     file_transfer_progress = pyqtSignal(str, int, int, float)
     file_transfer_complete = pyqtSignal(str, str)
     file_receive_started = pyqtSignal(str, int, str)
+    # 收到的文件**需要用户点一下**才开始（自动接收关着时）。
+    # 角标提示窗靠它把界面切成「接收 / 拒绝」；不开自动接收的用户得能看到入口。
+    file_receive_waiting = pyqtSignal(str, str, int)   # file_id, file_name, file_size
+    # 我们**开始发**一个文件（PC→手机）。file_transfer_progress 只有 file_id/大小，
+    # 拿不到文件名，所以单独发一个事件给左下角的提示窗用。
+    file_send_started = pyqtSignal(str, str, int)      # file_id, file_name, file_size
     file_transfer_cancelled = pyqtSignal(str)  # 对端取消传输
     file_transfer_paused = pyqtSignal(bool)  # 对端暂停/继续传输
     notification_received = pyqtSignal(dict)
@@ -215,20 +220,25 @@ class ConnectionManager(QObject):
         self.app.logger.removeHandler(default_handler)
         werkzeug_logger = logging.getLogger('werkzeug')
         werkzeug_logger.removeHandler(default_handler)
-        # 仅首次实例化添加文件 handler，避免多次 __init__ 造成句柄累积
-        if not werkzeug_logger.handlers:
-            try:
-                from logging.handlers import RotatingFileHandler as _RFH
-                self._werkzeug_fh = _RFH(self.LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
-            except Exception:
-                self._werkzeug_fh = logging.FileHandler(self.LOG_FILE, encoding='utf-8')
-            # 高频轮询/拉帧访问日志（INFO）不落盘，只记录 WARNING 及以上，防止 log.txt 无限增长
-            self._werkzeug_fh.setLevel(logging.WARNING)
-            self._werkzeug_fh.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
-            werkzeug_logger.addHandler(self._werkzeug_fh)
+        # werkzeug 的访问日志也进**同一个** PhoneHub.log：直接复用 phonehub 的 handler，
+        # 不再单独开 log.txt（以前那个 5MB × 3 的小文件就是日志分散的元凶）。
+        # 高频轮询/拉帧的 INFO 访问日志不记，只留 WARNING 以上，防止把 100MB 刷爆。
+        werkzeug_logger.handlers = []
+        werkzeug_logger.propagate = False
+        werkzeug_logger.setLevel(logging.WARNING)
+        for _h in logger.handlers:
+            werkzeug_logger.addHandler(_h)
         self.server_thread = None
         self.is_running = False
-        self.port = self.DEFAULT_PORT
+        # 端口：以 settings.json 的 port 为准（设置页可改，改完需重启）。
+        # ⚠️ 原来这里恒为 DEFAULT_PORT 且**从不落盘** —— 设置页改了端口、重启后
+        #    又变回 58627，用户以为改过了。现在读回设置文件（写入见 _save_settings_cache）。
+        #    外部进程（右键「发送到」脚本 send_to_phone.py）也靠这个值找主程序，
+        #    所以必须持久化，不能只存在内存里。
+        try:
+            self.port = int(self._settings_cache.get("port") or self.DEFAULT_PORT)
+        except (TypeError, ValueError):
+            self.port = self.DEFAULT_PORT
         self.device_id = str(uuid.uuid4())
         self._last_power_cmd_time = 0.0  # 危险电源命令频率限制（30s 内一次）
 
@@ -257,10 +267,28 @@ class ConnectionManager(QObject):
         # 「文件管理」页发起手机文件下载时置真：收到该次 send_file_head 后自动回 file_accept。
         # 原先必须切到「文件传输」页手动点接受，而浏览手机文件后点下载本身已是一次明确操作，
         # 再要求二次确认会让「下载」看起来毫无反应（手机端等 120s 后自行放弃）。
+        # ── 「自动接收」开关（2026-10-20 按用户要求新增，文件传输页有勾选框）──
+        # 语义：**管自己这一端"收"文件**，不管发。
+        #   电脑端开 = 手机发来的文件直接接收，不用你在文件传输页点「接受」；
+        #   关     = 等用户点「接受」才开始收（默认）。
+        # 持久化在 desktop/settings.json（和 secret_token / port 同一处）。
+        self.auto_accept_receive = bool(self._settings_cache.get("auto_accept_receive", False))
+        # ⚠️ 这个 `_auto_accept_receive` 是**内部一次性标记**，不是用户设置：
+        #    「远程文件管理」页发起的下载会临时置 True，用完立刻清掉。
+        #    绝对不能把用户设置写进它 —— 会被那两处 `= False` 顺手清掉。
         self._auto_accept_receive = False
+        # 一次性标记的打点时间：超过 _AUTO_ACCEPT_TTL 没被消费就作废（见 _auto_accept_incoming）
+        self._auto_accept_receive_at = 0.0
+        #: 一次性自动接收标记的有效期（秒）。文件管理页发起下载后手机若一直没回应，
+        #:  30 秒后作废，否则开关会"永远自动接收"（2026-10-20 用户反馈）。
+        self._AUTO_ACCEPT_TTL = 30.0
         # 「手机点名要文件」（远程文件管理的下载/下载并打开）的待发队列。
         # send_file 同时只允许一个传输，多选下载时后面的会被"忙"挡掉，
         # 所以排队，等当前这次传完再接着发（见 _flush_pc_file_queue）。
+        # 元素是 (路径, 收完是否自动打开, auto_accept)：
+        #   auto_accept 三态 —— True 强制自动接收 / None 跟随上面那个开关。
+        #   ⚠️ 必须跟着排队一起存：右键发送(跟随开关) 和 手机点名下载(强制 True)
+        #      可能同时排队，不能到出队时再用同一个默认值。
         self._pc_file_queue = []
         # save.md：接收文件统一存到 F:\desk\手机上传
         self.receive_dir = r"F:\desk\手机上传"
@@ -321,6 +349,14 @@ class ConnectionManager(QObject):
 
         # 文件冲突等待处理（PC→手机方向的文件下载冲突）
         self._pending_conflict = {}
+        # 2026-10-20 起：head 只登记文件信息、**真正确认时才启动接收**，
+        # 防止「没点接受也把文件收进来」的 bug（用户实测）。
+        self._pending_incoming = {}
+        # 近期「PC→手机」发送记录：{file_id: (path, size)}，最多留 16 条。
+        # 手机端可能发来**迟到/重复/乱序**的 /api/download_file 请求（文件夹多文件排队时
+        # 必然出现：outgoing_file_id 已经指向下一个文件了，老请求就会被 404）。
+        # 命中这里就直接照发，别再把 404 甩给用户。
+        self._recent_outgoing = {}
         self._conflict_lock = threading.Lock()
         # 标志：是否正在等待UI处理冲突解析（用于避免重复弹窗）
         self._awaiting_conflict_resolution = False
@@ -404,13 +440,45 @@ class ConnectionManager(QObject):
         """加载并缓存设置文件"""
         self._settings_cache = _load_settings_from_file()
 
-    def _save_settings_cache(self, secret_token=None, paw_url=None):
+    def _save_settings_cache(self, secret_token=None, paw_url=None, port=None,
+                             auto_accept_receive=None):
         """保存设置到缓存和文件（desktop/settings.json 为唯一权威来源）"""
         if secret_token is not None:
             self._settings_cache["secret_token"] = secret_token
         if paw_url is not None:
             self._settings_cache["paw_url"] = paw_url
+        if port is not None:
+            # 端口也要落盘：右键「发送到」脚本靠它找主程序（见 send_to_phone.py）
+            self._settings_cache["port"] = int(port)
+        if auto_accept_receive is not None:
+            self._settings_cache["auto_accept_receive"] = bool(auto_accept_receive)
         _save_settings_to_file(self._settings_cache)
+
+    def set_auto_accept_receive(self, on):
+        """设置「自动接收」（文件传输页的勾选框）并落盘。"""
+        self.auto_accept_receive = bool(on)
+        try:
+            self._save_settings_cache(auto_accept_receive=self.auto_accept_receive)
+        except Exception as e:
+            self.log(f"保存「自动接收」设置失败: {e}")
+
+    def _auto_accept_incoming(self):
+        """这一笔「手机发来的文件」是否应当自动确认接收。
+
+        两个来源取或：用户设置（持久） + 内部一次性标记（文件管理页发起的下载）。
+
+        ⚠️ 一次性标记**必须过期**（2026-10-20 用户反馈「自动接收开关开了没开一个样」）：
+        文件管理页发起下载后，如果手机一直没回应（掉线/取消/手机没这个文件），
+        标记会一直留在 True，导致**之后每一次**手机发文件都被自动接收，
+        等于开关失灵。这里给它 30 秒有效期，过期即作废。
+        """
+        if self._auto_accept_receive:
+            if time.time() - self._auto_accept_receive_at > self._AUTO_ACCEPT_TTL:
+                self.log("[file] 一次性自动接收标记已过期（>%.0fs），作废" % self._AUTO_ACCEPT_TTL)
+                self._auto_accept_receive = False
+            else:
+                return True
+        return bool(self.auto_accept_receive)
 
     def get_tunnel_url(self):
         """当前记录的 Cloudflare 隧道地址（供手机端填写，不是本机监听地址）。"""
@@ -592,6 +660,93 @@ class ConnectionManager(QObject):
             self.send_command(cmd, extra)
             return jsonify({'ok': True, 'cmd': cmd})
 
+        @self.app.route('/api/local_send_file', methods=['POST'])
+        def local_send_file():
+            """本机其它进程把**本机文件**推给手机（资源管理器右键「发送到 → PhoneHub」）。
+
+            与 /api/cmd（手机→电脑）方向相反；和 /api/local_cmd（电脑→手机下指令）
+            也不同：这条是**电脑→手机传文件**，走已有的 PC→手机 文件传输通道 ——
+            所以手机端能看到进度、进传输历史、支持断点续传。
+
+            请求体：{"paths": ["D:\\a.pdf", ...], "open_after": false}
+             · 多选时沿用 [_pc_file_queue] 排队（send_file 同一时刻只允许一个传输）。
+             · auto_accept=True：用户已经明确"右键发送"了，不该再让他在手机上点一次确认。
+
+            走全局 before_request 的 Bearer 鉴权（外部进程拿不到令牌就用不了）。
+
+            ⚠️ 这里**不能**调 _update_phone_connection()：请求来自本机回环 127.0.0.1，
+               那不是手机 —— 调了会把"手机 IP"污染成 127.0.0.1 并破坏通道判定。
+            """
+            data = request.get_json(force=True, silent=True) or {}
+            raw_paths = data.get('paths')
+            if isinstance(raw_paths, str):
+                raw_paths = [raw_paths]
+            if not isinstance(raw_paths, list) or not raw_paths:
+                return jsonify({'ok': False, 'error': 'paths required'}), 400
+
+            # 手机没连上就直接拒绝：否则文件只会静静堆在队列里，
+            # 而调用方（右键脚本）会以为已经发出去了，用户白等。
+            if not self.phone_connected or self.current_channel == CHANNEL_NONE:
+                return jsonify({'ok': False, 'error': '手机未连接'}), 409
+
+            open_after = bool(data.get('open_after', False))
+            # 一次请求最多处理 50 个：防止异常调用把传输队列塞爆
+            accepted, rejected = [], []
+            started = queued = 0
+            for raw in raw_paths[:50]:
+                path = os.path.abspath(str(raw))
+                if not os.path.isfile(path):
+                    rejected.append(path)
+                    continue
+                accepted.append(path)
+                # ⚠️ 2026-10-20 修：这里原先先判 `file_transfer_active` 就排队，
+                # 于是**永远不给 send_file() 一次机会**去跑它自己的「卡死自动复位」
+                # （send_file 内部：active 但没有 outgoing/current 或 15 秒无进度 → 复位）。
+                # 状态一旦卡住，右键「发送到手机」就永远只进队列、什么都不发 ——
+                # 表现就是「单文件能发（文件传输页直连 send_file），文件夹发不了」。
+                # 现在一律先试 send_file()：它能发就发，真忙才排队。
+                if self.send_file(path, auto_accept=False, open_after=open_after):
+                    started += 1
+                else:
+                    # send_file 返回 False：要么真的忙，要么两个请求并发抢跑 → 排队等下一次机会
+                    self._pc_file_queue.append((path, open_after, False))
+                    queued += 1
+
+            total = started + queued
+            if total == 0:
+                return jsonify({'ok': False, 'error': '没有可发送的文件'}), 400
+
+            # ⚠️⚠️ 队列只会在「一次传输结束时」被推动（见 _flush_pc_file_queue 的调用点）。
+            #    如果文件是被排进队列的，而此刻**又没有传输在跑**，队列就永远不会被推动
+            #    —— 用户看到的是"点了发送什么也没发生"（2026-10-20 实测踩到）。
+            #    这里主动推一次；推完还是起不来就如实报错，别假装成功。
+            if queued and not self.file_transfer_active:
+                try:
+                    self._flush_pc_file_queue()
+                except Exception as e:
+                    self.log(f"[PC→手机] 推动发送队列失败: {e}")
+            if started == 0 and not self.file_transfer_active:
+                return jsonify({'ok': False,
+                                'error': '当前无法开始文件传输（请检查手机是否已连接）'}), 409
+
+            names = '、'.join(os.path.basename(p) for p in accepted[:3])
+            if len(accepted) > 3:
+                names += ' 等 %d 个' % len(accepted)
+            self.log(f"[PC→手机] 右键发送 {total} 个文件（立即 {started} / 排队 {queued}）: {names}")
+            # 主程序界面给个反馈（Flask 线程 emit → Qt 排队到主线程，安全）。
+            # ⚠️ 用 getattr 取信号：legacy 副本没有 ui_command，别在这里抛 AttributeError。
+            # ⚠️ 但主窗口可能藏在托盘里 → InfoBar 看不见，所以调用方（右键脚本）
+            #    还会自己弹一个短提示，见 send_to_phone._toast。
+            try:
+                sig = getattr(self, 'ui_command', None)
+                if sig is not None:
+                    sig.emit("toast:已发送 %d 个文件到手机%s" % (
+                        total, ("，%d 个排队中" % queued) if queued else ""))
+            except Exception:
+                pass
+            return jsonify({'ok': True, 'started': started, 'queued': queued,
+                            'rejected': rejected})
+
         @self.app.route('/api/local_ui', methods=['POST'])
         def local_ui():
             """本机其它进程请求主程序**开某个界面**（如控制面板）。
@@ -754,7 +909,8 @@ class ConnectionManager(QObject):
                     self.log(f"[PC→手机] 手机请求的文件不存在，忽略: {path}")
                 elif self.file_transfer_active:
                     # 已有传输在进行：排队（多选下载时否则只有第一个能成功）
-                    self._pc_file_queue.append((path, open_after))
+                    # auto_accept=True：手机点名的下载，不排队保留会变成"要再点一次确认"
+                    self._pc_file_queue.append((path, open_after, True))
                     self.log(f"[PC→手机] 已有传输在进行，排队等待: {os.path.basename(path)}"
                              f"（队列 {len(self._pc_file_queue)}）")
                 else:
@@ -763,7 +919,7 @@ class ConnectionManager(QObject):
                         self.log(f"[PC→手机] 手机请求文件: {path} → 已开始发送")
                     else:
                         # 可能是两个请求并发抢跑（手机端是多选循环发过来的）→ 排队等下一次机会
-                        self._pc_file_queue.append((path, open_after))
+                        self._pc_file_queue.append((path, open_after, True))
                         self.log(f"[PC→手机] 发送未开始，排队等待: {os.path.basename(path)}"
                                  f"（队列 {len(self._pc_file_queue)}）")
             elif action in ('send_file_head', 'file_send_head'):
@@ -774,7 +930,7 @@ class ConnectionManager(QObject):
                 
                 # Check for file conflict before starting receive
                 conflict_target = os.path.join(self.receive_dir, os.path.basename(file_name))
-                if os.path.exists(conflict_target) and self._auto_accept_receive:
+                if os.path.exists(conflict_target) and self._auto_accept_incoming():
                     # 「文件管理」页发起的下载：重名自动加序号后直接接收。
                     # 不能走下面的冲突询问流程 —— 那条路要求用户切到文件传输页做决策，
                     # 而下载是文件管理页里一步到位的操作，卡在这里等于「下载没反应」。
@@ -815,12 +971,19 @@ class ConnectionManager(QObject):
                     self._send_to_phone(conflict_msg)
                     # Do NOT emit file_receive_started yet; wait for phone's response
                 else:
-                    self._start_file_receive(file_id, file_name, file_size)
-                    self.file_receive_started.emit(file_name, file_size, file_id)
-                    # 由「文件管理」页发起的下载：自动确认，免去切到文件传输页手动点接受
-                    if self._auto_accept_receive:
-                        self._auto_accept_receive = False
+                    # 2026-10-20 用户实测：角标弹出、没点「接收」、文件还是进来了。
+                    # 根因：原来这里**无条件**先 _start_file_receive()，把 current_file_id 置好，
+                    # 而 /api/upload_file 只认 current_file_id —— 手机一旦开传块就会被照收。
+                    # 现在改成：只登记文件信息，等真正确认时才启动接收。
+                    self._pending_incoming[file_id] = (file_name, int(file_size or 0))
+                    if self._auto_accept_incoming():
+                        self._auto_accept_receive = False   # 只清一次性标记，不动用户设置
                         self.send_file_accept(file_id, os.path.basename(file_name))
+                    else:
+                        # 没开自动接收：手机在等我们确认。得让右下角提示窗显示
+                        # 「接收 / 拒绝」—— 否则用户根本不知道有文件来了
+                        # （主窗口平时藏在托盘里，文件传输页根本看不到）。
+                        self.file_receive_waiting.emit(file_id, file_name, file_size)
             elif action == 'transfer_control':
                 # 手机端发来的传输控制消息（暂停/继续/取消）
                 ctrl = body.get('ctrl', '')
@@ -1133,11 +1296,17 @@ class ConnectionManager(QObject):
             """PC→手机：流式发送整个文件（支持断点续传 Range 请求）"""
             self.log_phone_request("下载文件(流式)", f"file_id={file_id}")
             self.log(f"[download_file] 请求进入: file_id={file_id}, outgoing_file_id={self.outgoing_file_id}, outgoing_file_path={self.outgoing_file_path}, file_transfer_cancel={self.file_transfer_cancel}")
-            if not self.outgoing_file_path or self.outgoing_file_id != file_id:
-                self.log(f"[download_file] 404: outgoing_file_path={self.outgoing_file_path}, outgoing_file_id={self.outgoing_file_id} != file_id={file_id}")
-                return jsonify({'error': 'not found'}), 404
             file_path = self.outgoing_file_path
             file_size = self.outgoing_file_size
+            if not file_path or self.outgoing_file_id != file_id:
+                # 迟到/重复/乱序的下载请求 → 查近期发送记录再决定，别直接 404
+                _recent = self._recent_outgoing.get(file_id)
+                if _recent:
+                    file_path, file_size = _recent
+                    self.log(f"[download_file] 命中近期发送记录（迟到/重复请求）: file_id={file_id}, path={file_path}")
+                else:
+                    self.log(f"[download_file] 404: outgoing_file_path={self.outgoing_file_path}, outgoing_file_id={self.outgoing_file_id} != file_id={file_id}")
+                    return jsonify({'error': 'not found'}), 404
             if not os.path.exists(file_path):
                 self.log(f"[download_file] 404: 文件不存在 {file_path}")
                 return jsonify({'error': 'file not found'}), 404
@@ -1577,7 +1746,8 @@ class ConnectionManager(QObject):
     def _check_adb(self):
         """检测ADB设备并设置端口转发"""
         try:
-            result = subprocess.run([_ADB, 'devices'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=3)
+            result = subprocess.run([_ADB, 'devices'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=3,
+                                    creationflags=_CREATE_NO_WINDOW)
             lines = result.stdout.strip().split('\n')
             for line in lines[1:]:
                 if 'device' in line and 'unauthorized' not in line:
@@ -1952,11 +2122,22 @@ class ConnectionManager(QObject):
         手动点一次接受 —— 否则手机端会一直等确认，120 秒后自行放弃，看起来就是「下载无效」。
         """
         self._auto_accept_receive = True
+        self._auto_accept_receive_at = time.time()   # 打点，_AUTO_ACCEPT_TTL 后自动作废
         self.send_action("send_file_request", {"path": path})
         self.log(f"[手机→电脑] 请求下载手机文件: {path}")
 
     def send_file_accept(self, file_id, resolved_name=""):
-        """PC端确认接收文件（手机发送前等待此确认）"""
+        """PC端确认接收文件（手机发送前等待此确认）
+
+        2026-10-20 改：接收的真正启动放在这里，而不是 head 一进来就置 current_file_id。
+        这样「没点接受」时手机即便开始传块，/api/upload_file 也会因 file_id 不匹配而丢弃。
+        """
+        pending = self._pending_incoming.get(file_id)
+        if pending and self.current_file_id != file_id:
+            _name, _size = pending
+            self._start_file_receive(file_id, _name, _size)
+            self.file_receive_started.emit(_name, _size, file_id)
+            self._pending_incoming.pop(file_id, None)
         msg = {"token": self.secret_token, "activate": "send", "source": "pc",
                "data": {"action": "file_accept", "file_id": file_id, "resolved_name": resolved_name}}
         self._send_to_phone(msg)
@@ -2042,11 +2223,11 @@ class ConnectionManager(QObject):
         send_file 同时只允许一个传输，后面的请求会被"忙"挡掉。
         """
         while self._pc_file_queue and not self.file_transfer_active:
-            path, open_after = self._pc_file_queue.pop(0)
+            path, open_after, auto_accept = self._pc_file_queue.pop(0)
             if not os.path.exists(path):
                 self.log(f"[PC→手机] 排队中的文件已不存在，跳过: {path}")
                 continue
-            if self.send_file(path, auto_accept=True, open_after=open_after):
+            if self.send_file(path, auto_accept=auto_accept, open_after=open_after):
                 self.log(f"[PC→手机] 从队列继续发送: {os.path.basename(path)}"
                          f"（剩余 {len(self._pc_file_queue)}）")
             else:
@@ -2055,9 +2236,12 @@ class ConnectionManager(QObject):
                 break
 
     def send_file(self, file_path, auto_accept=False, open_after=False):
-        # auto_accept：让手机端收到文件头后直接开始接收（不再弹「开始下载」确认）。
-        #   用于「远程文件管理」页里手机点名要的文件 —— 那是用户主动点的下载，
-        #   再让他切到文件传输页点一次确认毫无意义。
+        # auto_accept：让手机端收到文件头后**直接开始接收**（不再弹「开始下载」确认）。
+        #   ⚠️ 2026-10-20 用户要求：这里**默认 False**，不要替对方做决定 ——
+        #      手机端有自己的「自动接收」开关，由它自己决定要不要点「开始下载」。
+        #      只有「远程文件管理」里手机**点名要**的文件才传 True
+        #      （那是用户主动点的下载，再让他切页点一次确认毫无意义）。
+        #      右键「发送到手机」走默认（和文件传输页完全同一套规则）。
         # open_after：收完后手机端自动用系统默认应用打开（「下载并打开」）。
         # 自动重置卡死状态：如果 file_transfer_active 为 True 但没有实际传输，重置
         if self.file_transfer_active:
@@ -2091,6 +2275,13 @@ class ConnectionManager(QObject):
         self.outgoing_file_path = file_path
         self.outgoing_file_id = file_id
         self.outgoing_file_size = file_size
+        # 记进「近期发送记录」，供迟到的 /api/download_file 请求兜底（见 _recent_outgoing）
+        try:
+            self._recent_outgoing[file_id] = (file_path, file_size)
+            while len(self._recent_outgoing) > 16:
+                self._recent_outgoing.pop(next(iter(self._recent_outgoing)))
+        except Exception:
+            pass
         self.transfer_in_progress = True
         self.file_transfer_active = True
         self.file_transfer_cancel = False
@@ -2101,6 +2292,14 @@ class ConnectionManager(QObject):
             self.file_transfer_progress.emit(file_id, 0, file_size, time.time())
         except Exception:
             pass
+        # 左下角提示窗要文件名（progress 只有 file_id/大小），所以单独发一个"开始发"事件。
+        # ⚠️ 只给**用户主动发起**的发送弹（右键「发送到手机」/ 文件传输页选文件）；
+        #    手机点名要的下载不弹 —— 那是手机那边的操作，电脑这头没必要再冒一个窗。
+        if not auto_accept:
+            try:
+                self.file_send_started.emit(file_id, file_name, file_size)
+            except Exception:
+                pass
 
         head_msg = {
             "token": self.secret_token, "activate": "send", "source": "pc",

@@ -11,7 +11,7 @@ from ui.compat import (CardWidget, TitleLabel, BodyLabel,
                             ListWidget, LineEdit, ProgressBar,
                             InfoBar, InfoBarPosition,
                             setFont, FluentIcon as FIF)
-from styles import get_theme, _c, set_item_text_color, dark_dialog_style, dark_msg_box
+from styles import get_theme, _c, set_item_text_color, dark_dialog_style
 
 
 class ConflictDialog(QDialog):
@@ -22,7 +22,7 @@ class ConflictDialog(QDialog):
 
     def __init__(self, filename, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("文件冲突")
+        self.setWindowTitle("PhoneHub 文件冲突")
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self.choice = ConflictDialog.SKIP
         self._setup_ui(filename)
@@ -125,6 +125,7 @@ class FileTransferPage(QWidget):
         actions_layout.addStretch()
         layout.addWidget(actions_frame)
 
+        # ── 自动接收开关已挪到「设置」页（2026-10-20 用户要求）──
         self.progress_frame = CardWidget()
         progress_layout = QVBoxLayout(self.progress_frame)
         progress_layout.setContentsMargins(16, 14, 16, 14)
@@ -636,8 +637,27 @@ class FileTransferPage(QWidget):
         # 接收完成不再弹独立提示框（用户要求删掉：页面里已有"已接收"记录，弹窗反而打断操作）
 
     def _on_receive_started(self, file_name, file_size, file_id):
-        # 手机端发来的文件：弹出重名选择（非阻塞），选择后由回调接受/拒绝
-        self._resolve_conflict_async(file_name, file_size, file_id)
+        """接收已开始 → 直接进「接收中」，进度条才会动。
+
+        ⚠️ 2026-10-20：这个信号现在只在**确认之后**才发（manager.send_file_accept 里）。
+        以前它在 head 一到就发，所以页面还在这儿弹「重名冲突」对话框、等用户选完才
+        置 _state="receiving"；现在冲突/接不接受都归 manager + 右下角角标管，页面再弹
+        第二套框就会让 _state 一直卡在 idle —— 结果就是进度条永远 0、看着「没用」。
+        """
+        self._current_file_name = file_name
+        self._current_file_size = file_size
+        self._state = "receiving"
+        self._last_done_file_id = None
+        self._progress_emitted = False
+        self._speed_samples.clear()
+        self._smooth_speed = 0.0
+        self._reset_completion_ui()
+        self._update_action_buttons(sending=True)
+        self.current_file_label.setText(f"接收中: {file_name}")
+        self.progress_bar.setValue(0)
+        self.speed_label.setText("等待手机上传...")
+        self.eta_label.setText("")
+        self.progress_frame.setVisible(True)
 
     def _on_file_sent(self, file_id):
         # PC端发送完成（手机确认 file_complete）
@@ -672,13 +692,18 @@ class FileTransferPage(QWidget):
         self._show_completion_ui()
 
     def _show_completion_ui(self):
-        """传输完成后：禁用选择/取消按钮，显示"完成"按钮让用户确认"""
+        """传输完成后：**不再要用户点「完成」**（2026-10-20 用户要求去掉这一步）。
+
+        以前这里会亮出 done_btn，用户必须点一下才把记录写进历史并复位 ——
+        用户明确说「去掉这个完成」，所以改成**自动归档 + 立即复位**。
+        ⚠️ 这和角标「等待 30 秒再关」是两回事，那个不动。
+        """
         self.send_file_btn.setEnabled(False)
         self.pause_btn.setEnabled(False)
         self.pause_btn.setText("暂停")
         self.cancel_btn.setEnabled(False)
-        self.done_btn.setVisible(True)
-        self.done_btn.setEnabled(True)
+        # 不显示 done_btn：直接把本次记录写进历史并回到空闲
+        self._on_done_clicked()
 
     # 收到文件的独立弹窗已按用户要求删除（_popup_file_received 已移除）。
     # 页面内的"已接收"记录保留，够看；需要时可用 text_share 那套弹窗类再加回来。

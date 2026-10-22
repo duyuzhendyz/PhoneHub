@@ -1,11 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="primary">#FF1976D2</color>
-    <color name="primary_dark">#FF0D47A1</color>
+    <color name="primary">#FF7FB2E5</color>
+    <color name="primary_dark">#FF4A7FB5</color>
     <color name="accent">#FF4CAF50</color>
     <color name="white">#FFFFFFFF</color>
     <color name="black">#FF000000</color>
-    <color name="bg_dark">#FF121212</color>
-    <color name="text_primary">#DDFFFFFF</color>
-    <color name="text_secondary">#80FFFFFF</color>
+
+    <!-- 与主项目一致的深色面 -->
+    <color name="bg_dark">#FF12161B</color>
+    <color name="card_bg">#FF1C2026</color>
+    <color name="card_stroke">#26FFFFFF</color>
+
+    <color name="text_primary">#FFE3E6EA</color>
+    <color name="text_secondary">#FFB6BCC4</color>
+    <color name="text_hint">#FF8A9099</color>
+
+    <color name="ok_green">#FF7BD88F</color>
+    <color name="warn_amber">#FFF2B8B5</color>
 </resources>

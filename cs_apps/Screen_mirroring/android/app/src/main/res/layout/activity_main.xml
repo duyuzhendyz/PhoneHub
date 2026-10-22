@@ -1,202 +1,286 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<!--
+  投屏测试 App 主界面（2026-10-22 重做，对齐 PhoneHub 主项目视觉）
+  · 外层 ScrollView：整页可上下滑动（用户反馈「无法向下滑动」）
+  · 分区用 bg_card 圆角卡片，和主项目卡片同款
+  · **所有 id 保持原样**，MainActivity 无需改动
+-->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:background="#FF121212"
-    android:padding="24dp"
-    android:gravity="center_horizontal">
+    android:fillViewport="true"
+    android:scrollbars="vertical"
+    android:background="@color/bg_dark">
 
-    <TextView
-        android:layout_width="wrap_content"
+    <LinearLayout
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="📺 投屏测试"
-        android:textColor="#FF00E676"
-        android:textSize="28sp"
-        android:textStyle="bold"
-        android:layout_marginBottom="8dp" />
+        android:orientation="vertical"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="20dp"
+        android:paddingBottom="28dp">
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="Screen Mirroring Test"
-        android:textColor="#80FFFFFF"
-        android:textSize="13sp"
-        android:layout_marginBottom="40dp" />
+        <!-- ══════ 标题 ══════ -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="投屏测试"
+            android:textColor="@color/text_primary"
+            android:textSize="26sp"
+            android:textStyle="bold" />
 
-    <!-- 状态显示 -->
-    <TextView
-        android:id="@+id/tvStatus"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="等待初始化..."
-        android:textColor="#FFBBBBBB"
-        android:textSize="15sp"
-        android:layout_marginBottom="24dp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="16dp"
+            android:text="Screen Mirroring Test · scrcpy / PhoneHub 双通道"
+            android:textColor="@color/text_hint"
+            android:textSize="12sp" />
 
-    <!-- 画质设置 -->
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="画质设置"
-        android:textColor="#FF999999"
-        android:textSize="12sp"
-        android:layout_marginBottom="6dp" />
+        <!-- ══════ 状态卡 ══════ -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp">
 
-    <Spinner
-        android:id="@+id/spinnerQuality"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="20dp" />
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="等待初始化..."
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
 
-    <!-- 音频质量设置 -->
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="音频质量设置"
-        android:textColor="#FF999999"
-        android:textSize="12sp"
-        android:layout_marginBottom="6dp" />
+            <TextView
+                android:id="@+id/tvFps"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:fontFamily="monospace" />
+        </LinearLayout>
 
-    <Spinner
-        android:id="@+id/spinnerAudio"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="20dp" />
+        <!-- ══════ 连接卡 ══════ -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp">
 
-    <!-- 投屏模式 -->
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="投屏模式（运行中可随时切换）"
-        android:textColor="#FF999999"
-        android:textSize="12sp"
-        android:layout_marginBottom="6dp" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="连接电脑"
+                android:textColor="@color/text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="10dp" />
 
-    <Spinner
-        android:id="@+id/spinnerMode"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="32dp" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="电脑 IP 地址"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
 
-    <!-- PC 地址输入 -->
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="电脑 IP 地址"
-        android:textColor="#FF999999"
-        android:textSize="12sp"
-        android:layout_marginBottom="6dp" />
+            <EditText
+                android:id="@+id/etPcIp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="192.168.3.9"
+                android:inputType="text"
+                android:textSize="15sp"
+                android:textColor="@color/text_primary"
+                android:layout_marginBottom="10dp" />
 
-    <EditText
-        android:id="@+id/etPcIp"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:hint="例：192.168.3.9"
-        android:text="192.168.3.9"
-        android:textColor="#FFFFFFFF"
-        android:textColorHint="#60FFFFFF"
-        android:inputType="textEmailAddress"
-        android:padding="12dp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="20dp"
-        android:textSize="16sp" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="端口（默认 5423）"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="端口（默认 5423）"
-        android:textColor="#FF999999"
-        android:textSize="12sp"
-        android:layout_marginBottom="6dp" />
+            <EditText
+                android:id="@+id/etPort"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="5423"
+                android:inputType="number"
+                android:textSize="15sp"
+                android:textColor="@color/text_primary"
+                android:layout_marginBottom="14dp" />
 
-    <EditText
-        android:id="@+id/etPort"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:text="5423"
-        android:inputType="number"
-        android:textColor="#FFFFFFFF"
-        android:textColorHint="#60FFFFFF"
-        android:padding="12dp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="32dp"
-        android:textSize="16sp" />
+            <Button
+                android:id="@+id/btnConnect"
+                android:layout_width="match_parent"
+                android:layout_height="52dp"
+                android:text="① 连接电脑"
+                android:textSize="15sp" />
 
-    <!-- 按钮区 -->
-    <Button
-        android:id="@+id/btnConnect"
-        android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:text="① 连接电脑"
-        android:textColor="#FFFFFFFF"
-        android:textSize="15sp"
-        android:background="#FF1976D2"
-        android:layout_marginBottom="12dp"
-        android:enabled="false" />
+            <Button
+                android:id="@+id/btnDisconnectAll"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:text="断开所有电脑"
+                android:textSize="13sp" />
+        </LinearLayout>
 
-    <Button
-        android:id="@+id/btnStartMirror"
-        android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:text="② 开始投屏录制"
-        android:textColor="#FF121212"
-        android:textSize="15sp"
-        android:background="#FF4CAF50"
-        android:layout_marginBottom="12dp"
-        android:enabled="false" />
+        <!-- ══════ 画质卡 ══════ -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp">
 
-    <Button
-        android:id="@+id/btnStopMirror"
-        android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:text="停止投屏"
-        android:textColor="#FFFFFFFF"
-        android:textSize="15sp"
-        android:background="#FFD32F2F"
-        android:enabled="false"
-        android:layout_marginBottom="12dp" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="画质与模式"
+                android:textColor="@color/text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="6dp" />
 
-    <Button
-        android:id="@+id/btnClearCache"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:text="清除授权缓存"
-        android:textColor="#FF999999"
-        android:textSize="13sp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="12dp" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="画质设置"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:layout_marginTop="8dp" />
 
-    <Button
-        android:id="@+id/btnAccessibility"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:text="启用无障碍（反向控制需要）"
-        android:textColor="#FFFFB74D"
-        android:textSize="13sp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="12dp" />
+            <Spinner
+                android:id="@+id/spinnerQuality"
+                android:layout_width="match_parent"
+                android:layout_height="48dp" />
 
-    <Button
-        android:id="@+id/btnDisconnectAll"
-        android:layout_width="match_parent"
-        android:layout_height="44dp"
-        android:text="断开所有电脑（多台同时连接时逐台①添加）"
-        android:textColor="#FF999999"
-        android:textSize="13sp"
-        android:background="#FF2A2A2A"
-        android:layout_marginBottom="24dp" />
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="音频质量设置"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:layout_marginTop="8dp" />
 
-    <!-- 帧率统计 -->
-    <TextView
-        android:id="@+id/tvFps"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:textColor="#FF00E676"
-        android:textSize="14sp"
-        android:layout_marginTop="8dp" />
+            <Spinner
+                android:id="@+id/spinnerAudio"
+                android:layout_width="match_parent"
+                android:layout_height="48dp" />
 
-</LinearLayout>
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="投屏模式（运行中可随时切换）"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:layout_marginTop="8dp" />
+
+            <Spinner
+                android:id="@+id/spinnerMode"
+                android:layout_width="match_parent"
+                android:layout_height="48dp" />
+        </LinearLayout>
+
+        <!-- ══════ 操作卡 ══════ -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp">
+
+            <Button
+                android:id="@+id/btnStartMirror"
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:text="② 开始投屏录制"
+                android:textSize="16sp" />
+
+            <Button
+                android:id="@+id/btnStopMirror"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="10dp"
+                android:text="停止投屏"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- ══════ 其他卡 ══════ -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="16dp"
+            android:layout_marginBottom="12dp">
+
+            <Button
+                android:id="@+id/btnAccessibility"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="启用无障碍（反向控制需要）"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnClearCache"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:text="清除授权缓存"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <!-- ══════ 日志卡 ══════ -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/bg_card"
+            android:padding="16dp"
+            android:layout_marginBottom="8dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="日志"
+                android:textColor="@color/text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="10dp" />
+
+            <Button
+                android:id="@+id/btnExportLog"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="导出日志到 Download/PhoneHubMirror"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnViewLog"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:text="查看最近的日志"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+    </LinearLayout>
+</ScrollView>

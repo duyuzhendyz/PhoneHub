@@ -2,9 +2,9 @@
 """本地自测：直接 HTTP 抓 /stream，判断有没有「撕裂」与「帧间隔不均」。
 
 撕裂的成因通常是**一个 MJPEG part 里塞了多个 JPEG**：
-服务端 `if _live_queue: continue` 会在一轮里连推多个帧，TCP/Nagle +
-服务端单次 write 就把它们粘成一个大 segment；客户端 `iter_content` 按
-65536 切块时可能从中间切开，导致正文头部/数据被截断或拼接错位。
+服务端单次 write 若把多帧粘成一个大 segment，TCP/Nagle 会让它们连续到达；
+客户端 `iter_content` 按 65536 切块时可能从中间切开，导致正文头部/数据
+被截断或拼接错位。
 
 另外还量化：
   · /stream 每秒推出多少帧（对比服务端真实解码帧率）

@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:android="http://schemas.android.com/apk/res/android">
-    <style name="Theme.MirrorTest" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#FF121212</item>
-        <item name="android:navigationBarColor">#FF121212</item>
-        <item name="android:windowBackground">#FF121212</item>
+
+    <!-- 2026-10-22：从 android:Theme.Material 换成 Material3，
+         这样普通 <Button>/<EditText>/<Spinner> 自动获得 M3 造型，
+         和 PhoneHub 主项目（同样是 M3 语义色）观感一致。 -->
+    <style name="Theme.MirrorTest" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:statusBarColor">#FF12161B</item>
+        <item name="android:navigationBarColor">#FF12161B</item>
+        <item name="android:windowBackground">#FF12161B</item>
+        <item name="colorPrimary">#FF7FB2E5</item>
+        <item name="colorOnPrimary">#FF10202F</item>
+        <item name="colorSurface">#FF12161B</item>
+        <item name="colorOnSurface">#FFE3E6EA</item>
+        <item name="colorOnSurfaceVariant">#FFB6BCC4</item>
     </style>
+
 </resources>

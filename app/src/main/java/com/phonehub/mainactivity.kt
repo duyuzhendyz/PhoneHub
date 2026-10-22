@@ -38,6 +38,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import android.text.Editable
@@ -3465,13 +3466,50 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     /** 正在后台生成缩略图的路径，避免同一张图被反复起线程。 */
     private val thumbPending = HashSet<String>()
 
-    /** 缩略图占位图：生成不出来时也显示一个稳定的图标，而不是留一块空白。 */
+    /** 缩略图占位底色：生成不出来时也别留一块空白。 */
     private fun thumbPlaceholder(): android.graphics.drawable.Drawable? = try {
         android.graphics.drawable.ColorDrawable(
             resolveAttrColor(com.google.android.material.R.attr.colorSurfaceVariant)
         )
     } catch (_: Exception) {
         null
+    }
+
+    /**
+     * 预览加载不出来时的兜底**缩略图图标**（2026-10-20 用户要求）。
+     *
+     * 以前这一格只是 [thumbPlaceholder] 的一块纯色 —— 用户看到的是"空白格子"，
+     * 分不清是图片、视频还是压缩包。现在按扩展名叠一个类型图标上去，
+     * 既当"正在生成"的占位，也当"生成失败"的最终样子。
+     */
+    private fun thumbFallback(path: String): android.graphics.drawable.Drawable? {
+        return try {
+            val res = when (path.substringAfterLast('.', "").lowercase()) {
+                "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic" -> android.R.drawable.ic_menu_gallery
+                "mp4", "mkv", "avi", "mov", "3gp", "webm", "ts" -> android.R.drawable.ic_media_play
+                "mp3", "flac", "wav", "aac", "ogg", "m4a", "amr" -> android.R.drawable.ic_media_play
+                "apk" -> android.R.drawable.ic_menu_save
+                "zip", "rar", "7z", "tar", "gz", "xz" -> android.R.drawable.ic_menu_save
+                "txt", "log", "md", "pdf", "doc", "docx", "xls", "xlsx",
+                "ppt", "pptx", "csv", "json", "xml" -> android.R.drawable.ic_menu_agenda
+                else -> android.R.drawable.ic_menu_info_details
+            }
+            val bg = thumbPlaceholder()
+            val icon = androidx.core.content.ContextCompat.getDrawable(this, res)
+            if (icon == null) {
+                bg
+            } else {
+                val layers = android.graphics.drawable.LayerDrawable(arrayOf(bg, icon))
+                val inset = (18 * resources.displayMetrics.density).toInt()
+                try {
+                    layers.setLayerInset(1, inset, inset, inset, inset)
+                } catch (_: Exception) {
+                }
+                layers
+            }
+        } catch (_: Exception) {
+            thumbPlaceholder()
+        }
     }
 
     /**
@@ -3571,8 +3609,10 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                         // 也就是用户报的「缩略图失常消失，即使文件还在」。
                         // 现在：先放稳定的占位底色，命中缓存直接设图；
                         // 没命中就走后台生成，好了再回主线程刷新这一行。
-                        img.setImageDrawable(thumbPlaceholder())
+                        // 先放「类型缩略图」：生成中时它是占位，生成失败就停在它上面
+                        // （2026-10-20 用户要求：无法加载预览时显示缩略图，别留空白格）
                         img.setImageBitmap(null)
+                        img.setImageDrawable(thumbFallback(item.localPath.ifEmpty { item.thumb }))
                         requestHistoryThumb(item, cacheKey)
                     }
                 }
@@ -3728,6 +3768,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         v.findViewById<Button>(R.id.pauseFileBtn)?.applyDarkTheme()
         v.findViewById<Button>(R.id.cancelFileBtn)?.applyDarkTheme()
         v.findViewById<Button>(R.id.doneFileBtn)?.applyDarkTheme()
+
+        // 「自动接收」开关已挪到「设置」页（2026-10-20 用户要求），见 _setupSettingsPage()
 
         // 首次进入时从 SharedPreferences 加载历史
         if (fileHistory.isEmpty()) loadFileHistory()
@@ -7290,6 +7332,23 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             ).show()
         }
 
+        // 「自动接收」开关（2026-10-20 从文件页挪到设置页）：开 = 电脑发来的文件直接下载，
+        // 不弹「开始下载」；关 = 要手动点一下才开始。
+        // ⚠️ 监听必须**先挂上再 setChecked**，否则 setChecked 会回调一次监听、
+        //    在初始化时白写一遍存储（也容易在别处误触发 toast）。
+        // ⚠️ 布局里是 MaterialSwitch，但 M3 继承自 CompoundButton，用同一个 R.id 即可。
+        val swAutoRecv = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.zXAutoReceiveFile)
+        swAutoRecv?.isChecked = ConnectionManager.isAutoReceiveEnabled()
+        swAutoRecv?.setOnCheckedChangeListener { _, checked ->
+            ConnectionManager.setAutoReceiveEnabled(this, checked)
+            Toast.makeText(
+                this,
+                if (checked) "已开启自动接收：电脑发来的文件直接下载"
+                else "已关闭自动接收：需要点「开始下载」",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
         // ===== 界面背景 =====
         AppBackground.load(this)
         val tvBgStatus = v.findViewById<TextView>(R.id.tvBgStatus)
@@ -7916,16 +7975,21 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                     // 进度被清空 - 区分完成/取消/中断
                     speedSamples.clear()
                     if (ConnectionManager.transferCompleted.value) {
-                        // 真正完成：显示"完成"按钮
+                        // 真正完成：**不再要用户点「完成」**（2026-10-20 用户要求去掉这一步）。
+                        // 以前这里亮出 doneFileBtn，用户必须点一下才写历史 + 复位；
+                        // 现在直接自动归档 + 复位，页面立刻回到空闲。
+                        // ⚠️ 这和「角标等 30 秒再关」是两回事，那个不动。
                         v.findViewById<ProgressBar>(R.id.fileProgress)?.progress = 100
-                        v.findViewById<Button>(R.id.cancelFileBtn)?.isEnabled = false
-                        v.findViewById<Button>(R.id.pauseFileBtn)?.isEnabled = false
-                        v.findViewById<Button>(R.id.pauseFileBtn)?.text = "暂停"
-                        v.findViewById<Button>(R.id.selectFileBtn)?.isEnabled = true
-                        v.findViewById<Button>(R.id.doneFileBtn)?.visibility = View.VISIBLE
-                        v.findViewById<Button>(R.id.doneFileBtn)?.isEnabled = true
                         val nameView = v.findViewById<TextView>(R.id.fileNameText)
-                        nameView?.text = "${lastTransferDir}完成: ${nameView?.text ?: ""}"
+                        val raw = nameView?.text?.toString() ?: ""
+                        nameView?.text = "${lastTransferDir}完成: $raw"
+                        val record = raw
+                            .removePrefix("发送中: ").removePrefix("接收中: ")
+                            .removePrefix("发送完成: ").removePrefix("接收完成: ")
+                        if (record.isNotEmpty() && record != "等待传输..." && record != "已取消") {
+                            addFileHistory(record, lastTransferDir)
+                        }
+                        resetFileTransferUi(v)
                     } else {
                         // 取消/中断：重置界面到空闲状态，允许选择新文件
                         v.findViewById<ProgressBar>(R.id.fileProgress)?.progress = 0
@@ -8631,6 +8695,37 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             }
 
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+
+        // ── H.264 硬件编码总开关 / eco 省带宽档（2026-10-18 补 UI 入口）──
+        // 这两个 setter 以前全仓零调用：用户无法在编码器异常时关回 JPEG 路径，
+        // eco 档也成了死代码。照 7281-7291 行 zWMirrorDebug 的既有 pattern 写。
+        // ⚠️ MaterialSwitch 必须写全包路径：老式 <Switch> 会被 inflate 成
+        //    android.widget.Switch，拿不到 M3 造型（与 page_settings.xml 一致）。
+        val swH264 = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.zWMirrorH264)
+        swH264?.isChecked = PhoneHubMirrorService.isH264Enabled(this)
+        swH264?.setOnCheckedChangeListener { _, checked ->
+            PhoneHubMirrorService.setH264Enabled(this, checked)
+            // setter 内部只在服务运行中才触发 requestRebuildDisplay；未运行时改开关
+            // 只写 prefs，下次启动投屏自然生效，无需在这里额外处理。
+            Toast.makeText(
+                this,
+                if (checked) "已开启 H.264 硬件编码（CPU 占用低、帧率高）"
+                else "已关闭 H.264，回退逐帧 JPEG",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        val swEco = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.zWMirrorEco)
+        swEco?.isChecked = PhoneHubMirrorService.isEcoTier(this)
+        swEco?.setOnCheckedChangeListener { _, checked ->
+            PhoneHubMirrorService.setEcoTier(this, checked)
+            Toast.makeText(
+                this,
+                if (checked) "已开启省带宽档（720×1560 / 800Kbps 封顶，忽略清晰度）"
+                else "已关闭省带宽档，恢复按清晰度投屏",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 

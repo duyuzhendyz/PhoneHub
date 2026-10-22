@@ -159,7 +159,7 @@ class MirrorService : Service() {
                 }
                 apply()
             }
-            Log.i(TAG, "已保存 MediaProjection 授权结果（永不超时）")
+            MirrorLog.i(TAG, "已保存 MediaProjection 授权结果（永不超时）")
         }
 
         /** 从 SharedPreferences 恢复授权结果 */
@@ -183,7 +183,7 @@ class MirrorService : Service() {
                 } else null
                 Pair(code, data)
             } catch (e: Exception) {
-                Log.e(TAG, "恢复授权结果失败", e)
+                MirrorLog.e(TAG, "恢复授权结果失败", e)
                 null
             }
         }
@@ -192,7 +192,7 @@ class MirrorService : Service() {
         fun clearProjectionResult(context: Context) {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             prefs.edit().clear().apply()
-            Log.i(TAG, "已清除缓存的授权结果")
+            MirrorLog.i(TAG, "已清除缓存的授权结果")
         }
 
         /** 获取画质级别（0-3） */
@@ -384,6 +384,9 @@ class MirrorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // 日志**最先**起来：之后服务里的每一行都会同时落盘（2026-10-21 用户要求）
+        MirrorLog.init(this)
+        MirrorLog.i(TAG, "MirrorService.onCreate: pid=${android.os.Process.myPid()}")
         instance = this
         createNotificationChannel()
         startForegroundCompat()
@@ -414,7 +417,7 @@ class MirrorService : Service() {
             }
             ACTION_STOP_MIRROR -> stopMirror()
             else -> {
-                Log.w(TAG, "收到空指令，收尾退出")
+                MirrorLog.w(TAG, "收到空指令，收尾退出")
                 finishLoop()
             }
         }
@@ -458,9 +461,9 @@ class MirrorService : Service() {
         } else {
             senders.add(PcSender(pcIp, pcPort))
         }
-        Log.i(TAG, "目标 PC: $senders")
+        MirrorLog.i(TAG, "目标 PC: $senders")
 
-        Log.i(TAG, "当前设置: 画质级别=${MirrorService.getQualityLevel(this)} (JPEG质量=$currentJpegQuality, 分辨率宽度=${MirrorService.getCurrentResolutionWidth(this)}), 音频级别=${MirrorService.getAudioLevel(this)} (采样率=$currentAudioSampleRate, 块大小=${currentAudioChunkMs}ms)")
+        MirrorLog.i(TAG, "当前设置: 画质级别=${MirrorService.getQualityLevel(this)} (JPEG质量=$currentJpegQuality, 分辨率宽度=${MirrorService.getCurrentResolutionWidth(this)}), 音频级别=${MirrorService.getAudioLevel(this)} (采样率=$currentAudioSampleRate, 块大小=${currentAudioChunkMs}ms)")
 
         try {
             val mpMgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -504,7 +507,7 @@ class MirrorService : Service() {
                 }
             }, NO_FRAME_NOTICE_MS)
         } catch (e: Throwable) {
-            Log.e(TAG, "启动投屏失败", e)
+            MirrorLog.e(TAG, "启动投屏失败", e)
             sendResult("投屏异常: ${e.javaClass.simpleName}: ${e.message}")
             finishLoop()
         }
@@ -560,7 +563,7 @@ class MirrorService : Service() {
                 try {
                     encodeAndEnqueue(img, capturedAt)
                 } catch (e: Throwable) {
-                    Log.e(TAG, "处理帧失败", e)
+                    MirrorLog.e(TAG, "处理帧失败", e)
                 } finally {
                     img.close()
                 }
@@ -577,10 +580,10 @@ class MirrorService : Service() {
                 teardownDisplay()
                 return false
             }
-            Log.i(TAG, "虚拟屏 ${capW}x$capH @${capDpi}dpi（真机 ${realW}x$realH @${realDpi}dpi）")
+            MirrorLog.i(TAG, "虚拟屏 ${capW}x$capH @${capDpi}dpi（真机 ${realW}x$realH @${realDpi}dpi）")
             true
         } catch (e: Throwable) {
-            Log.e(TAG, "创建虚拟屏失败", e)
+            MirrorLog.e(TAG, "创建虚拟屏失败", e)
             teardownDisplay()
             false
         }
@@ -744,6 +747,7 @@ class MirrorService : Service() {
     private fun uploadFrame(s: PcSender, data: ByteArray, tsMs: Long, seq: Long): String? {
         return try {
             val conn = URL("http://${s.ip}:${s.port}/upload").openConnection() as HttpURLConnection
+            MirrorAuth.apply(conn)                      // 5423 强制鉴权，不带 token 一律 401
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.connectTimeout = 3000
@@ -787,6 +791,16 @@ class MirrorService : Service() {
         val deliverFps = if (dt > 0) (okCount - lastOkSnapshot) * 1000.0 / dt else 0.0
         lastOkSnapshot = okCount
         lastOkSnapshotTs = now
+
+        // 每秒一条落盘统计（用户要求「超级详细」）：直接对着日志就能判断瓶颈在哪
+        MirrorLog.i(
+            TAG,
+            "STAT fps 采集=%.1f 送达=%.1f | ok=%d 失败=%d 丢帧=%d 队列=%d | 尺寸=%dx%d | 转=%dms 压=%dms 传=%dms".format(
+                captureFps, deliverFps, okCount, failCount, droppedCount,
+                senders.sumOf { it.frameQ.size }, capW, capH,
+                msConvert.toInt(), msCompress.toInt(), msUpload.toInt()
+            )
+        )
 
         val i = Intent(ACTION_FPS_UPDATE)
         i.putExtra("capfps", captureFps)
@@ -857,9 +871,9 @@ class MirrorService : Service() {
                 wifiLock = wm.createWifiLock(mode, "PhoneHub:MirrorWifi")
                     .apply { setReferenceCounted(false); acquire() }
             }
-            Log.i(TAG, "防卡顿双锁已持有 (CPU + Wi-Fi LowLatency)")
+            MirrorLog.i(TAG, "防卡顿双锁已持有 (CPU + Wi-Fi LowLatency)")
         } catch (e: Throwable) {
-            Log.w(TAG, "持有双锁失败: ${e.message}")
+            MirrorLog.w(TAG, "持有双锁失败: ${e.message}")
         }
     }
 
@@ -896,11 +910,11 @@ class MirrorService : Service() {
      */
     private fun startAudioCapture(mp: MediaProjection) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            Log.w(TAG, "Android ${Build.VERSION.SDK_INT} < 29，不支持 AudioPlaybackCapture")
+            MirrorLog.w(TAG, "Android ${Build.VERSION.SDK_INT} < 29，不支持 AudioPlaybackCapture")
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Log.w(TAG, "缺少 RECORD_AUDIO 权限，跳过内部录音")
+            MirrorLog.w(TAG, "缺少 RECORD_AUDIO 权限，跳过内部录音")
             sendResult("未授予录音权限，本次只录画面")
             return
         }
@@ -927,7 +941,7 @@ class MirrorService : Service() {
                 -1
             }
             if (minBuf <= 0 && rate != 48000) {
-                Log.w(TAG, "设备不支持 ${rate}Hz 采集，内部录音回退 48000Hz")
+                MirrorLog.w(TAG, "设备不支持 ${rate}Hz 采集，内部录音回退 48000Hz")
                 sendResult("设备不支持 ${rate}Hz，录音回退 48kHz")
                 rate = 48000
                 currentAudioSampleRate = 48000   // 同步给 postAudioStart，PC 端按实际率处理
@@ -955,7 +969,7 @@ class MirrorService : Service() {
                     .setAudioPlaybackCaptureConfig(cfg)
                     .build()
             } catch (e: Throwable) {
-                Log.w(TAG, "${rate}Hz AudioRecord 建立失败: ${e.message}")
+                MirrorLog.w(TAG, "${rate}Hz AudioRecord 建立失败: ${e.message}")
                 null
             }
             if (rec != null && rec.state != AudioRecord.STATE_INITIALIZED) {
@@ -964,7 +978,7 @@ class MirrorService : Service() {
             }
             if (rec == null && rate != 48000) {
                 // 高采样率初始化失败，最后回退 48000Hz 再试一次
-                Log.w(TAG, "${rate}Hz 初始化失败，内部录音回退 48000Hz")
+                MirrorLog.w(TAG, "${rate}Hz 初始化失败，内部录音回退 48000Hz")
                 sendResult("设备不支持 ${rate}Hz，录音回退 48kHz")
                 rate = 48000
                 currentAudioSampleRate = 48000
@@ -987,14 +1001,14 @@ class MirrorService : Service() {
                         .setAudioPlaybackCaptureConfig(cfg)
                         .build()
                 } catch (e: Throwable) {
-                    Log.w(TAG, "48000Hz 回退也失败: ${e.message}")
+                    MirrorLog.w(TAG, "48000Hz 回退也失败: ${e.message}")
                     null
                 }
                 if (rec != null) chunkBytesActual = fbChunk
             }
             if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
                 rec?.release()
-                Log.w(TAG, "AudioRecord 初始化失败（设备不支持或被占用）")
+                MirrorLog.w(TAG, "AudioRecord 初始化失败（设备不支持或被占用）")
                 sendResult("内部录音不可用（本次只录画面）")
                 return
             }
@@ -1010,20 +1024,20 @@ class MirrorService : Service() {
             // （它的 message 是 null，日志里只看到"失败: null"，极难排查）。
             audioThread = Thread({
                 try {
-                    if (!postAudioStart()) Log.w(TAG, "通知 PC 开始录音失败，仍继续采集")
+                    if (!postAudioStart()) MirrorLog.w(TAG, "通知 PC 开始录音失败，仍继续采集")
                     rec.startRecording()
                     audioRunning = true
-                    Log.i(TAG, "内部录音已启动 ${currentAudioSampleRate}Hz 立体声 16bit (块 $effectiveChunk 字节)")
+                    MirrorLog.i(TAG, "内部录音已启动 ${currentAudioSampleRate}Hz 立体声 16bit (块 $effectiveChunk 字节)")
                     for (s in senders) {
                         Thread({ audioSenderLoop(s) }, "audio-send-${s.ip}").start()
                     }
                     audioLoop(rec, effectiveChunk)
                 } catch (e: Throwable) {
-                    Log.e(TAG, "录音线程异常: ${e.javaClass.name}: ${e.message}", e)
+                    MirrorLog.e(TAG, "录音线程异常: ${e.javaClass.name}: ${e.message}", e)
                 }
             }, "audio-capture").also { it.start() }
         } catch (e: Throwable) {
-            Log.e(TAG, "启动内部录音失败: ${e.javaClass.name}: ${e.message}", e)
+            MirrorLog.e(TAG, "启动内部录音失败: ${e.javaClass.name}: ${e.message}", e)
             sendResult("内部录音启动失败: ${e.javaClass.simpleName}")
         }
     }
@@ -1036,7 +1050,7 @@ class MirrorService : Service() {
             val n = try {
                 rec.read(buf, 0, chunkBytes, AudioRecord.READ_BLOCKING)
             } catch (e: Throwable) {
-                Log.w(TAG, "录音读取异常: ${e.message}")
+                MirrorLog.w(TAG, "录音读取异常: ${e.message}")
                 -1
             }
             if (n <= 0) {
@@ -1058,11 +1072,11 @@ class MirrorService : Service() {
                 audioOkCount++
                 audioBytes += n
                 if (audioOkCount == 1 || audioOkCount % 25 == 0) {
-                    Log.i(TAG, "录音已推 $audioOkCount 块 / ${audioBytes / 1024} KB")
+                    MirrorLog.i(TAG, "录音已推 $audioOkCount 块 / ${audioBytes / 1024} KB")
                 }
             }
         }
-        Log.i(TAG, "录音线程结束 ok=$audioOkCount fail=$audioFailCount bytes=$audioBytes")
+        MirrorLog.i(TAG, "录音线程结束 ok=$audioOkCount fail=$audioFailCount bytes=$audioBytes")
     }
 
     /** 每台 PC 一个音频发送线程：从自己的队列取块上传，失败只影响自己 */
@@ -1081,7 +1095,7 @@ class MirrorService : Service() {
                 s.consecFail++
                 s.fail++
                 s.lastErr = lastAudioErr
-                Log.w(TAG, "[$s] 音频上传失败(${s.consecFail}): $lastAudioErr")
+                MirrorLog.w(TAG, "[$s] 音频上传失败(${s.consecFail}): $lastAudioErr")
                 if (s.consecFail >= MAX_CONSEC_FAIL) {
                     s.alive = false
                     sendResult("[$s] 音频连续失败，已停止向它发送")
@@ -1160,7 +1174,7 @@ class MirrorService : Service() {
         val y = (fy.coerceIn(0f, 1f) * dm.second).toInt() + offy
         showTapMarker(x.toFloat(), y.toFloat())
         if (!MirrorAccessibilityService.tap(x.toFloat(), y.toFloat())) {
-            Log.w(TAG, "点击注入失败：无障碍服务未开启（设置→无障碍→投屏测试）")
+            MirrorLog.w(TAG, "点击注入失败：无障碍服务未开启（设置→无障碍→投屏测试）")
             sendResult("点击注入失败：请开启无障碍服务（设置→无障碍→投屏测试）")
         }
     }
@@ -1178,7 +1192,7 @@ class MirrorService : Service() {
         mainHandler.postDelayed({ showTapMarker(x2.toFloat(), y2.toFloat()) }, ms.toLong().coerceAtMost(3000))
         if (!MirrorAccessibilityService.swipe(x1.toFloat(), y1.toFloat(),
                 x2.toFloat(), y2.toFloat(), ms.toLong().coerceIn(150, 3000))) {
-            Log.w(TAG, "滑动注入失败：无障碍服务未开启（设置→无障碍→投屏测试）")
+            MirrorLog.w(TAG, "滑动注入失败：无障碍服务未开启（设置→无障碍→投屏测试）")
             sendResult("滑动注入失败：请开启无障碍服务（设置→无障碍→投屏测试）")
         }
     }
@@ -1211,7 +1225,7 @@ class MirrorService : Service() {
                     try { wm.removeView(v) } catch (_: Throwable) {}
                 }, 450)
             } catch (e: Throwable) {
-                Log.w(TAG, "悬浮标记失败: ${e.message}")
+                MirrorLog.w(TAG, "悬浮标记失败: ${e.message}")
             }
         }
     }
@@ -1222,6 +1236,7 @@ class MirrorService : Service() {
             val ok = try {
                 val conn = URL("http://${s.ip}:${s.port}/audio_start?rate=$currentAudioSampleRate&ch=2&bits=16")
                     .openConnection() as HttpURLConnection
+                MirrorAuth.apply(conn)                       // /audio_start 也要鉴权
                 conn.requestMethod = "POST"
                 conn.connectTimeout = 3000
                 conn.readTimeout = 3000
@@ -1231,7 +1246,7 @@ class MirrorService : Service() {
                 r
             } catch (e: Exception) {
                 lastAudioErr = "${e.javaClass.name}: ${e.message}"
-                Log.w(TAG, "[${s.ip}] audio_start 失败: $lastAudioErr")
+                MirrorLog.w(TAG, "[${s.ip}] audio_start 失败: $lastAudioErr")
                 false
             }
             anyOk = anyOk || ok
@@ -1242,6 +1257,7 @@ class MirrorService : Service() {
     private fun postAudioChunk(s: PcSender, data: ByteArray, len: Int, seq: Long): Boolean {
         return try {
             val conn = URL("http://${s.ip}:${s.port}/audio").openConnection() as HttpURLConnection
+            MirrorAuth.apply(conn)                       // /audio 也要鉴权
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.connectTimeout = 3000
@@ -1283,7 +1299,7 @@ class MirrorService : Service() {
      * 服务可能因为系统撤销授权等原因已经不在推帧，但通知还挂着，必须照样能收工。
      */
     private fun stopMirror() {
-        Log.i(TAG, "stopMirror: isRunning=$isRunning, ok=$okCount, fail=$failCount")
+        MirrorLog.i(TAG, "stopMirror: isRunning=$isRunning, ok=$okCount, fail=$failCount")
         isRunning = false
         notifyPcStop()
         releaseCapture()
@@ -1301,15 +1317,16 @@ class MirrorService : Service() {
             for (s in senders) {
                 try {
                     val conn = URL("http://${s.ip}:${s.port}/stop").openConnection() as HttpURLConnection
+                    MirrorAuth.apply(conn)                    // /stop 也要鉴权
                     conn.requestMethod = "POST"
                     conn.connectTimeout = 2000
                     conn.readTimeout = 2000
                     conn.setFixedLengthStreamingMode(0)
                     conn.responseCode
                     conn.disconnect()
-                    Log.i(TAG, "已通知 $s 停止录制")
+                    MirrorLog.i(TAG, "已通知 $s 停止录制")
                 } catch (e: Exception) {
-                    Log.w(TAG, "通知 $s 停止失败: ${e.message}")
+                    MirrorLog.w(TAG, "通知 $s 停止失败: ${e.message}")
                 }
             }
         }.start()

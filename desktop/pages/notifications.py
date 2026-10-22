@@ -53,7 +53,7 @@ QTabBar::tab:hover {{
 class NotificationPopupDialog(QDialog):
     def __init__(self, notif, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("通知详情")
+        self.setWindowTitle("PhoneHub 通知详情")
         self.notif = notif
         self._action_result = None
         self._open_app = False
@@ -202,7 +202,7 @@ class NotificationPopupDialog(QDialog):
 class BlacklistDialog(QDialog):
     def __init__(self, blacklist, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("黑名单管理")
+        self.setWindowTitle("PhoneHub 黑名单管理")
         self.blacklist = list(blacklist)
         self.setStyleSheet(dark_dialog_style())
         self._setup_ui()

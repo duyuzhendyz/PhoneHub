@@ -95,9 +95,15 @@ class CameraWindow(QWidget):
         self.manager = manager
         self.mode = mode
         if mode == "phone":
-            self.setWindowTitle("手机摄像头")
+            self.setWindowTitle("PhoneHub 手机摄像头")
         else:
-            self.setWindowTitle("电脑摄像头预览")
+            self.setWindowTitle("PhoneHub 电脑摄像头预览")
+        # 标题栏/任务栏图标（QApplication 上设过会继承；显式一次防构造顺序问题）
+        try:
+            from styles import apply_app_icon
+            apply_app_icon(self)
+        except Exception:
+            pass
         self._pix = QPixmap()
         self._latest_frame = None
         self._last_pc_frame_ref = None  # 上次解码的电脑摄像头帧引用（判重，避免同帧重复解码）

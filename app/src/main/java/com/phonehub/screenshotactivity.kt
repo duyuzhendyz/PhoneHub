@@ -58,6 +58,10 @@ class ScreenshotActivity : AppCompatActivity() {
     private var projectionManager: MediaProjectionManager? = null
     private var projection: MediaProjection? = null
     private var projectionService: ScreenCaptureService? = null
+    //: 本次截图是**借用投屏服务缓存的授权**（不是自己申请来的）。
+    //  ⚠️ 借来的投影**绝对不能 stop()** —— 一停就把正在进行的投屏也杀了，
+    //     而且下次投屏又要重新授权。释放时只还 VirtualDisplay/ImageReader。
+    private var borrowedHeldProjection = false
     // 提为成员：Activity 中途销毁（onDestroy）时兜底释放，避免 VirtualDisplay/ImageReader 泄漏
     private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
     private var imageReader: android.media.ImageReader? = null
@@ -95,6 +99,19 @@ class ScreenshotActivity : AppCompatActivity() {
             return
         }
         try {
+            // ★ 2026-10-21 用户要求：**投屏授权过一次就复用**，不要每次都弹框。
+            //   投屏服务把 MediaProjection 缓存在 heldProjection（进程级），
+            //   有就直接借来截图；没有才走系统授权。
+            val held = PhoneHubMirrorService.heldProjection
+            if (held != null) {
+                Log.i(TAG, "复用投屏已缓存的 MediaProjection 授权，不弹框")
+                borrowedHeldProjection = true
+                projection = held
+                hint.text = "正在截图..."
+                doScreenshot()
+                return
+            }
+            Log.i(TAG, "没有可复用的投屏授权，请求系统截屏授权")
             startActivityForResult(projectionManager!!.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
         } catch (e: Exception) {
             Log.e(TAG, "createScreenCaptureIntent failed", e)
@@ -155,7 +172,10 @@ class ScreenshotActivity : AppCompatActivity() {
             // 通过 ImageReader 拿到一帧
             val ir = android.media.ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 2)
             imageReader = ir
-            projection?.registerCallback(object : MediaProjection.Callback() {}, Handler(Looper.getMainLooper()))
+            // 借来的投影不注册回调控件（同一个 MediaProjection 上反复注册会累积回调）
+            if (!borrowedHeldProjection) {
+                projection?.registerCallback(object : MediaProjection.Callback() {}, Handler(Looper.getMainLooper()))
+            }
             val vd = projection?.createVirtualDisplay(
                 "PhoneHubScreenshot", w, h, dpi,
                 android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
@@ -165,6 +185,11 @@ class ScreenshotActivity : AppCompatActivity() {
             if (vd == null) {
                 ir.close()
                 imageReader = null
+                // 借来的授权用不了（例如系统要求 mediaProjection 前台服务）→ 退回弹框
+                if (borrowedHeldProjection) {
+                    fallbackToConsent()
+                    return
+                }
                 releaseProjection()
                 finish()
                 return
@@ -198,6 +223,11 @@ class ScreenshotActivity : AppCompatActivity() {
             }, Handler(Looper.getMainLooper()))
         } catch (e: RuntimeException) {
             Log.e(TAG, "doScreenshot failed", e)
+            // 借来的授权用不了 → 退回正常授权流程，别直接失败
+            if (borrowedHeldProjection) {
+                fallbackToConsent()
+                return
+            }
             releaseProjection()
             finish()
         }
@@ -253,8 +283,19 @@ class ScreenshotActivity : AppCompatActivity() {
         }
     }
 
-    /** 归还截图对共享投影的使用权；旧系统仍由 Activity 直接停止实例。 */
+    /**
+     * 归还截图对投影的使用权；旧系统仍由 Activity 直接停止实例。
+     *
+     * ⚠️ 若引用是借来的投屏授权（[borrowedHeldProjection]），**绝不能 stop**：
+     *    一停会把正在进行的投屏一起杀掉，而且下次投屏又要重新授权。
+     *    这种情况只清掉本类的引用，VirtualDisplay / ImageReader 由调用方释放。
+     */
     private fun releaseProjection() {
+        if (borrowedHeldProjection) {
+            borrowedHeldProjection = false
+            projection = null
+            return
+        }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
             projectionService?.releaseProjection(this)
             projectionService = null
@@ -262,6 +303,25 @@ class ScreenshotActivity : AppCompatActivity() {
             try { projection?.stop() } catch (_: RuntimeException) {}
         }
         projection = null
+    }
+
+    /**
+     * 复用投屏授权失败 → 退回正常的系统授权流程。
+     *
+     * 典型原因：Android 10+ 要求调用方有 `mediaProjection` 类型的前台服务在跑，
+     * 而投屏已停、前台服务也没了 → `createVirtualDisplay` 抛 SecurityException。
+     * 这种情况下让用户重新点一次授权框，比直接失败好。
+     */
+    private fun fallbackToConsent() {
+        borrowedHeldProjection = false
+        projection = null
+        try {
+            hint.text = "需要截屏权限..."
+            startActivityForResult(projectionManager!!.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        } catch (e: Exception) {
+            Log.e(TAG, "fallback createScreenCaptureIntent failed", e)
+            finish()
+        }
     }
 
     override fun onDestroy() {

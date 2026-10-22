@@ -51,6 +51,15 @@ import cv2
 import numpy as np
 from PIL import Image
 
+# 黑框修复：本进程（pythonw）里所有子进程都不许弹控制台窗口，见 nowin.py。
+# 本文件既可能被桌面端当模块 import（那时补丁已经打过了，幂等），
+# 也可能被 `python mirror_server.py` 直接跑，所以这里也要装一次。
+try:
+    import nowin
+    nowin.install()
+except Exception:
+    pass
+
 # ── 配置 ──────────────────────────────────────────────
 PORT = int(os.environ.get("PHONEHUB_MIRROR_PORT", "5423"))
 
@@ -88,6 +97,20 @@ _TOKEN_CACHE = {"value": None, "mtime": 0.0}
 DEFAULT_SECRET_TOKEN = "541881452418845"   # 与 connection_manager.DEFAULT_SECRET_TOKEN 一致
 
 
+# ⚠️ HTTP/1.1 keep-alive（2026-10-22，帧率问题重点排查项）。
+#    Werkzeug 开发服务器默认 protocol_version = "HTTP/1.0"，**每个响应后强制关连接** ——
+#    手机端每发一帧都要新建一条 TCP（三次握手 + TIME_WAIT 堆积）。实测跑一会儿
+#    `netstat` 就有**几千条** TIME_WAIT，帧率被连接建立开销拖死，客户端设的
+#    `Connection: keep-alive` 完全无效（服务端先关了）。
+#    提成 1.1 之后连接可复用，客户端的 HttpURLConnection 池才真正生效。
+#    ⚠️ 两条启动路径（桌面 app 内的 make_server / 单独跑本文件的 app.run）都要用它。
+from werkzeug.serving import WSGIRequestHandler as _WSGIRequestHandler
+
+
+class KeepAliveHandler(_WSGIRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+
 def get_secret_token():
     """读 desktop/settings.json 的 secret_token；仅在文件 mtime 变化时重读，避免每请求读盘。"""
     settings_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
@@ -95,7 +118,11 @@ def get_secret_token():
         mtime = os.path.getmtime(settings_file)
     except OSError:
         mtime = 0.0
-    if mtime != _TOKEN_CACHE["mtime"]:
+    # ⚠️ 必须加 `or _TOKEN_CACHE["value"] is None`（2026-10-22 实测踩到）：
+    #    settings.json 不存在时 mtime = 0.0，而缓存初值也是 mtime=0.0、value=None，
+    #    于是 `0.0 != 0.0` 为假 → **永远不初始化** → token 恒为 None → 所有请求 401。
+    #    主项目里桌面目录有 settings.json 所以没暴露；独立跑（测试专用 server.py）必踩。
+    if mtime != _TOKEN_CACHE["mtime"] or _TOKEN_CACHE["value"] is None:
         token = None
         if mtime:
             try:
@@ -194,8 +221,13 @@ def _drain_remote_cmds():
 # 直接把收到的原始 JPEG 字节存下来推给浏览器：零解码、零重编码，
 # 显示实时画面几乎不增加任何开销。
 LIVE_FPS = 60             # /stream 检查新帧的频率上限（只是循环频率，没新帧不会真推）
+_LIVE_POLL_SEC = 0.001     # /stream 事件驱动轮询粒度（1ms）。见 gen() 里 v3 的注释：
+                         # Windows 上 cond.wait 不吃 timeBeginPeriod，只能短轮询。
 MAX_LIVE_CLIENTS = 4      # 同时在看的浏览器上限，防止把 CPU 拖垮
-LIVE_KEEPALIVE_SEC = 3.0  # 超过这么久没有新帧就重发一次上一帧，防止流被中间层掐断
+# 超过这么久没有新帧就重发一次上一帧，防止流被中间层掐断。
+# 2026-10-18 P0-1：3.0 → 1.0。事件驱动后"没新帧"的间隔本来就会被 wait(timeout)
+# 兜住，1s 的重发既足够让中间层不断流，又不会在真的掉帧时把延迟拖到 3 秒。
+LIVE_KEEPALIVE_SEC = 1.0
 
 
 # ⚠️⚠️ 必须把 Windows 定时器精度提到 1ms（2026-10-18 找到的帧率杀手）
@@ -402,23 +434,10 @@ _live_ts = 0.0
 _live_clients = 0
 _live_recv_count = 0
 _live_count_snapshot = 0
+_live_seq = 0               # 每写一帧 +1（单调序号，/stream 的事件驱动靠它判断"来过新帧"）
 _live_last_count_ts = 0.0
 _live_fps = 0.0
 
-# ⚠️ 待推帧队列（2026-10-18 关键修正）。
-# 【为什么必须有它】H.264 路径下手机端把多个 NAL 合并成一批发，
-#   一个 HTTP 请求里含 6~8 帧。这些帧解码后在**几微秒内**连续到达，
-#   若只是覆盖 _live_jpeg，/stream 生成器按 60Hz 轮询时只能看到最后一个值
-#   → 显示帧率被钉死在"请求数/秒"（实测 8.6fps）。
-#   正确做法：解码出的每一帧入队，/stream 每次迭代**取一帧**发出去，
-#   队列让帧在时间上错开，显示帧率才能跟上编码帧率（60fps）。
-#
-# ⚠️ 2026-10-18 抗抖动缓冲（目标 2）：队列项升级为三元组
-#    `(jpg_bytes, recv_ts, seq)`，不再只存 jpg 字节：
-#      · recv_ts：帧在服务端解码完成的时刻 → /stream 用它算节奏
-#      · seq    ：单调序号 → 判别旧帧/乱序
-#    /stream 里按"节拍器"吐帧，把网络抖动摊平（详见该处的实现注释）。
-_live_queue = deque(maxlen=64)
 _live_seq = 0                 # 帧序号（单调递增；写入方必须 global 声明）
 
 # 抗抖动缓冲的深度范围（帧）。为什么 2~5：
@@ -502,11 +521,13 @@ def _update_live(jpeg_bytes, size):
     """记下最新一帧，供 /stream 和 /frame.jpg 使用（零解码）"""
     global _live_jpeg, _live_w, _live_h, _live_bytes, _live_ts, _live_is_tiles
     global _live_recv_count, _live_count_snapshot, _live_last_count_ts, _live_fps
+    global _live_seq
 
     now = time.monotonic()
     with _live_lock:
         _live_jpeg = jpeg_bytes
         _live_is_tiles = False          # 这是完整 JPEG
+        _live_seq += 1                  # /stream 的事件驱动轮询靠它判断"来过新帧"
         _live_w, _live_h = size
         _live_bytes = len(jpeg_bytes)
         _live_ts = now
@@ -527,6 +548,7 @@ def _update_live_tiles(header, body, fw, fh):
     """
     global _live_tiles, _live_is_tiles, _live_w, _live_h, _live_bytes, _live_ts
     global _live_recv_count, _live_count_snapshot, _live_last_count_ts, _live_fps
+    global _live_seq
 
     now = time.monotonic()
     with _live_lock:
@@ -538,6 +560,7 @@ def _update_live_tiles(header, body, fw, fh):
             "h": fh,
         }
         _live_is_tiles = True
+        _live_seq += 1              # 同 _update_live：/stream 轮询的判据
         _live_w, _live_h = fw, fh
         _live_bytes = len(body)
         _live_ts = now
@@ -678,7 +701,7 @@ def _finish_recording_locked():
         "received": got,
         "duration": round(dur, 1),
         "fps": OUTPUT_FPS,
-        "measured_fps": _measured_fps,
+        "measured_fps": (_measured_fps or _live_fps),   # H.264 路径不更新 _arrivals，回落到真实 live fps
         "popped": _popped_count,
         "qdrop": _queue_dropped,
     })
@@ -1490,16 +1513,7 @@ _h264_frames_decoded = 0
 _h264_broken = False         # 启动失败就停用，避免每帧重开
 _h264_reader = None          # 读解码结果的线程
 _h264_reader_run = False
-# ⚠️ 解码帧**队列**（2026-10-18 关键修正）：
-#   解码线程能出 60 帧/秒，但 HTTP 请求只有 ~10 个/秒（因为手机端把多个 NAL
-#   合并成一批发）。如果只取"请求到达那一刻的最新一帧"，每秒就只更新 10 次显示
-#   → 实测 live.fps 卡在 8.6。所以解码出的每一帧都要入队。
-#
-# ⚠️ 队列只有 **_live_queue** 一套（2026-10-18 统一）。曾有第二个 _h264_queue
-#    专门给解码线程用，但 /stream 读的是 _live_queue → 解码出的帧全进了没人读的队列，
-#    画面永远停在第一帧。不要再引入第二套队列。
-_h264_dropped = 0               # 队列满时丢掉的帧数（统计用）
-_h264_last_jpg = None           # 最近一帧 JPEG（供录制/元信息用，不参与显示队列）
+_h264_last_jpg = None           # 最近一帧 JPEG（供录制/元信息用，不参与显示链路）
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1518,7 +1532,6 @@ def _ingest_cast_bgr(bgr):
 
     显示源是 **_live_jpeg**（/stream 每 tick 取它推出），和 H.264 解码路径一致：
     帧经 `_update_live` 覆盖进 `_live_jpeg`，窗口进程读到的是最新画面。
-    （`_live_queue` 是早前"队列+节拍器"方案的历史遗留，已无人消费，别再往里推。）
     """
     try:
         import cv2
@@ -1699,7 +1712,7 @@ def _h264_reader_loop(p, w, h):
     #    漏写时下面的赋值只会创建一个**局部变量**，模块级的 _h264_last_jpg 永远是 None，
     #    于是 /upload 的 H.264 分支拿到 last=None → 既不算 decoded、也不更新 _live_jpeg，
     #    表现为「帧解出来了但画面一直停在第一帧」。
-    global _h264_frames_decoded, _h264_dropped, _h264_last_jpg, _live_seq
+    global _h264_frames_decoded, _h264_last_jpg, _live_seq
     buf = bytearray()
     out = p.stdout
     read = getattr(out, "read1", None) or out.read
@@ -1728,8 +1741,7 @@ def _h264_reader_loop(p, w, h):
             del buf[:e + 2]
             # ⚠️ 锁顺序：先放掉 _h264_lock，再调 _update_live（内部自己加 _live_lock）。
             #    绝不要嵌套两把锁（否则与其它路径的加锁顺序相反就会死锁）。
-            # 显示源是 _live_jpeg（/stream 每 tick 取它推出）；
-            # `_live_queue` 是早前"队列+节拍器"的历史遗留，已无人消费，不再往里推。
+            # 显示源是 _live_jpeg（/stream 每 tick 取它推出）。
             with _h264_lock:
                 _h264_frames_decoded += 1
                 _h264_last_jpg = jpg
@@ -1747,12 +1759,12 @@ def _h264_push(data):
        _h264_push 持锁 → p.stdin.write()
          → ffmpeg 若因 stdout 管道满而阻塞（读线程没排空），它就不再读 stdin
            → stdin 管道也满 → write() 永久阻塞，**而它仍持着 _h264_lock**
-         → 读取线程要更新计数/队列需同一把锁 → 双方永久等待 = 死锁，
+         → 读取线程要更新计数需同一把锁 → 双方永久等待 = 死锁，
            表现为：ffmpeg 进程在但 CPU 空闲、received=0、画面不动。
        现在改成：锁只保护"读/写这几个引用"，真正的 stdin.write 在锁外做。
 
-    另：解码结果由 [_h264_reader_loop] 直接追加到 **_live_queue**（/stream 唯一
-    消费的那个队列），deque.append 自身线程安全，这里只负责喂数据。
+    另：解码结果由 [_h264_reader_loop] 直接调 `_update_live()` 覆盖进
+    `_live_jpeg` / `_live_seq`（/stream 的权威写端），这里只负责把裸流喂进管道。
     """
     w = int(request.headers.get("X-Frame-W") or 0)
     h = int(request.headers.get("X-Frame-H") or 0)
@@ -1894,18 +1906,11 @@ def upload_frame():
         ok, err = _h264_push(data)
         if not ok:
             return jsonify({"error": err}), 400
-        # 解出的帧已由解码线程入队 _live_queue，/stream 会逐帧推出。
-        # 这里只更新"最新一帧"的元信息（尺寸/字节数/fps 统计）。
+        # 解码线程已直接调用 _update_live 写入 _live_jpeg/_live_seq（权威写端）。
+        # 这里只在录制中才解码成 BGR 供录制用。
         with _h264_lock:
             last = _h264_last_jpg
-            fw, fh = _h264_w, _h264_h
         if last:
-            with _live_lock:
-                _live_jpeg = last
-                _live_is_tiles = False
-                _live_w, _live_h = fw, fh
-                _live_bytes = len(last)
-                _live_ts = time.monotonic()
             # 录制仍需要真实像素：只在录制中才解码成 BGR（不录制时完全不解码）
             with _lock:
                 need_bgr = _recording
@@ -2032,7 +2037,7 @@ def upload_frame():
         "received": _frame_count,
         "written": _written_count,
         "out_fps": OUTPUT_FPS,
-        "measured_fps": _measured_fps,
+        "measured_fps": (_measured_fps or _live_fps),   # H.264 路径不更新 _arrivals，回落到真实 live fps
     }
     cmds = _drain_remote_cmds()
     if cmds:
@@ -2061,7 +2066,7 @@ def api_status():
             "received": _frame_count if _recording else 0,
             "written": _written_count if _recording else 0,
             "out_fps": OUTPUT_FPS,
-            "measured_fps": _measured_fps,
+            "measured_fps": (_measured_fps or _live_fps),   # H.264 路径不更新 _arrivals，回落到真实 live fps
             "elapsed": round(time.monotonic() - _rec_start, 1) if _recording else 0,
             "active_client": _active_client,
             # 最近一次上报的投屏模式（0=音视频 1=仅音频 2=仅画面），
@@ -2188,7 +2193,40 @@ def stream():
                                b"Content-Type: image/jpeg\r\n"
                                b"Content-Length: " + str(len(jpg)).encode() + b"\r\n\r\n"
                                + jpg + b"\r\n")
-                time.sleep(1.0 / LIVE_FPS)
+                # ── 等待下一帧（2026-10-18 P0-1：事件驱动）──────────────────
+                #
+                # 【演进过程，别再走回头路】
+                #   v1  time.sleep(1.0/LIVE_FPS) 固定睡 16.67ms
+                #       → 与写端 95Hz 覆盖被 GIL 抖动耦合，读端节奏被拉到 31ms 级。
+                #   v2  with _live_cond: _live_cond.wait(timeout=1.0/LIVE_FPS)
+                #       → 实测**反而更慢**：本机 cond.wait(16.7ms) 中位数 31.3ms，
+                #          而同进程 time.sleep(16.7ms) 只要 17.5ms。
+                #          ⚠️ 根因：Windows 上 threading.Condition.wait() / Event.wait()
+                #            走的是锁+CVP 路径，**不吃 timeBeginPeriod(1)**，
+                #            照样被 15.6ms 粗定时器量化；而 Sleep() 吃。
+                #            实测对照（python38, timeBeginPeriod(1) 生效后）：
+                #              cond.wait   31.3ms   Event.wait 31.4ms
+                #              time.sleep   17.5ms   ctypes Sleep(17) 17.7ms
+                #   v3  现在这个：短轮询 + 序号跳变检测（下面）
+                #
+                # 【v3 做法】以 1ms 粒度轮询"帧序号是否变过"，最多等到一帧时间：
+                #   · 有新帧 → 立刻醒（实测 min 0.01ms），不等满 16.67ms；
+                #   · 没新帧 → 最多睡到 1.0/LIVE_FPS，行为与 v1 的上限一致。
+                #   既不引入队列/节拍器（2026-10-18 实测延迟 3~4 秒，已废弃），
+                #   也不动覆盖模型与 `jpg is not last` 去重。
+                #
+                # ⚠️ 为什么用 _live_seq 而不是 _live_ts 判断"来过新帧"：
+                #   单调计数器不会漏判；_live_ts 相同时间戳的两帧会被当成没更新。
+                with _live_lock:
+                    seq0 = _live_seq
+                deadline = time.monotonic() + 1.0 / LIVE_FPS
+                while True:
+                    with _live_lock:
+                        if _live_seq != seq0:
+                            break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(_LIVE_POLL_SEC)
         finally:
             with _live_lock:
                 _live_clients -= 1
@@ -2299,15 +2337,23 @@ def start_server_thread(port=None, host="0.0.0.0"):
         #    Windows 的 15.6ms 粗定时器量化成 31ms（帧率会掉到 32fps）。
         _raise_timer_resolution()
         try:
-            from werkzeug.serving import make_server
-            _http_server = make_server(host, PORT, app, threaded=True)
+            # ⚠️ 用 waitress，不用 Werkzeug 开发服务器（2026-10-22 实测结论）。
+            #    Werkzeug 2.2 的 dev server **强制 `Connection: close`** —— 即使按文档把
+            #    `WSGIRequestHandler.protocol_version` 提成 "HTTP/1.1"，响应头照样是 close、
+            #    socket 每帧重建（实测 http.client 两次请求都拿到新 socket）。
+            #    后果：手机每发一帧就新建一条 TCP，跑一会儿 netstat 几千条 TIME_WAIT，
+            #    帧率被连接建立开销拖死。waitress 原生支持 HTTP/1.1 keep-alive，
+            #    主服务 58627 本来就在用它（requirements 已钉 waitress==3.0.0）。
+            from waitress import create_server
+            _http_server = create_server(app, host=host, port=PORT, threads=8,
+                                         channel_timeout=120, connection_limit=200)
         except Exception as e:
             print(f"[投屏服务] 启动失败: {e}")
             return False
         # 服务刚起来时，本进程还没有自己的窗口 → 此时存在的 live_window 都是上次遗留的孤儿
         _kill_stale_live_windows()
         _ensure_threads()
-        _server_thread = threading.Thread(target=_http_server.serve_forever,
+        _server_thread = threading.Thread(target=_http_server.run,
                                           daemon=True, name="mirror-http")
         _server_thread.start()
         print("=" * 50)
@@ -2357,7 +2403,11 @@ def stop_server():
     if server is None:
         return
     try:
-        server.shutdown()
+        # waitress 用 close() 停服务（Werkzeug 的 Server 才是 shutdown()）
+        try:
+            server.close()
+        except Exception:
+            server.shutdown()
         server.server_close()
         print("[投屏服务] 已停止")
     except Exception as e:
@@ -2413,4 +2463,8 @@ if __name__ == "__main__":
     print(f"  输出帧率: 固定 {OUTPUT_FPS} fps")
     print(f"  输出目录: {os.path.abspath(OUTPUT_DIR)}")
     print("=" * 50)
-    app.run(host="0.0.0.0", port=PORT, threaded=True)
+    # 单独跑本文件时也走 waitress（和桌面 app 内嵌路径一致），
+    # 否则这一条仍会落在 Werkzeug dev server 上、没有 keep-alive。
+    from waitress import serve as _wserve
+    _wserve(app, host="0.0.0.0", port=PORT, threads=8,
+            channel_timeout=120, connection_limit=200)

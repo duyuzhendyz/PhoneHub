@@ -155,6 +155,14 @@ demo_build/.edgeprofile/
 .gradle-home/
 .gradle-saved/
 .kotlin-daemon/
+# ⚠️ 下划线版也要列：构建实际用的是 GRADLE_USER_HOME=F:\PhoneHub\.gradle_home
+#   （见 .workbuddy/memory/2026-10-19.md 的 Gradle 配方），
+#   只忽略连字符版会让这个 1~2GB 的缓存变成"未跟踪"，一次 git add -A 就炸（历史上 GH001）。
+.gradle_home/
+# 构建期临时目录（TEMP/TMP 被指到这里，见同上的 Gradle 配方）
+.tmp/
+# Android SDK 的本地增量缓存（构建时生成）
+.android/
 
 # SSH 私钥与配置（敏感信息，绝不入库）
 .ssh/

@@ -1,6 +1,14 @@
-flask>=2.0.0
-opencv-python>=4.5.0
-numpy>=1.19.0
-Pillow>=8.0.0
-requests>=2.25.0
-sounddevice>=0.4.0
+# 投屏测试专用电脑端（2026-10-22 同步自 PhoneHub desktop）
+#   server.py          <- desktop/mirror_server.py   （waitress + keep-alive + 鉴权 + H.264）
+#   live_window.py     <- desktop/live_window.py     （PyQt5「手机屏幕」窗口，含投屏B/scrcpy）
+#   screen_mirror_page.py <- desktop/pages/screen_mirror.py
+flask>=2.0
+waitress==3.0.0
+opencv-python
+numpy
+pillow
+PyQt5
+PyQt-Fluent-Widgets
+pyaudiowpatch
+mss
+requests

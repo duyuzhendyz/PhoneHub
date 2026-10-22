@@ -22,6 +22,9 @@
         android:text="选择文件发送"
         android:layout_marginBottom="8dp" />
 
+    <!-- 「自动接收」开关已挪到「设置」页（2026-10-20 用户要求）。
+         这里保留 selectFileBtn 作为发送入口。 -->
+
     <LinearLayout
         android:id="@+id/fileProgressContainer"
         android:layout_width="match_parent"

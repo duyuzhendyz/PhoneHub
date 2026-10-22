@@ -189,6 +189,27 @@
                 android:textSize="11sp"
                 android:layout_marginTop="4dp" />
 
+            <!-- 「自动接收」（2026-10-20 用户要求挪到设置页）：
+                 开 = 电脑发来的文件直接下载，不再弹「开始下载」；关 = 要手动点一下才开始。
+                 ⚠️ 必须用 MaterialSwitch（老式 <Switch> 拿不到 M3 造型）；
+                    颜色由 refreshAccentWidgets() 按 M3 语义设，不在 XML 写死。 -->
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/zXAutoReceiveFile"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="自动接收电脑发来的文件"
+                android:textColor="?attr/colorOnSurface"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="开启后电脑发来的文件直接下载；关闭则要手动点「开始下载」。"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="11sp"
+                android:layout_marginTop="4dp" />
+
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

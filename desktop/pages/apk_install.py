@@ -210,7 +210,7 @@ class ApkInstallPage(QWidget):
 
         # 创建深色模式传输进度弹窗
         self._wifi_transfer_dialog = QDialog(self)
-        self._wifi_transfer_dialog.setWindowTitle("正在传输 APK")
+        self._wifi_transfer_dialog.setWindowTitle("PhoneHub 正在传输 APK")
         self._wifi_transfer_dialog.setModal(True)
         self._wifi_transfer_dialog.setFixedSize(400, 150)
         self._wifi_transfer_dialog.setStyleSheet(dark_dialog_style())

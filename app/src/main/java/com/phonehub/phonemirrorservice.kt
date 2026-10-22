@@ -42,6 +42,7 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -178,6 +179,31 @@ class PhoneHubMirrorService : Service() {
          */
         private const val ABR_MIN_BPS = 800_000
         private const val ABR_MAX_BPS = 6_000_000
+        /**
+         * 抗抖动档的 ABR 下限（P1-3）。
+         *
+         * 原来抗抖动档把 abrMin 设成 500_000（比通用下限还低 300k）。
+         * 但省带宽档的设计目标是「720×1560 @800Kbps 封顶」——
+         * 降到 500k 会让这个档位失去"抗抖动"的意义（更糊、且并未省到
+         * 更多带宽，H.264 在极低码率下块噪严重）。现在与 [ECO_MAX_BPS]
+         * 对齐成同一个 800k：这一档的码率就是**恒定 800k**，
+         * 只受 ABR 的升降微调，不会被一路压到 500k。
+         */
+        private const val ABR_ECO_MIN_BPS = 800_000
+        /**
+         * RTT 采样的下限（ms）（P1-1）。
+         *
+         * elapsedRealtime() 是毫秒级时钟，局域网内 32KB 的 POST 常常
+         * **不足 1ms** 就完成。老代码把 rtt <= 0 的样本整批丢弃，
+         * 结果是"链路越好越采不到样"，EWMA 停在历史高位 → ABR 误判拥塞 →
+         * 码率被打到底。见 [measureRtt] 的说明。
+         */
+        private const val ABR_RTT_FLOOR_MS = 1.0
+        /**
+         * RTT 采样的上限（ms）。超过视为超时/失败，不进 EWMA。
+         * 原来硬编码 2000.0，提成常量便于统一调整。
+         */
+        private const val ABR_RTT_MAX_MS = 2000.0
 
         // ── 增量传输（瓦片差分）参数 ──
         /**
@@ -634,10 +660,29 @@ class PhoneHubMirrorService : Service() {
     private var abrLastChangeAt = 0L        // 上次改码率的时刻（限流用）
 
     /** 记录一次上传请求的 RTT。 */
+    /**
+     * 记录一次上传请求的 RTT（P1-1：补下限保护）。
+     *
+     * ⚠️ 为什么必须设下限：`uploadFrame()` 里 t0/t1 都用
+     *    `SystemClock.elapsedRealtime()`，而这是**毫秒级**时钟。
+     *    局域网内一个 32KB 批次的 POST 常常 **< 1ms**（连接复用 + 本地回环），
+     *    于是 elapsedRealtime() 两次读数相等 → rtt == 0.0。
+     *    老代码 `if (rtt <= 0.0) return` 把这批样本**整批丢弃**，
+     *    后果不是"少几个样本"而是：链路越好、丢得越干净 ——
+     *    弱网时反而能正常采样（RTT 大），好链路时一个样本都不进，
+     *    EWMA 长期停在很久以前的高位值上 → ABR 永远认为在拥塞 →
+     *    码率被打到底（[ABR_MIN_BPS]）且再也升不回来。
+     *
+     *    现在：0 < rtt < 下限 的样本按 [ABR_RTT_FLOOR_MS] 计入
+     *    （它们确实代表"很快"，这正是升档需要的证据），
+     *    只有 rtt <= 0（时钟回拨/异常）和 > 上限（超时失败）才丢弃。
+     */
     private fun measureRtt(t0: Long, t1: Long) {
         if (!usingH264) return
-        val rtt = (t1 - t0).toDouble()
-        if (rtt <= 0.0 || rtt > 2000.0) return     // 过滤异常值（含超时失败）
+        var rtt = (t1 - t0).toDouble()
+        if (rtt <= 0.0 || rtt > ABR_RTT_MAX_MS) return   // 时钟异常 / 超时失败：丢弃
+        // 亚毫秒采样记成下限值（见上面的说明），否则好链路永远采不到样本
+        if (rtt < ABR_RTT_FLOOR_MS) rtt = ABR_RTT_FLOOR_MS
         synchronized(abrLock) {
             if (abrRttCount == 0) {
                 abrRttEwma = rtt            // 第一个样本直接当基准
@@ -645,6 +690,30 @@ class PhoneHubMirrorService : Service() {
                 abrRttEwma = abrRttEwma * 0.8 + rtt * 0.2
             }
             abrRttCount++
+        }
+    }
+
+    /**
+     * ABR 状态复位（P1-2）。
+     *
+     * ⚠️ 为什么需要：`abrGoodStreak`（连续"好"样本次数）在**跨投屏会话**
+     *    之间不会自动清零。上一次投屏攒到 11 次好样本，用户停止投屏、
+     *    换个网络重新开始，第二次第 1 个好样本就让 streak 到 12 →
+     *    **立刻升档**，"谨慎进攻"的语义完全失效（网络还没探明白就加码率，
+     *    紧接着又拥塞降档，画面质量"呼吸"）。
+     *
+     *    setupDisplay() 每次建虚拟屏都会调它，所以"重置分辨率/方向/
+     *    H.264 开关"这些重建路径也一并覆盖到了。
+     */
+    private fun resetAbrState(bps: Int, eco: Boolean) {
+        synchronized(abrLock) {
+            abrBitrate = bps
+            abrMin = if (eco) ABR_ECO_MIN_BPS else ABR_MIN_BPS
+            abrMax = if (eco) ECO_MAX_BPS else ABR_MAX_BPS
+            abrRttCount = 0
+            abrRttEwma = 0.0
+            abrGoodStreak = 0
+            abrLastChangeAt = 0L
         }
     }
 
@@ -681,15 +750,49 @@ class PhoneHubMirrorService : Service() {
                 if (abrGoodStreak > 0) abrGoodStreak--
             }
 
+            // ══════════════════════════════════════════════════════════
+            // 【P1-3】抗抖动档必须**硬顶** ECO_MAX_BPS。
+            //
+            // 老代码只 `coerceIn(abrMin, abrMax)`，而 abrMax 是在
+            // setupDisplay() 里按 eco 开关设的。问题是 abrMax/abrMin 是
+            // **跨会话残留的实例字段**：用户开着抗抖动档投一次（abrMax=800k），
+            // 停止 → 关掉抗抖动档 → 重新开始，setupDisplay() 确实会重设
+            // abrMax=6M；但若中途只切了画质档位（走 applySettingsAndRebuild →
+            // teardownDisplay → setupDisplay）且此时 eco 仍开着，
+            // 那么 abrMax 仍是 800k —— 这是对的。
+            //
+            // 真正的漏洞在**回退/异常路径**：万一 setupDisplay 没被走到
+            // （例如上次投屏以异常收尾、abrMax 停在旧值），或者用户
+            // 在 ABR 已经升上去之后才打开抗抖动档，abrBitrate 可能是 6M，
+            // 而降档是 ×0.8 逐级往下走 —— 要连续 4~5 次拥塞判定才压到 800k，
+            // 这段时间里"抗抖动"档实际跑在 6M/3.8M/2.4M/1.5M，
+            // 完全违背这一档"恒定 800k"的设计目标。
+            //
+            // 现在：除了 coerceIn，再显式取一次 min(ECO_MAX_BPS)，
+            // 保证抗抖动档下**任何路径**都不会超过 800k。
+            // ══════════════════════════════════════════════════════════
             target = target.coerceIn(abrMin, abrMax)
+            if (isEcoTierActive) target = minOf(target, ECO_MAX_BPS)
             if (target == abrBitrate) return
             abrBitrate = target
             abrLastChangeAt = now
             enc.setBitrate(target)
-            Log.i(TAG, "[ABR] RTT ewma=%.1fms → 码率 %d kbps"
-                    .format(rtt, target / 1000))
+            Log.i(TAG, "[ABR] RTT ewma=%.1fms → 码率 %d kbps%s"
+                    .format(rtt, target / 1000,
+                            if (isEcoTierActive) "（抗抖动档硬顶 ${ECO_MAX_BPS / 1000}k）" else ""))
         }
     }
+
+    /**
+     * 抗抖动档是否处于生效状态（P1-3）。
+     *
+     * 与 [isEcoTier]（静态读 SharedPreferences）的区别：这里看的是
+     * **当前这次投屏**实际生效的档位，由 setupDisplay() 在建虚拟屏时
+     * 写入。用它的原因：SharedPreferences 可能在投屏运行中被用户改掉，
+     * 而 ABR 决策必须基于"当前编码器实际在跑的档位"，否则会把
+     * 用户刚关掉的档位限制继续套在编码器上。
+     */
+    @Volatile private var isEcoTierActive = false
 
     // ── NAL 批量合并（2026-10-18）──
     // ⚠️ 批状态**不是**类字段：每个上传线程在 uploadLoop 里各持一份局部变量。
@@ -714,7 +817,7 @@ class PhoneHubMirrorService : Service() {
         @Volatile var alive = true
         @Volatile var ok = 0L
         @Volatile var fail = 0
-        @Volatile var consecFail = 0
+        val consecFail = AtomicInteger(0)   // P1-2：3 个 upload 线程 + 音频线程并发 ++，@Volatile 不保证原子性
         @Volatile var lastErr: String? = null
         override fun toString() = "$ip:$port"
     }
@@ -737,13 +840,15 @@ class PhoneHubMirrorService : Service() {
     private var lastAppliedRotation = -1
 
     // ── 统计（给界面看，用来定位瓶颈） ──
-    private var okCount = 0
-    private var failCount = 0
-    private var consecFail = 0
-    private var capturedCount = 0
-    private var droppedCount = 0
-    private var lastOkSnapshot = 0
-    private var lastOkSnapshotTs = 0L
+    // P1-3：以下变量被多个线程读写（upload 线程写 okCount/failCount，
+    // drain 线程写 capturedCount，采集线程写 droppedCount，reportStats
+    // 在任意线程读全部），缺 @Volatile 会导致可见性缺失 + 脏读。
+    @Volatile private var okCount = 0
+    @Volatile private var failCount = 0
+    @Volatile private var capturedCount = 0
+    @Volatile private var droppedCount = 0
+    @Volatile private var lastOkSnapshot = 0
+    @Volatile private var lastOkSnapshotTs = 0L
 
     @Volatile private var msConvert = 0L
     @Volatile private var msCompress = 0L
@@ -758,8 +863,8 @@ class PhoneHubMirrorService : Service() {
      * span 算出负数 → `span < 1000` 恒成立 → **整行统计永远不刷新**（状态栏一直空白）。
      * 现在两边统一走绝对时刻，见 [reportStats]。
      */
-    private var statsWindowStart = 0L
-    private var windowFrames = 0
+    @Volatile private var statsWindowStart = 0L
+    @Volatile private var windowFrames = 0
 
     /**
      * 是否显示调试信息（那行长统计 + "3 秒没出帧"提示）。默认关，设置页可开。
@@ -881,7 +986,6 @@ class PhoneHubMirrorService : Service() {
         isRunning = true
         okCount = 0
         failCount = 0
-        consecFail = 0
         capturedCount = 0
         droppedCount = 0
         lastOkSnapshot = 0
@@ -923,9 +1027,15 @@ class PhoneHubMirrorService : Service() {
                 heldProjection = mp
                 mp?.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() {
+                        // P1-1：系统终止 MediaProjection 时必须完整收尾——只置
+                        // isRunning=false 会让 uploadersRunning 仍为 true → upload
+                        // 线程 3ms 轮询空队列永不停止、H.264 drain 线程空转、
+                        // 虚拟屏/编码器/位图全部泄漏、PC 端收不到 /stop 一直显示
+                        // "等待画面"。stopMirror 内部幂等（releaseCapture+stopUploaders
+                        // +notifyPcStop 全做完），此处不再单独置 isRunning。
                         heldProjection = null
-                        isRunning = false
                         sendResult("系统已终止投屏，需重新授权")
+                        stopMirror()
                     }
                 }, mainHandler)
             }
@@ -1017,51 +1127,95 @@ class PhoneHubMirrorService : Service() {
             // ══════════════════════════════════════════════════════════════
             val useH264 = PhoneHubMirrorService.isH264Enabled(this)
             if (useH264) {
-                // 码率按像素数估算，并夹到该机编码器支持的范围
-                // （本机 <Limit name="bitrate" range="280000-30000000"/>）。
-                // 540x1170 ≈ 63 万像素，30fps 下 2Mbps 已经很清晰（H.264 比 JPEG 省得多）；
-                // 之前给 4738kbps 明显过高（实测每帧还有 20~50KB，说明码率没被有效利用）。
-                val px = capW.toLong() * capH
-                val est = (px * 60 / 18).toInt()      // 约 0.33 bit/像素/帧 @60fps
+                // ⚠️⚠️ 不再预先"收敛"尺寸（2026-10-19 第二次修正）。
+                //
+                //   上一版在这里查 `MediaCodecInfo.VideoCapabilities` 预判尺寸，
+                //   结果**该机能力表不准**：能正常编码的 540x1170 被判成不支持，
+                //   于是每次重建都被缩成 484x1052 / 500x1088 这类怪尺寸 →
+                //   电脑端窗口按新宽高比反复变形（"窗口乱闪"），重建也变慢（"帧率抖"）。
+                //
+                //   现在：**原尺寸直接上**，由 H264Encoder.start() 内部逐个候选
+                //   真 configure；只有真抛异常才降级。绝大多数重建都能拿到完全一致的
+                //   尺寸 → 窗口不再乱闪。
+                //
+                //   虚拟屏尺寸必须用**编码器实际选中的** outW/outH：
+                //   两者不一致时 VirtualDisplay 会把画面缩放后送进 surface（变形/发虚）。
+                val px0 = capW.toLong() * capH
+                val est0 = (px0 * 60 / 18).toInt()   // 约 0.33 bit/像素/帧 @60fps
                 val eco = PhoneHubMirrorService.isEcoTier(this)
-                val bps = if (eco) ECO_MAX_BPS
-                          else est.coerceIn(800_000, 8_000_000)
-                // 自适应码率的初始状态：以这个档位为起点，运行中按 RTT 上下调
-                synchronized(abrLock) {
-                    abrBitrate = bps
-                    abrMin = if (eco) 500_000 else ABR_MIN_BPS
-                    abrMax = if (eco) ECO_MAX_BPS else ABR_MAX_BPS
-                    abrRttCount = 0
-                    abrRttEwma = 0.0
-                    abrGoodStreak = 0
-                    abrLastChangeAt = 0L
-                }
-                Log.i(TAG, "[H264] 尝试启动: ${capW}x$capH @60fps ${bps/1000}kbps"
+                val bps0 = if (eco) ECO_MAX_BPS
+                           else est0.coerceIn(800_000, 8_000_000)
+                Log.i(TAG, "[H264] 尝试启动: ${capW}x$capH @60fps ${bps0/1000}kbps"
                         + if (eco) "（抗抖动档）" else "")
                 val enc = H264Encoder(
-                    width = capW, height = capH, bitrate = bps, fps = 60,
-                    onNal = { data, key, ts -> onH264Nal(data, key, ts) },
+                    width = capW, height = capH, bitrate = bps0, fps = 60,
+                    onNal = { data, key, ts, isConfig -> onH264Nal(data, key, ts, isConfig) },
                     onError = { msg -> Log.e(TAG, "H264: $msg") }
                 )
+                // ══════════════════════════════════════════════════════════
+                // 【P0-1】H.264 启动失败必须**干净地**回退，否则全黑屏。
+                //  1) configure/createInputSurface/start 抛 CodecException 时
+                //     setupDisplay 不能继续往下走 —— 必须把 h264/usingH264 收敛。
+                //  2) createVirtualDisplay 失败时不能只 stop()（老实现不幂等，
+                //     teardownDisplay() 再 stop 一次会二次 release codec）。
+                //  3) 异常从 createVirtualDisplay 抛出时，不能跳到最外层 catch →
+                //     teardownDisplay() → return false（那样调用方 startMirror() 判
+                //     false 就 finishLoop()，**连 JPEG 回退都不会走**）。
+                //
+                // 现在：所有失败路径都显式收敛状态（h264=null / usingH264=false /
+                // 输出尺寸清 0），并统一从「H.264 分支」内部落到 JPEG 路径。
+                // ══════════════════════════════════════════════════════════
                 val surface = enc.start()
                 if (surface != null) {
-                    val vd = mp.createVirtualDisplay(
-                        "mirror-display-h264",
-                        capW, capH, capDpi,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                        surface, null, null
-                    )
+                    // 用编码器**真正采用**的尺寸（可能因降级与请求值不同）
+                    val encW = enc.alignedOutW()
+                    val encH = enc.alignedOutH()
+                    val encFps = enc.actualFps()
+                    // dpi 同比缩放，保证逻辑尺寸不变（否则内容会被当成另一块屏幕重新布局）
+                    val encDpi = if (capW > 0) {
+                        (capDpi.toLong() * encW / capW).toInt().coerceAtLeast(1)
+                    } else capDpi
+                    // 码率按**实际**尺寸重算（降级后尺寸小了，原来的码率偏高）
+                    val px = encW.toLong() * encH
+                    val bps = if (eco) ECO_MAX_BPS
+                              else (px * encFps / 18).toInt().coerceIn(800_000, 8_000_000)
+                    val vd = try {
+                        mp.createVirtualDisplay(
+                            "mirror-display-h264",
+                            encW, encH, encDpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            surface, null, null
+                        )
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "H.264 虚拟屏创建异常，回退 JPEG: ${e.javaClass.simpleName}: ${e.message}")
+                        null
+                    }
                     if (vd != null) {
+                        // 自适应码率的初始状态：以这个档位为起点，运行中按 RTT 上下调。
+                        // ⚠️ 走 [resetAbrState] 而不是内联 synchronized：
+                        //    P1-2 —— abrGoodStreak / abrRttCount 必须在**每次**建虚拟屏时
+                        //    清零。它们是跨投屏会话累积的，不复位会让下一次投屏
+                        //    "继承"上一次的好样本计数，第一个好样本就可能凑够升档次数。
+                        resetAbrState(bps, eco)
+                        // P1-3：记住本次投屏实际生效的抗抖动状态，供 maybeAdaptBitrate()
+                        //       做硬顶判断（不直接读 SharedPreferences，见 isEcoTierActive）
+                        isEcoTierActive = eco
                         virtualDisplay = vd
                         h264 = enc
                         usingH264 = true
-                        Log.i(TAG, "虚拟屏 ${capW}x$capH @${capDpi}dpi —— H.264 硬编码 ${bps/1000}kbps")
-                        sendResult("投屏中 · ${capW}x$capH（H.264 硬件编码）")
+                        Log.i(TAG, "虚拟屏 ${encW}x$encH @${encDpi}dpi —— H.264 硬编码 ${bps/1000}kbps")
+                        sendResult("投屏中 · ${encW}x$encH（H.264 硬件编码）")
                         return true
                     }
-                    // 虚拟屏建失败 → 收掉编码器再回退
-                    enc.stop()
+                    // 虚拟屏建失败 → 收掉编码器再回退（releaseQuietly 幂等，重复调用安全）
+                    enc.releaseQuietly()
+                } else {
+                    Log.w(TAG, "H.264 编码器启动失败，回退 JPEG 路径")
                 }
+                // 收敛状态：宁可之后上报 0 尺寸让 PC 跳过，也不要把上一次的
+                // 残留值当成"当前画面尺寸"发出去。
+                h264 = null
+                usingH264 = false
                 Log.w(TAG, "H.264 不可用，回退 JPEG 路径")
             }
 
@@ -1134,16 +1288,22 @@ class PhoneHubMirrorService : Service() {
      *
      * @param key 是否关键帧（I 帧，自带 SPS/PPS，电脑端可从此处起解）
      */
-    private fun onH264Nal(data: ByteArray, key: Boolean, ts: Long) {
+    private fun onH264Nal(data: ByteArray, key: Boolean, ts: Long, isConfig: Boolean) {
         if (!isRunning) return
         val seq = seqGen.incrementAndGet()
-        h264Frames++
         h264Bytes += data.size
-        capturedCount++
         lastFrameBytes = data.size
+        capturedCount++
         val capturedAt = SystemClock.elapsedRealtime() - mirrorStartMs
+        // ⚠️ SPS/PPS 参数集（isConfig=true）**不是一帧**（2026-10-19）：
+        //   它必须照样发给电脑端（ffmpeg 靠它初始化解码器，丢了会一直黑屏/撕裂），
+        //   但统计上不能当帧数 —— 原来每个 I 帧前都多算一帧「采集fps」，
+        //   于是手机端显示的帧率比实际高出一截（用户反馈「显示帧率高、实际很低」）。
+        //   h264Frames 只统计真正的图像帧。
+        if (!isConfig) h264Frames++
         enqueue(seq, capturedAt, data, null, isH264 = true, isKey = key)
-        reportStats(capturedAt)
+        // 参数集不计入帧率窗口，其余照常刷新统计
+        if (!isConfig) reportStats(capturedAt)
     }
 
     /**
@@ -1154,7 +1314,7 @@ class PhoneHubMirrorService : Service() {
      */
     private val encodeQueue = java.util.concurrent.LinkedBlockingDeque<Pair<Bitmap, Long>>(2)
     private var encodeThread: Thread? = null
-    private var encodeRunning = false
+    @Volatile private var encodeRunning = false
 
     /** 采集回调调用：把转好的 Bitmap 交给编码线程（满则丢最旧）。 */
     private fun encodeQueuePush(bmp: Bitmap, capturedAt: Long) {
@@ -1196,9 +1356,20 @@ class PhoneHubMirrorService : Service() {
 
     private fun stopEncoder() {
         encodeRunning = false
-        try { encodeThread?.interrupt() } catch (_: Throwable) {}
+        val t = encodeThread
         encodeThread = null
-        // 清掉还没编码的帧，别让位图泄漏
+        if (t != null && t !== Thread.currentThread()) {
+            // ⚠️⚠️ 必须 join 等编码线程真正退出（2026-10-19）。
+            //   原来只 interrupt 不等它结束：编码线程可能正拿着 `paddedBitmap`
+            //   跑 JPEG 编码，而调用方（finishLoop/stopMirror/onDestroy）紧接着就
+            //   releaseCapture() → releasePaddedBitmap() 把这块位图的**原生像素内存**
+            //   recycle() 掉了 → 编码线程读到已释放内存 →
+            //   Fatal signal 11 (SIGSEGV)，进程直接被杀（「切后台就闪退」的另一半原因）。
+            //   poll 超时是 200ms，join 给 800ms 有充足余量。
+            try { t.interrupt() } catch (_: Throwable) {}
+            try { t.join(800) } catch (_: Throwable) {}
+        }
+        // 清掉还没编码的帧，别让位图泄漏（此时编码线程已退出，recycle 安全）
         while (true) {
             val it = encodeQueue.pollFirst() ?: break
             if (it.first !== paddedBitmap) it.first.recycle()
@@ -1549,6 +1720,10 @@ class PhoneHubMirrorService : Service() {
         for (s in senders) {
             if (!s.alive) continue
             if (s.frameQ.size >= SEND_QUEUE_CAP) {
+                // ⚠️ H.264 丢一帧 P 帧 = 电脑端一直撕裂到下一个 I 帧（默认 1 秒）。
+                //   单线程保序后队列几乎不会满；万一真满了，立刻请求关键帧，
+                //   让编码器马上补一个 I 帧，把撕裂压到一两帧以内。
+                if (isH264) h264?.requestKeyFrame()
                 s.frameQ.pollFirst()
                 droppedCount++
             }
@@ -1628,8 +1803,24 @@ class PhoneHubMirrorService : Service() {
 
     private fun startUploaders() {
         uploadersRunning = true
+        // ⚠️⚠️ H.264 必须**单线程按序**发送（2026-10-19，修「省流量档+开 H.264 画面严重撕裂」）。
+        //
+        // 根因：H.264 是**时间维度**有状态编码（P 帧引用前面的帧），而这里原来为 JPEG
+        // 起的 UPLOAD_THREADS=3 个线程是**并发**的，每个线程各自攒批、各自 POST。
+        //   · 线程 A 从队列取出第 N 帧，线程 B 同时取出第 N+1 帧；
+        //   · 两个请求并发发出，谁先到电脑端取决于网络 → **帧到达顺序被破坏**；
+        //   · ffmpeg 收到一个「引用帧还没到」的 P 帧 → 解出来的就是撕裂/花屏，
+        //     一直错到下一个 I 帧（默认 1 秒）才恢复。
+        // JPEG 每帧独立、乱序无害，所以多线程并行是划算的；H.264 乱序是**硬伤**。
+        //
+        // 省流量档帧极小（约 13KB/帧），3 个线程几乎每帧都各抢一帧、竞争最激烈，
+        // 所以撕裂在这个档位表现得最严重（实测 27fps 但画面稀烂）。
+        //
+        // 修法：H.264 只起 **1 个**上传线程，帧严格按队列顺序出网，顺序天然守恒。
+        val threadsPerPc = if (usingH264) 1 else UPLOAD_THREADS
+        Log.i(TAG, "上传线程/台 PC = $threadsPerPc" + if (usingH264) "（H.264 单线程保序）" else "（JPEG 多线程并行）")
         for (s in senders) {
-            for (i in 0 until UPLOAD_THREADS) {
+            for (i in 0 until threadsPerPc) {
                 val t = Thread({ uploadLoop(s) }, "mirror-upload-${s.ip}-$i")
                 t.isDaemon = true
                 t.start()
@@ -1680,9 +1871,35 @@ class PhoneHubMirrorService : Service() {
             // ⚠️ 不能用"队列空了就发"：60fps 下队列几乎总是空的，
             //    那样等于没批量，回到每段一个请求的老问题。
             if (p.isH264) {
+                // ══════════════════════════════════════════════════════════
+                // 【P0-4】X-Key 必须按**批次首帧**的真实 isKeyFrame 上报。
+                //
+                // 老代码：`if (p.isKey) keyRef[0] = true` —— 这是个「只置不清」
+                // 的粘滞开关。而 keyRef 是**跨批次**复用的同一个数组（在
+                // uploadLoop 开头声明，flushH264Batch 里才清零）：
+                //   · 批 A 含一个关键帧 → keyRef[0]=true，flush 时清零；
+                //   · 但若批 A 因为某种原因没走 flush（例如中途 return），
+                //     或首帧就是关键帧、后续追加的 P 帧把 keyRef 留在 true，
+                //     下一批全 P 帧的请求也会带 X-Key: 1。
+                //
+                // 后果（PC 端 ffmpeg）：收到重复的 SPS/PPS + 声称是关键帧的
+                // P 帧，`_h264_start_locked` 认为「分辨率/参数集变化」而重建
+                // 解码进程，已经缓冲的帧全部作废 → 表现为周期性丢帧、画面
+                // 一顿一顿，/status 的 live.fps 系统性偏低。
+                //
+                // 现在：keyRef[0] 只在**批次为空时**（即首帧）按首帧真实值
+                // 初始化，追加帧一律不再改写；flush 后清零的语义不变。
+                // 这样「本批是否含关键帧」= 首帧是否为关键帧，与
+                // 「关键帧单独发」的合并规则自洽（合并只在遇关键帧时 break，
+                // 所以一个批次里最多只有首帧可能是关键帧）。
+                // ══════════════════════════════════════════════════════════
+                val isFirstInBatch = batch.isEmpty()
                 batch.add(p)
                 bytesRef[0] += p.data.size
-                if (p.isKey) keyRef[0] = true
+                if (isFirstInBatch) {
+                    // 首帧决定本批的 X-Key（关键帧自带 SPS/PPS，必须尽快送达）
+                    keyRef[0] = p.isKey
+                }
 
                 // ══════════════════════════════════════════════════════
                 // 攒批策略（2026-10-18 二次修正）
@@ -1737,6 +1954,11 @@ class PhoneHubMirrorService : Service() {
         val err = uploadFrame(s, data, merged[merged.size - 1].tsMs,
                               merged[merged.size - 1].seq, null, true, key)
         handleUploadResult(s, err, SystemClock.elapsedRealtime() - t0)
+        // ⚠️ H.264 批上传失败 = 整批（最多 8 帧）丢了，电脑端 ffmpeg 会把后面的
+        //    P 帧解成撕裂，一直错到下一个 I 帧（默认 1 秒）。所以失败就立刻请
+        //    编码器补一个 I 帧：下一批以关键帧开头，电脑端一两帧内自愈。
+        //    （省流量档帧小、批更易攒满，一次失败丢的帧数更多，尤其需要这条。）
+        if (err != null) h264?.requestKeyFrame()
     }
 
     /** 把若干 H.264 片段首尾相接（Annex-B 本身就是可拼接的 NAL 序列）。 */
@@ -1758,18 +1980,19 @@ class PhoneHubMirrorService : Service() {
             msUpload = dt
             okCount++
             s.ok++
-            s.consecFail = 0
+            s.consecFail.set(0)
         } else {
             failCount++
             s.fail++
-            s.consecFail++
+            s.consecFail.incrementAndGet()
             s.lastErr = err
-            if (s.consecFail == 1 || s.consecFail % 30 == 0) {
-                sendResult("[$s] 上传失败(${s.consecFail} 次): $err")
+            val cf = s.consecFail.get()
+            if (cf == 1 || cf % 30 == 0) {
+                sendResult("[$s] 上传失败($cf 次): $err")
             }
-            if (s.consecFail >= MAX_CONSEC_FAIL) {
+            if (cf >= MAX_CONSEC_FAIL) {
                 s.alive = false
-                sendResult("[$s] 连续失败 ${s.consecFail} 次，已停止向它发送")
+                sendResult("[$s] 连续失败 $cf 次，已停止向它发送")
                 if (senders.all { !it.alive }) {
                     sendResult("所有电脑都失联，停止投屏。最后错误: $err")
                     mainHandler.post { stopMirror() }
@@ -1810,11 +2033,30 @@ class PhoneHubMirrorService : Service() {
                 conn.setRequestProperty("Content-Type", "application/x-ph-h264")
                 conn.setRequestProperty("X-H264", "1")
                 conn.setRequestProperty("X-Key", if (isKey) "1" else "0")
-                // ⚠️ 必须上报**编码器实际输出**的尺寸（按 4 对齐后的），不是采集尺寸：
-                //    编码器要求 4 对齐，540x1170 实际编成 540x1168。电脑端把这个值
-                //    当画面尺寸用，报大了会让 /status 和窗口缩放拿到错的值。
-                conn.setRequestProperty("X-Frame-W", H264Encoder.alignedW(capW).toString())
-                conn.setRequestProperty("X-Frame-H", H264Encoder.alignedH(capH).toString())
+                // ══════════════════════════════════════════════════════════
+                // 【P0-5】X-Frame-W/H 必须报**编码器实际输出**尺寸。
+                //
+                // 老代码用的是 `H264Encoder.alignedW(capW)` —— 静态按采集尺寸
+                // 算 4 对齐。方向是对的（AGENTS.md 硬性要求：540x1170 必须报
+                // 540x1168），但有两个隐患：
+                //  · capW/capH 是**采集**尺寸，编码器实例重建/回退后可能与
+                //    真实输出不一致（例如上一次投屏的残留值、或 teardown 之后
+                //    还残留一个帧在队列里被发出）；
+                //  · 它拿不到「编码器到底有没有成功 configure」这个事实 ——
+                //    编码器没起来时也会报一个看似合法的尺寸。
+                //
+                // 现在：优先从**存活的编码器实例**取 configure 时记下的对齐值
+                // （h264 != null 时一定非 0，因为 outW/outH 在 configure 成功后才赋值）；
+                // 取不到才回退到静态 alignedW/H，最后兜底采集尺寸。
+                // 三选一保证永不为 0 —— 报 0 会让 PC 端 _h264_push 直接跳过
+                // （没有分辨率信息，先跳过），表现为"有数据没画面"。
+                // ══════════════════════════════════════════════════════════
+                val encW = h264?.alignedOutW() ?: 0
+                val encH = h264?.alignedOutH() ?: 0
+                val frameW = if (encW > 0 && encH > 0) encW else H264Encoder.alignedW(capW)
+                val frameH = if (encW > 0 && encH > 0) encH else H264Encoder.alignedH(capH)
+                conn.setRequestProperty("X-Frame-W", frameW.toString())
+                conn.setRequestProperty("X-Frame-H", frameH.toString())
             } else {
                 conn.setRequestProperty("Content-Type", "image/jpeg")
                 // 增量帧：带上瓦片布局。头长度有限（几百块 → 几 KB），远小于 body，安全。
@@ -1904,13 +2146,36 @@ class PhoneHubMirrorService : Service() {
     fun requestRebuildDisplay() {
         mainHandler.post {
             if (!isRunning) return@post
-            sendResult("切换分辨率：重建虚拟屏...")
-            teardownDisplay()
-            if (setupDisplay()) {
-                sendResult("投屏中 · ${capW}x$capH（已切换分辨率）")
-            } else {
-                sendResult("虚拟屏重建失败，停止投屏")
-                finishLoop()
+            // ⚠️ 串行化（2026-10-19）：重建要几百毫秒（teardown + setup + 编码器 configure），
+            //   期间如果又排进来一次（旋转抖动 / 连续改设置），两次 teardown/setup 会交错，
+            //   表现为「窗口乱闪、帧率忽高忽低」。这里直接丢弃重叠请求 ——
+            //   最后一次请求结束后，状态反正是最新的设置，不会丢配置
+            //   （setQualityLevel/setEcoTier 都是先写 SharedPreferences 再请求重建）。
+            if (rebuildInFlight) {
+                Log.i(TAG, "已有重建在进行，跳过本次请求")
+                return@post
+            }
+            rebuildInFlight = true
+            try {
+                sendResult("切换分辨率：重建虚拟屏...")
+                teardownDisplay()
+                if (setupDisplay()) {
+                    // ⚠️ 上传线程数必须跟着编码路径重建（2026-10-19，与 applySettingsAndRebuild 同理）：
+                    //    旋转/换分辨率后 H.264 可能因新尺寸不支持而回退 JPEG，
+                    //    startUploaders() 是按 usingH264 决定起 1 个还是 3 个线程的。
+                    //    不重建的话：H.264(1线程) → JPEG 回退后仍只有 1 线程，
+                    //    JPEG 路径失去并行上传能力 → 帧率掉一截；
+                    //    反过来 JPEG(3线程) → H.264 成功后残留 3 线程 → 帧序被打乱 → 撕裂复现。
+                    stopUploaders()
+                    startUploaders()
+                    startEncoder()
+                    sendResult("投屏中 · ${capW}x$capH（已切换分辨率）")
+                } else {
+                    sendResult("虚拟屏重建失败，停止投屏")
+                    finishLoop()
+                }
+            } finally {
+                rebuildInFlight = false
             }
         }
     }
@@ -1928,54 +2193,119 @@ class PhoneHubMirrorService : Service() {
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
 
-    private val rotationChangedHandler = object : Runnable {
+    // ══════════════════════════════════════════════════════════════════
+    // 旋转重建：**带稳定确认 + 串行化**（2026-10-19 修「窗口乱闪」）
+    //
+    // 用户报的「有概率窗口乱闪（横竖屏疯狂切换）」根因有两个：
+    //  ① 旋转是**过程量**：手机转动过程中 rotation 会在 0/1/2/3 之间抖动若干次，
+    //     每次都触发重建 → 电脑端连续收到几种不同宽高比的画面 → 窗口疯狂变形。
+    //  ② 重建本身耗时几百毫秒（teardown+setup+编码器 configure），
+    //     上一次还没结束、下一次又被 post 进来 → 多次 teardown/setup 交错，
+    //     状态互相踩（画面尺寸、usingH264 都可能错位）。
+    //
+    // 修法：
+    //  · **稳定确认**：读到新方向后不立刻重建，等 ROTATION_SETTLE_MS 再复查一次；
+    //    只有复查结果与首次一致（方向已经稳定）才真正重建。抖动期间反复复查，
+    //    最终只在"停下来"的那个方向重建一次。
+    //  · **串行化**：rebuildInFlight 标志保证同一时刻只有一个重建在跑。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 旋转稳定确认间隔：读到新方向后等这么久再复查，避免旋转过程中的抖动触发重建。 */
+    private val ROTATION_SETTLE_MS = 350L
+
+    /** 正在重建虚拟屏（串行化，避免多次 teardown/setup 交错）。 */
+    @Volatile private var rebuildInFlight = false
+
+    /** 已经为哪个方向排了"稳定确认"回调（避免同一方向重复排队）。 */
+    private var pendingRotation = -1
+
+    /** 稳定确认回调：复查方向是否已经稳定，稳定才真正重建。 */
+    private val rotationSettleRunnable = object : Runnable {
         override fun run() {
             if (!isRunning) return
             val r = currentRotation()
-            if (r != lastAppliedRotation) {
-                lastAppliedRotation = r
-                sendResult("屏幕方向变化，正在重建虚拟屏…")
-                requestRebuildDisplay()
+            if (r != pendingRotation) {
+                // 复查发现又变了（还在转）：继续等下一次确认，不重建
+                pendingRotation = r
+                mainHandler.removeCallbacks(this)
+                mainHandler.postDelayed(this, ROTATION_SETTLE_MS)
+                return
             }
+            pendingRotation = -1
+            if (r == lastAppliedRotation) return          // 转了一圈又回到原方向：无需重建
+            if (rebuildInFlight) {                        // 有重建在跑：稍后再确认
+                mainHandler.postDelayed(this, ROTATION_SETTLE_MS)
+                return
+            }
+            lastAppliedRotation = r
+            sendResult("屏幕方向变化，正在重建虚拟屏…")
+            requestRebuildDisplay()
         }
     }
 
-    // DisplayListener 注册失败的兜底：退回 1s 轮询
+    /** 读到（可能还在抖的）新方向：排一次稳定确认。 */
+    private fun onRotationMaybeChanged(r: Int) {
+        if (r == lastAppliedRotation && pendingRotation == -1) return
+        if (r == pendingRotation) return                  // 同一方向已在确认中
+        pendingRotation = r
+        mainHandler.removeCallbacks(rotationSettleRunnable)
+        mainHandler.postDelayed(rotationSettleRunnable, ROTATION_SETTLE_MS)
+    }
+
+    private val rotationChangedHandler = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            onRotationMaybeChanged(currentRotation())
+        }
+    }
+
+    /** 轮询兜底：DisplayListener 在该 ROM 上对旋转常常不回调（见 startRotationWatch）。 */
     private val rotationPollRunnable = object : Runnable {
         override fun run() {
             if (!isRunning) return
-            val r = currentRotation()
-            if (r != lastAppliedRotation) {
-                lastAppliedRotation = r
-                sendResult("屏幕方向变化，正在重建虚拟屏…")
-                requestRebuildDisplay()
-            }
+            onRotationMaybeChanged(currentRotation())
             mainHandler.postDelayed(this, 1000)
         }
     }
 
     private fun startRotationWatch() {
+        // ① 事件驱动（快路径）：旋转后通常立即回调，能省掉最多 1 秒的重建延迟。
         try {
-            if (displayListener != null) return
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
-            displayManager = dm
-            val listener = object : DisplayManager.DisplayListener {
-                override fun onDisplayAdded(displayId: Int) {}
-                override fun onDisplayRemoved(displayId: Int) {}
-                override fun onDisplayChanged(displayId: Int) {
-                    if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-                        // DisplayListener 可能在任意线程回调，回主线程统一处理
-                        mainHandler.post(rotationChangedHandler)
+            if (displayListener == null) {
+                val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                if (dm != null) {
+                    displayManager = dm
+                    val listener = object : DisplayManager.DisplayListener {
+                        override fun onDisplayAdded(displayId: Int) {}
+                        override fun onDisplayRemoved(displayId: Int) {}
+                        override fun onDisplayChanged(displayId: Int) {
+                            if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                                // DisplayListener 可能在任意线程回调，回主线程统一处理
+                                mainHandler.post(rotationChangedHandler)
+                            }
+                        }
                     }
+                    displayListener = listener
+                    dm.registerDisplayListener(listener, mainHandler)
                 }
             }
-            displayListener = listener
-            dm.registerDisplayListener(listener, mainHandler)
         } catch (e: Exception) {
-            // 个别 ROM 注册失败：退回 1s 轮询，保证旋转重建不失效
-            mainHandler.removeCallbacks(rotationPollRunnable)
-            mainHandler.postDelayed(rotationPollRunnable, 1500)
+            Log.w(TAG, "注册旋转监听失败，仅用轮询: ${e.message}")
         }
+        // ② ⚠️⚠️ 轮询兜底**必须无条件启动**（2026-10-19 修「横屏不自动切换窗口」）。
+        //
+        //   旧代码把轮询只放在 catch 分支里 —— 假设"注册成功就一定会有回调"。
+        //   但华为 EMUI（本机荣耀 9X / Android 10）实测：registerDisplayListener
+        //   **不抛异常**，而 onDisplayChanged 对「屏幕旋转」经常不回调
+        //   （只有亮度/分辨率/显示模式变化才回调）→ 事件永远不来、轮询又没启动
+        //   → 横竖屏切换完全检测不到 → 电脑端窗口永远不变形。
+        //   （2026-09-13 这功能本来就是每秒轮询，后来改事件驱动时把兜底一起收窄了。）
+        //
+        //   现在：事件当快路径，轮询当保底，两者都指向同一个 rotationChangedHandler
+        //   且 handler 内部有 `r != lastAppliedRotation` 去重，重复触发不会重建两次。
+        //   轮询开销就是每秒读一次 rotation 整数，可忽略。
+        mainHandler.removeCallbacks(rotationPollRunnable)
+        mainHandler.postDelayed(rotationPollRunnable, 1000)
     }
 
     private fun stopRotationWatch() {
@@ -1989,6 +2319,9 @@ class PhoneHubMirrorService : Service() {
         displayListener = null
         mainHandler.removeCallbacks(rotationPollRunnable)
         mainHandler.removeCallbacks(rotationChangedHandler)
+        // 稳定确认回调也要撤掉，否则投屏停了它还会醒来跑一次
+        mainHandler.removeCallbacks(rotationSettleRunnable)
+        pendingRotation = -1
     }
 
     /** 公开给界面：投屏是否正在运行（界面自身状态可能不准，以此为准） */
@@ -2018,7 +2351,9 @@ class PhoneHubMirrorService : Service() {
             teardownDisplay()
             if (!setupDisplay()) {
                 sendResult("重建虚拟屏失败，停止投屏")
-                finishLoop()
+                // P1-4：用 stopMirror 而非 finishLoop——前面已发过帧，
+                // PC 端必须收到 /stop 否则一直显示"等待画面"。
+                stopMirror()
                 return@post
             }
             // 重启音频（仅画面模式也保持与原来一致：照常启动，只是不发送）
@@ -2027,6 +2362,13 @@ class PhoneHubMirrorService : Service() {
             } catch (e: Throwable) {
                 Log.w(TAG, "重启音频采集失败: ${e.message}")
             }
+            // ⚠️ 上传线程数必须跟着编码路径重建（2026-10-19）：
+            //    用户可能在投屏中途切 H.264 开关，而 startUploaders 是按 usingH264
+            //    决定起 1 个（H.264 保序）还是 3 个（JPEG 并行）线程。若不重建，
+            //    从 JPEG 切到 H.264 时会残留 3 个并发线程 → 帧序被打乱 → 撕裂复现。
+            stopUploaders()
+            startEncoder()
+            startUploaders()
             // 通知电脑端当前模式（仅音频 → 它会把残留画面换成占位图）
             notifyPcMode(mirrorMode)
             sendResult("已按新设置重新投屏 · ${capW}x$capH")
@@ -2055,24 +2397,61 @@ class PhoneHubMirrorService : Service() {
     }
 
     private fun teardownDisplay() {
+        // ① 先摘监听：阻止**新的**采集回调被投递到采集线程。
         try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+        // ② 释放虚拟屏：停止产生新帧。
         try { virtualDisplay?.release() } catch (_: Throwable) {}
         virtualDisplay = null
+
+        // ③ ⚠️⚠️ 必须等采集线程把手上的回调跑完，**然后**才能关 ImageReader（2026-10-19）。
+        //
+        //   原来的顺序是「先 close(imageReader) 再 quitSafely(captureThread)」，中间有个
+        //   致命窗口：mirror-capture 线程可能正在 onImageAvailable 里执行
+        //   `imageToSendBitmap()` → `Bitmap.copyPixelsFromBuffer()`，
+        //   而主线程这边已经把 ImageReader 关掉、底层 graphic buffer 归还/释放。
+        //   于是 copyPixelsFromBuffer 读到已释放的原生内存 →
+        //     Fatal signal 11 (SIGSEGV) in tid mirror-capture
+        //     #02 libandroid_runtime Bitmap_copyPixelsFromBuffer
+        //   这是**原生崩溃**，Java 的 try/catch 拦不住，进程直接被杀
+        //   （用户看到的「切后台就闪退」就是它，logcat 已抓到完整 backtrace）。
+        //
+        //   先 quitSafely 让队列里排着的回调跑完，再 join 等线程真正退出，
+        //   此后绝不可能再有人碰 ImageReader，close 才安全。
+        val ct = captureThread
+        captureHandler = null
+        captureThread = null
+        if (ct != null && ct !== Thread.currentThread()) {
+            try { ct.quitSafely() } catch (_: Throwable) {}
+            try { ct.join(800) } catch (_: Throwable) {}
+        }
         try { imageReader?.close() } catch (_: Throwable) {}
         imageReader = null
-        captureHandler = null
-        try { captureThread?.quitSafely() } catch (_: Throwable) {}
-        captureThread = null
+
         // H.264 编码器：必须先释放（它持有 input Surface），否则下次重建会拿不到
-        try { h264?.stop() } catch (_: Throwable) {}
+        // ⚠️ 用 releaseQuietly()（彻底释放）而不是 stop()：
+        //    P0-3/P1-4 —— teardownDisplay 之后这个实例再也不会被 start，
+        //    只 stop 会留下 codec 句柄（下次 createEncoderByType 失败 → 全黑屏）。
+        try { h264?.releaseQuietly() } catch (_: Throwable) {}
         h264 = null
         usingH264 = false
+        // P1-3：抗抖动状态随编码器一起失效，避免下次投屏误套硬顶
+        isEcoTierActive = false
     }
 
     private fun releaseCapture() {
         stopAudioCapture()
+        // teardownDisplay 现在会 join 采集线程，之后再没人会往 encodeQueue 里推帧
         teardownDisplay()
+        // ⚠️ 收尾再清一次编码队列（2026-10-19）：stopEncoder() 之后、采集线程真正
+        //    停掉之前，可能又推进来一两帧；这些位图如果不回收会泄漏，
+        //    如果留下则在 releasePaddedBitmap() 之后变成悬空引用。
+        //    此时编码线程已退出，recycle 安全。
+        while (true) {
+            val it = encodeQueue.pollFirst() ?: break
+            if (it.first !== paddedBitmap) it.first.recycle()
+        }
         mediaProjection = null
+        // ⚠️ 必须在采集线程 + 编码线程都退出之后才能回收位图（见上面的 SIGSEGV 注释）
         releasePaddedBitmap()
         releaseKeepAwake()
     }
@@ -2319,13 +2698,14 @@ class PhoneHubMirrorService : Service() {
             } ?: continue
             if (!s.alive) break
             if (postAudioChunk(s, c.data, c.data.size, c.seq)) {
-                s.consecFail = 0
+                s.consecFail.set(0)
             } else {
-                s.consecFail++
+                s.consecFail.incrementAndGet()
                 s.fail++
                 s.lastErr = lastAudioErr
-                Log.w(TAG, "[$s] 音频上传失败(${s.consecFail}): $lastAudioErr")
-                if (s.consecFail >= MAX_CONSEC_FAIL) {
+                val cf = s.consecFail.get()
+                Log.w(TAG, "[$s] 音频上传失败($cf): $lastAudioErr")
+                if (cf >= MAX_CONSEC_FAIL) {
                     s.alive = false
                     sendResult("[$s] 音频连续失败，已停止向它发送")
                     if (senders.all { !it.alive }) {
@@ -2534,8 +2914,11 @@ class PhoneHubMirrorService : Service() {
     private fun finishLoop() {
         isRunning = false
         stopRotationWatch()
-        releaseCapture()
+        // ⚠️ 顺序不能反（2026-10-19）：必须先停编码/上传线程，再 releaseCapture()
+        //    回收 paddedBitmap。反过来的话编码线程还在用那块位图编 JPEG，
+        //    主线程已经把它的原生内存 recycle 了 → SIGSEGV（切后台闪退的另一半原因）。
         stopUploaders()
+        releaseCapture()
         SharedNotificationHelper.setMirror(this, null)   // 常驻通知里清掉投屏状态
         @Suppress("DEPRECATION")
         stopForeground(true)
@@ -2552,8 +2935,9 @@ class PhoneHubMirrorService : Service() {
         isRunning = false
         stopRotationWatch()
         notifyPcStop()
-        releaseCapture()
+        // ⚠️ 先停线程再回收位图（2026-10-19，见 finishLoop 里的 SIGSEGV 说明）
         stopUploaders()
+        releaseCapture()
         SharedNotificationHelper.setMirror(this, null)   // 常驻通知里清掉投屏状态
         @Suppress("DEPRECATION")
         stopForeground(true)
@@ -2607,8 +2991,9 @@ class PhoneHubMirrorService : Service() {
 
     override fun onDestroy() {
         isRunning = false
-        releaseCapture()
+        // ⚠️ 先停线程再回收位图（2026-10-19，见 finishLoop 里的 SIGSEGV 说明）
         stopUploaders()
+        releaseCapture()
         if (okCount > 0) {
             notifyPcStop()
         }

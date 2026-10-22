@@ -34,8 +34,11 @@ class MainWindow(PhoneHubWindow):
     def __init__(self):
         # 先完成 QObject/QWidget 初始化再创建 ConnectionManager，
         # 避免其后台线程在对象构造完成前就开始发射信号
-        super().__init__("PhoneHub")
+        super().__init__("PhoneHub 电脑端")
         self.manager = ConnectionManager()
+        # ⚠️ 让 manager 能反向找到主窗口：角标提示窗要判断"主窗口是否可见且在前台"
+        #    （在前台就不必弹角标，主界面自己会显示进度）。
+        self.manager.main_window = self
         self.resize(1000, 680)
         self.setMinimumSize(960, 640)
 
@@ -47,6 +50,18 @@ class MainWindow(PhoneHubWindow):
 
         # 连接信号
         self._connect_signals()
+
+        # 文件传输的角落提示窗（2026-10-20）：
+        #   接收 → 屏幕右下角（任务栏上方）；发送 → 左下角。主窗口在托盘里时也看得见。
+        try:
+            from transfer_toast import TransferToastController
+            self.transfer_toasts = TransferToastController(self.manager)
+        except Exception as _e:
+            self.transfer_toasts = None
+            try:
+                self.manager.log(f"角落提示窗初始化失败（不影响传输）: {_e}")
+            except Exception:
+                pass
 
         # 标题栏明暗跟随主题
         apply_dark_title_bar(self)
@@ -90,10 +105,34 @@ class MainWindow(PhoneHubWindow):
             except Exception:
                 pass
 
+    def is_showing_file_transfer(self):
+        """当前显示的页面是不是「文件传输」页。
+
+        角标提示窗用它决定要不要弹（2026-10-20 用户补充要求）：
+        **只有**主窗口可见 + 在前台 + 正看着文件传输页时才不弹；
+        在前台但看的是别的页面，照样要弹（否则用户在别的页面就完全看不到传输动静）。
+        """
+        try:
+            return self.currentWidget() is self.file_transfer_page
+        except Exception:
+            return False
+
     def _on_ui_command(self, action):
-        """本机其它进程（「手机屏幕」窗口）经 /api/local_ui 请求开界面。"""
+        """本机其它进程（「手机屏幕」窗口 / 右键「发送到」脚本）请求主程序做事。
+
+        通道：/api/local_ui（开界面）与 /api/local_send_file（右键发文件的提示）。
+        """
         if action == "open_control_panel":
             self.open_control_panel()
+            return
+        # 右键「发送到手机」发送完成 → 主窗口右上角给一条提示
+        # （脚本是 pythonw 无控制台，用户需要在这里看到"确实发出去了"）
+        if action.startswith("toast:"):
+            try:
+                InfoBar.success("PhoneHub", action[len("toast:"):], parent=self,
+                                duration=4000, position=InfoBarPosition.TOP)
+            except Exception:
+                pass
 
     def _create_pages(self):
         """创建所有页面并添加到导航"""

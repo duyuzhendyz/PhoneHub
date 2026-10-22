@@ -133,8 +133,6 @@ def main():
 
     # 第二组：关掉抗抖动（把深度钉 0），灌同样带抖动的流
     print("[4] 对照组：关闭抗抖动")
-    with ms._live_lock:
-        ms._live_queue.clear()
     time.sleep(0.5)
     tb = threading.Thread(target=consume, args=("无缓冲", stop, b_out), daemon=True)
     tb.start()

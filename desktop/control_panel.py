@@ -925,6 +925,12 @@ class ControlPanel(QWidget):
         super().__init__(parent, Qt.Window)
         self.manager = manager
         self.setWindowTitle("PhoneHub 控制面板")
+        # 标题栏/任务栏图标（QApplication 上设过会继承；这里显式一次防构造顺序问题）
+        try:
+            from styles import apply_app_icon
+            apply_app_icon(self)
+        except Exception:
+            pass
         # 2026-10-07 用户反馈「面板太大了」→ 收小一档，并压缩间距
         self.resize(860, 500)
         self.setMinimumSize(720, 400)

@@ -51,6 +51,15 @@ import requests
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# 黑框修复：本窗口进程由 pythonw 拉起，里面的 adb 调用（切输入法等）不能弹黑框，
+# 见 nowin.py。
+try:
+    import nowin
+    nowin.install()
+except Exception:
+    pass
+
 import win_priority                                   # noqa: E402
 
 try:
@@ -80,6 +89,16 @@ def _log(msg):
     try:
         if sys.stdout is not None:
             print(msg, flush=True)
+    except Exception:
+        pass
+    # ⚠️ 必须落盘（2026-10-22）：pythonw 下 sys.stdout 是 None，只 print 等于**什么都没记**。
+    #    窗口起不来时这是唯一线索。
+    try:
+        import time as _t
+        _f = os.path.join(os.path.expanduser("~"), "PhoneHub", "live_window.log")
+        os.makedirs(os.path.dirname(_f), exist_ok=True)
+        with open(_f, "a", encoding="utf-8") as _fp:
+            _fp.write("%s  %s\n" % (_t.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except Exception:
         pass
 
@@ -764,7 +783,7 @@ from PyQt5.QtWidgets import (QApplication, QFrame, QHBoxLayout,  # noqa: E402
                              QLabel, QPushButton, QSizePolicy,
                              QVBoxLayout, QWidget)
 
-from styles import _c, apply_dark_title_bar               # noqa: E402
+from styles import _c, apply_dark_title_bar, apply_app_icon    # noqa: E402
 
 
 def _load_palette():
@@ -995,10 +1014,16 @@ class LiveWindow(QWidget):
         Qt.Key_Home: "home", Qt.Key_End: "end", Qt.Key_Delete: "delete",
     }
     _KB_FKEYS = {getattr(Qt, "Key_F%d" % i): "f%d" % i for i in range(1, 13)}
+    # 宽高比变化小于这个比例就**不改窗口**（抗"乱闪"：手机端旋转/重建期间会
+    # 短暂送出几种相近尺寸，全部响应会让窗口反复变形）。0.06 ≈ 6%。
+    _FIT_ASPECT_EPS = 0.06
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("手机屏幕 · 无信号")
+        self.setWindowTitle("PhoneHub 手机屏幕 · 无信号")
+        # 本窗口是**独立进程**（mirror_server 用 pythonw 拉起），
+        # 不会继承主程序的 QApplication 图标，必须自己设一次
+        apply_app_icon(self)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
         self.setMinimumSize(240, 360)
         self.resize(420, 920)
@@ -1008,6 +1033,7 @@ class LiveWindow(QWidget):
         self._mirror_mode = "0"
         self._toast = ("", 0.0)    # (文本, 到期时间)：临时提示，避免被状态栏刷新冲掉
         self._theme_sig = None     # theme.json 的 (mtime, size)，用来发现主程序切了主题
+        self._fitted_ratio = None  # 最近一次真正改过窗口的宽高比（抗"乱闪"，见 _fit_window_to）
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1033,6 +1059,13 @@ class LiveWindow(QWidget):
         # 画面区（吃掉所有剩余空间）
         self.view = MirrorView(self)
         root.addWidget(self.view, 1)
+
+        # 「投屏B」的宿主容器：scrcpy 自己的窗口会被 SetParent 到它里面
+        # （2026-10-22 用户要求：投屏B 的画面要显示在**原来这个窗口**里）
+        self.scrcpy_host = QWidget(self)
+        self.scrcpy_host.setStyleSheet("background:#000;")
+        self.scrcpy_host.setVisible(False)
+        root.addWidget(self.scrcpy_host, 1)
 
         # 底部两行：上行=试听开关 + 录制开关；下行=两点滑动
         bottom = QFrame()
@@ -1066,6 +1099,9 @@ class LiveWindow(QWidget):
         self.swipe_btn = _Button(self.SWIPE_IDLE, self.toggle_swipe_mode)
         self.swipe_btn.setObjectName("liveBtn")
         row2.addWidget(self.swipe_btn, 1)
+        # 投屏B：scrcpy -m 1080 --video-codec=h265，窗口被收养进本窗口
+        self.scrcpy_btn = _Button("投屏B · scrcpy H.265", self.toggle_scrcpy)
+        row2.addWidget(self.scrcpy_btn, 0)
         root.addWidget(bottom, 0)
 
         self.setStyleSheet(_local_qss())     # 本窗口专用配色（色源 = 调色板）
@@ -1118,6 +1154,156 @@ class LiveWindow(QWidget):
         self._place_right()
 
     # ── 通用小工具 ──
+
+    # ══════════════════ 投屏B：scrcpy H.265（窗口收养） ══════════════════
+    #
+    # 思路（2026-10-22 用户要求）：
+    #   · 用 `scrcpy -m 1080 --video-codec=h265` 投屏 —— H.265 由 scrcpy 自己硬解，
+    #     我们不碰解码，帧率跟 scrcpy 原生一致；
+    #   · 但**不能让它自己单独开一个窗口**：启动后找到它的 HWND，用 Win32 `SetParent`
+    #     把它挂到本窗口的 [scrcpy_host] 里，再去掉标题栏 → 画面就在**原来这个窗口**里；
+    #   · 音频**不**走 scrcpy（你的手机是 Android 10，scrcpy 明确不支持：
+    #     `Audio disabled: it is not supported before Android 11`）；
+    #     音频继续由手机端 App 推 PCM 到 5423 的 /audio，走 PhoneHub 原来那套。
+
+    #: scrcpy 窗口标题（用来 FindWindow 找到它）
+    SCRCPY_TITLE = "PhoneHubScrcpy"
+
+    def _scrcpy_exe(self):
+        """找 scrcpy.exe：PATH 优先，再退回已知安装目录。"""
+        import shutil as _sh
+        p = _sh.which("scrcpy")
+        if p:
+            return p
+        for cand in (
+            r"F:\Program Files\scrcpy-win64-v3.3.3\scrcpy.exe",
+            r"F:\Program Files\scrcpy\scrcpy.exe",
+            r"F:\scrcpy\scrcpy.exe",
+        ):
+            if os.path.exists(cand):
+                return cand
+        return None
+
+    def _pick_serial(self):
+        """取 adb 上第一台在线设备（scrcpy -s 需要）。"""
+        try:
+            from toolpaths import ADB as adb
+        except Exception:
+            adb = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "adb", "adb.exe")
+        if not adb or not os.path.exists(adb):
+            return None
+        try:
+            out = subprocess.run([adb, "devices"], capture_output=True,
+                                 text=True, timeout=6).stdout
+        except Exception:
+            return None
+        for line in (out or "").splitlines()[1:]:
+            line = line.strip()
+            if line.endswith("\tdevice") or line.endswith(" device"):
+                return line.split()[0]
+        return None
+
+    def toggle_scrcpy(self):
+        """按钮：开/关投屏B。"""
+        if getattr(self, "_scrcpy_proc", None) is not None:
+            self._stop_scrcpy()
+        else:
+            self._start_scrcpy()
+
+    def _start_scrcpy(self):
+        if getattr(self, "_scrcpy_proc", None) is not None:
+            return
+        exe = self._scrcpy_exe()
+        if not exe:
+            self.toast_msg.emit("没找到 scrcpy.exe（PATH 和 F:\\Program Files\\scrcpy* 都没找到）", 4.0)
+            return
+        serial = self._pick_serial()
+        if not serial:
+            self.toast_msg.emit("adb 上没有在线设备，无法投屏B", 4.0)
+            return
+        # ★ 2026-10-22 用户明确要求：**就用这条命令，别改，直接那样显示**。
+        #   不加 --window-borderless，不放到屏幕外，不嵌入、不跟窗 ——
+        #   scrcpy 自己的窗口画质/流畅度就是最好的，任何"包装"都只会变差。
+        args = [
+            exe, "-s", serial,
+            "-m", "1080",                       # 最大边长 1080
+            "--video-codec=h265",               # 用户指定 H.265
+            "--no-audio",                       # Android 10 上 scrcpy 给不了音频
+        ]
+        try:
+            # nowin 已全局给 Popen 打过 CREATE_NO_WINDOW，这里不用额外处理
+            self._scrcpy_proc = subprocess.Popen(args)
+        except Exception as e:
+            self._scrcpy_proc = None
+            self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
+            return
+        self.scrcpy_btn.setText("■ 关闭投屏B")
+        # 等窗口出来再收养（scrcpy 要先 push server + 握手，通常 1~3 秒）
+
+    def _embed_scrcpy(self):
+        """不做任何嵌入 —— 投屏B 直接用 scrcpy 自己的窗口（2026-10-22 用户要求）。
+
+        历史教训（同一天连续踩了两次）：
+          · SetParent 成子窗口 → SDL2/GL 表面停止绘制 → **纯黑**；
+          · 改成 owner + 位置跟随 → 拖窗口时明显**不跟手**，清晰度也受影响。
+        结论：**不要碰 scrcpy 的窗口**。它原生渲染就是最优解。
+        """
+        return
+
+    def _resize_scrcpy(self):
+        """把 scrcpy 窗口摆到 scrcpy_host 的屏幕矩形上（跟随移动/缩放）。"""
+        hwnd = getattr(self, "_scrcpy_hwnd", None)
+        if not hwnd or getattr(self, "_scrcpy_proc", None) is None:
+            return
+        try:
+            import ctypes
+            host = self.scrcpy_host
+            if not host.isVisible():
+                return
+            tl = host.mapToGlobal(host.rect().topLeft())
+            w = max(host.width(), 1)
+            h = max(host.height(), 1)
+            SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0004, 0x0010, 0x0040
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, None, int(tl.x()), int(tl.y()), w, h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        except Exception:
+            pass
+
+    def _stop_scrcpy(self):
+        """关掉投屏B：先解除父子关系再结束 scrcpy 进程。"""
+        hwnd = getattr(self, "_scrcpy_hwnd", None)
+        if hwnd:
+            try:
+                import ctypes
+                ctypes.windll.user32.SetParent(hwnd, None)
+            except Exception:
+                pass
+            self._scrcpy_hwnd = None
+        try:
+            if getattr(self, "_scrcpy_follow", None):
+                self._scrcpy_follow.stop()
+        except Exception:
+            pass
+        proc = getattr(self, "_scrcpy_proc", None)
+        self._scrcpy_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            self.scrcpy_host.setVisible(False)
+            self.view.setVisible(True)
+            self.scrcpy_btn.setText("投屏B · scrcpy H.265")
+        except Exception:
+            pass
+
     def _c(self, key, default=None):
         try:
             return _c().get(key, default)
@@ -1540,9 +1726,14 @@ class LiveWindow(QWidget):
     def run(self):
         t = threading.Thread(target=reader_thread, daemon=True)
         t.start()
-        # 默认开启实时试听（连上就听；手机还没推流时安静待着，不报错）
+        # ⚠️ 音频**放后台线程**启动，绝不能在 self.show() 之前同步跑
+        #    （2026-10-22 用户实测「提示已打开窗口、实际没有窗口」）。
+        #    原因：self.audio.start() 要打开 WASAPI 环回设备，个别机器上会卡住甚至挂死；
+        #    它原来排在 self.show() 前面 → 进程活着但窗口永远不出现。
+        #    改成后台线程后，UI 一定先上屏，音频晚到几毫秒无所谓。
         try:
-            self.audio.start()
+            threading.Thread(target=self.audio.start, daemon=True,
+                             name="audio-start").start()
         except Exception:
             pass
         self.timer = QTimer(self)
@@ -1670,7 +1861,7 @@ class LiveWindow(QWidget):
         if self.first_frame or (src_w, src_h) != self.frame_size:
             first = self.first_frame
             self.first_frame = False
-            self._fit_window_to(src_w, src_h)
+            self._fit_window_to(src_w, src_h, first=first)
             # 打一条日志，方便自动化验证。
             # ⚠️ 必须走 _log() 不能直接 print：mirror_server 优先用 pythonw.exe 拉起本进程，
             #    那种情况下 sys.stdout **是 None**。而 render() 是 QTimer 槽函数，
@@ -1701,6 +1892,24 @@ class LiveWindow(QWidget):
         `tiles` = (header_str, body_bytes)。服务端不合成、不重编码，
         这里只做：解码变化的几块小图（并缩到显示尺寸）→ 贴到缩尺基线上 → 显示。
         实测 720p 4.0ms / 1080p 5.2ms（含 tobytes），是整帧路径的 1/5。
+
+        ⚠️⚠️ **当前是死代码，请勿删除**（2026-10-18 复核确认）。
+
+        调用点只有 tick() 里 `snap["kind"] == "tiles"` 那一支，而 kind 由
+        服务端 /stream 写：/upload 的瓦片分支确实会调 `_update_live_tiles()`
+        把 `_live_is_tiles` 置 True（mirror_server.py:540）。**但是**
+        H.264 路径（2026-10-18 起的默认路径）走的是 X-H264 分支，
+        它在同一把锁里把 `_live_is_tiles` 又写回 False
+        （mirror_server.py:1905），所以只要手机端 `use_h264` 为 true，
+        这条分支永远进不来 —— 这就是 AGENTS.md「H.264 路径下窗口每帧走整帧
+        JPEG，render_tiles() 只在手机端 JPEG 增量路径才会被触发」的含义。
+
+        保留原因：手机端 `use_h264` 是**可关的**（设置页开关，个别机型
+        编码器异常时要关）。关掉后手机走回 ImageReader/JPEG + 瓦片差分，
+        这条路径就是主路径，删了窗口直接不显示。
+
+        如果哪天 H.264 成为唯一路径，再连 `_TileAssembler` / `feed_tiles()`
+        / `parse_mpjpeg()` 的瓦片分支一起删，不要只删本函数。
         """
         t_all = time.perf_counter()
         header, body = tiles
@@ -1745,12 +1954,33 @@ class LiveWindow(QWidget):
             self.shown = 0
             self.fps_win_start = time.time()
 
-    def _fit_window_to(self, fw, fh):
-        """按画面比例调整窗口：竖屏→窄高窗，横屏→宽窗（并贴合屏幕范围）"""
-        geo = QGuiApplication.primaryScreen().availableGeometry()
-        sh, sw = geo.height(), geo.width()
+    def _fit_window_to(self, fw, fh, first=False):
+        """按画面比例调整窗口：竖屏→窄高窗，横屏→宽窗。
+
+        ⚠️⚠️ 2026-10-19 修两处用户反馈：
+          1) 「切换画质/切换横竖屏后窗口又回到了原位置」
+             旧实现每次都把 x,y 重算成固定值（sw-w-40 / 垂直居中），
+             于是任何一次尺寸变化都会把窗口**搬回**那个默认角落。
+             现在：**只在首帧定位**；之后调整尺寸一律保持当前左上角，
+             只在窗口被顶出屏幕外时才拉回来。
+          2) 「有概率窗口乱闪（横竖屏疯狂切换）」
+             旧实现在**任何**尺寸变化时都重设几何。手机端旋转/重建过程中
+             会短暂送出几种相近尺寸，窗口就跟着反复变形。
+             现在：宽高比变化小于 [_FIT_ASPECT_EPS] 时**完全不动窗口**
+             （画面由 MirrorView 自己缩放填充，视觉上无差异）。
+        """
         if fw <= 0 or fh <= 0:
             return
+        ratio = fw / float(fh)
+        # 宽高比几乎没变 → 不折腾窗口（抗抖动，避免"乱闪"）
+        if (not first) and self._fitted_ratio is not None:
+            if abs(ratio - self._fitted_ratio) / max(self._fitted_ratio, 1e-6) < self._FIT_ASPECT_EPS:
+                self._fitted_ratio = ratio
+                return
+        self._fitted_ratio = ratio
+
+        geo = QGuiApplication.primaryScreen().availableGeometry()
+        sh, sw = geo.height(), geo.width()
         max_h = min(int(sh * 0.88), 1000)
         max_w = int(sw * 0.6)
         target_h = max_h
@@ -1759,9 +1989,20 @@ class LiveWindow(QWidget):
             target_w = max_w
             target_h = max(int(target_w * fh / float(fw)), 200)
         target_w = max(target_w, 240)
-        x = max(sw - target_w - 40, 0)
-        y = max((sh - target_h - 30) // 2, 0)
-        self.setGeometry(QRect(x, y, target_w, target_h + 46))
+        target_h = target_h + 46
+
+        if first or not self.isVisible():
+            # 首帧：放到右侧、垂直居中（老行为）
+            x = max(sw - target_w - 40, 0)
+            y = max((sh - target_h - 30) // 2, 0)
+        else:
+            # 后续：**保持用户当前的位置**，别把窗口搬走
+            cur = self.geometry()
+            x, y = cur.x(), cur.y()
+            # 只在窗口被顶出屏幕时才拉回来
+            x = min(max(x, geo.left()), max(geo.right() - target_w, geo.left()))
+            y = min(max(y, geo.top()), max(geo.bottom() - target_h, geo.top()))
+        self.setGeometry(QRect(x, y, target_w, target_h))
 
     def update_bar(self, snap):
         parts = []
@@ -1807,7 +2048,7 @@ class LiveWindow(QWidget):
         else:
             state = "锁屏" if self.phone_locked else "正常"
         reso = "%dx%d" % self.frame_size if self.frame_size[0] else ""
-        self.setWindowTitle(" · ".join([s for s in ("手机屏幕", state, reso) if s]))
+        self.setWindowTitle(" · ".join([s for s in ("PhoneHub 手机屏幕", state, reso) if s]))
 
 
 def _init_qt_app():
@@ -1838,6 +2079,15 @@ def _init_qt_app():
     app.setApplicationName("PhoneHub")
     app.setOrganizationName("PhoneHub")
     app.setFont(QFont("Microsoft YaHei UI", 9))
+    # 图标 + 任务栏身份：本进程独立于主程序，得自己设（否则任务栏归到 python.exe）
+    try:
+        from styles import app_icon, set_windows_app_id
+        set_windows_app_id()
+        _ic = app_icon()
+        if _ic is not None:
+            app.setWindowIcon(_ic)
+    except Exception:
+        pass
     palette.apply(app)
     return app
 
@@ -1847,5 +2097,9 @@ if __name__ == "__main__":
     # 提到 ABOVE_NORMAL，CPU 被别的程序占满时优先保住它（见 win_priority 的说明）。
     win_priority.boost_process_priority()
     _log("[启动] %s" % win_priority.describe())
+    _log("[启动] 开始初始化 Qt …")
     _app = _init_qt_app()
-    LiveWindow().run()
+    _log("[启动] QApplication 就绪，开始构造窗口 …")
+    _w = LiveWindow()
+    _log("[启动] 窗口对象已创建，进入 run() …")
+    _w.run()

@@ -55,6 +55,8 @@ class MainActivity : Activity() {
     private lateinit var btnClearCache: Button
     private lateinit var btnAccessibility: Button
     private lateinit var btnDisconnectAll: Button
+    private lateinit var btnExportLog: Button
+    private lateinit var btnViewLog: Button
     private lateinit var tvFps: TextView
     private lateinit var spinnerQuality: Spinner
     private lateinit var spinnerAudio: Spinner
@@ -110,6 +112,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        MirrorLog.init(this)                 // 日志最先起来
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
@@ -121,6 +124,8 @@ class MainActivity : Activity() {
         btnClearCache = findViewById(R.id.btnClearCache)
         btnAccessibility = findViewById(R.id.btnAccessibility)
         btnDisconnectAll = findViewById(R.id.btnDisconnectAll)
+        btnExportLog = findViewById(R.id.btnExportLog)
+        btnViewLog = findViewById(R.id.btnViewLog)
         tvFps = findViewById(R.id.tvFps)
         spinnerQuality = findViewById(R.id.spinnerQuality)
         spinnerAudio = findViewById(R.id.spinnerAudio)
@@ -140,6 +145,8 @@ class MainActivity : Activity() {
         btnClearCache.setOnClickListener { clearProjectionCache() }
         btnAccessibility.setOnClickListener { openAccessibilitySettings() }
         btnDisconnectAll.setOnClickListener { disconnectAllPc() }
+        btnExportLog.setOnClickListener { exportLog() }
+        btnViewLog.setOnClickListener { viewLog() }
 
         requestOverlayPermissionIfNeeded()
 
@@ -331,6 +338,7 @@ class MainActivity : Activity() {
     }
 
     private fun doConnect() {
+        MirrorLog.i(TAG, "开始连接 PC: $pcIp:$pcPort (token 前4位=${MirrorAuth.TOKEN.take(4)}…)")
         setStatus("正在连接 ${pcIp}:${pcPort} ...", okColor = false)
         Thread {
             val result = probeServer()
@@ -365,17 +373,31 @@ class MainActivity : Activity() {
     private class ProbeResult(val ok: Boolean, val error: String)
 
     private fun probeServer(): ProbeResult {
+        val url = "http://$pcIp:$pcPort/status"
+        MirrorLog.i(TAG, "探测服务: $url")
         return try {
-            val conn = URL("http://$pcIp:$pcPort/status").openConnection() as HttpURLConnection
+            val conn = URL(url).openConnection() as HttpURLConnection
             conn.connectTimeout = 3000
             conn.readTimeout = 3000
             conn.requestMethod = "GET"
+            // ⚠️ 5423 已强制 Bearer 鉴权（_AUTH_EXEMPT_PATHS 为空），不带 token 就是 401，
+            //    而这里只认 200 → 会直接判成「连不上电脑」（2026-10-21 实际踩到）
+            MirrorAuth.apply(conn)
             val code = conn.responseCode
+            val body = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() }?.take(300) ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
             conn.disconnect()
+            MirrorLog.i(TAG, "探测结果: HTTP $code  响应=${body.take(200)}")
             if (code == 200) ProbeResult(true, "") else ProbeResult(false, "HTTP $code")
         } catch (e: IOException) {
+            MirrorLog.e(TAG, "探测失败(IO): $url", e)
             ProbeResult(false, "${e.javaClass.simpleName}: ${e.message}")
         } catch (e: Exception) {
+            MirrorLog.e(TAG, "探测失败: $url", e)
             ProbeResult(false, "${e.javaClass.simpleName}: ${e.message}")
         }
     }
@@ -429,7 +451,7 @@ class MainActivity : Activity() {
             }
             setStatus("已通知服务启动，向 ${pcIp}:${pcPort} 推帧...", okColor = false)
         } catch (e: Exception) {
-            Log.e(TAG, "启动投屏服务失败", e)
+            MirrorLog.e(TAG, "启动投屏服务失败", e)
             setStatus("启动服务失败: ${e.javaClass.simpleName}: ${e.message}", okColor = false)
             isMirroring = false
         }
@@ -447,7 +469,7 @@ class MainActivity : Activity() {
             startService(svc)
             sent = true
         } catch (e: Exception) {
-            Log.w(TAG, "startService 停止失败，改用 startForegroundService: ${e.message}")
+            MirrorLog.w(TAG, "startService 停止失败，改用 startForegroundService: ${e.message}")
         }
         if (!sent) {
             try {
@@ -457,7 +479,7 @@ class MainActivity : Activity() {
                     startService(svc)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "停止服务失败", e)
+                MirrorLog.e(TAG, "停止服务失败", e)
                 setStatus("停止失败: ${e.javaClass.simpleName}: ${e.message}", okColor = false)
             }
         }
@@ -484,4 +506,53 @@ class MainActivity : Activity() {
         super.onDestroy()
         LocalBroadcastManager.getInstance(this).unregisterReceiver(receiver)
     }
+
+
+    // ───────────────────────── 日志（2026-10-21 新增） ─────────────────────────
+
+    /** 把日志导出到 /sdcard/Download/PhoneHubMirror/，方便用文件管理器/微信发出来。 */
+    private fun exportLog() {
+        try {
+            val files = MirrorLog.exportToPublic()
+            val msg = if (files.isEmpty()) {
+                "没有可导出的日志（还没产生日志？）"
+            } else {
+                "已导出 ${files.size} 个文件到：\n\n" + files.joinToString("\n")
+            }
+            MirrorLog.i(TAG, "导出日志: ${files.size} 个")
+            android.app.AlertDialog.Builder(this)
+                .setTitle("日志导出")
+                .setMessage(msg)
+                .setPositiveButton("知道了", null)
+                .show()
+        } catch (t: Throwable) {
+            MirrorLog.e(TAG, "导出日志失败", t)
+            android.widget.Toast.makeText(this, "导出失败: $t", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 在 App 里直接看最近 400 行日志（不用连电脑）。 */
+    private fun viewLog() {
+        try {
+            val text = MirrorLog.tail(400)
+            val path = MirrorLog.currentFile()?.absolutePath ?: "(未初始化)"
+            val tv = android.widget.TextView(this).apply {
+                this.text = text
+                textSize = 9f
+                setTextIsSelectable(true)
+                setPadding(24, 24, 24, 24)
+                typeface = android.graphics.Typeface.MONOSPACE
+            }
+            val scroll = android.widget.ScrollView(this).apply { addView(tv) }
+            android.app.AlertDialog.Builder(this)
+                .setTitle("最近日志")
+                .setMessage(path)
+                .setView(scroll)
+                .setPositiveButton("关闭", null)
+                .show()
+        } catch (t: Throwable) {
+            MirrorLog.e(TAG, "查看日志失败", t)
+        }
+    }
+
 }
