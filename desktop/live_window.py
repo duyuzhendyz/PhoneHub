@@ -1055,6 +1055,8 @@ class LiveWindow(QWidget):
         self.pin_btn.setObjectName("liveFlat")
         bar_lay.addWidget(self.pin_btn, 0)
         root.addWidget(bar_row, 0)
+        # 贴条模式要把它藏起来 —— 用户只要**下面那两排按钮**
+        self.top_bar_row = bar_row
 
         # 画面区（吃掉所有剩余空间）
         self.view = MirrorView(self)
@@ -1283,9 +1285,20 @@ class LiveWindow(QWidget):
             if not getattr(self, "_scrcpy_docked", False):
                 self.view.setVisible(False)
                 self.scrcpy_host.setVisible(False)
+                # 用户明确要求：**只保留下面那两排按钮**，顶部状态栏也藏掉
+                try:
+                    self.top_bar_row.setVisible(False)
+                except Exception:
+                    pass
                 self._dock_geom_bak = self.geometry()
                 self._scrcpy_docked = True
-            self.setGeometry(x, y, w, self.DOCK_H)
+            # 高度按按钮区实际需要算（别写死，字号/主题变了会裁掉按钮）
+            try:
+                bar_h = self.bottom_bar.sizeHint().height()
+            except Exception:
+                bar_h = self.DOCK_H
+            h = max(int(bar_h) + 6, 60)
+            self.setGeometry(x, y, w, h)
         except Exception:
             pass
 
@@ -1305,6 +1318,10 @@ class LiveWindow(QWidget):
                 pass
             try:
                 self.view.setVisible(True)
+            except Exception:
+                pass
+            try:
+                self.top_bar_row.setVisible(True)
             except Exception:
                 pass
             self._scrcpy_docked = False
