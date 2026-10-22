@@ -1250,6 +1250,10 @@ class LiveWindow(QWidget):
             self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
             return
         self.scrcpy_btn.setText("■ 关闭投屏B")
+        try:
+            self.swipe_btn.setVisible(False)   # 两点滑动属于自研画面链路，scrcpy 下没有
+        except Exception:
+            pass
         # 把本窗口压成「控制条」并贴到 scrcpy 窗口下面（跟随移动/缩放）
         self._scrcpy_docked = False
         if not hasattr(self, "_dock_timer"):
@@ -1432,6 +1436,10 @@ class LiveWindow(QWidget):
                 pass
             try:
                 self.top_bar_row.setVisible(True)
+            except Exception:
+                pass
+            try:
+                self.swipe_btn.setVisible(True)
             except Exception:
                 pass
             try:
@@ -1955,6 +1963,9 @@ class LiveWindow(QWidget):
         except Exception:
             pass
         self.show()
+        # ★ 2026-10-22：窗口一出来就自动进「投屏B（scrcpy）」。
+        #   自研投屏已被 scrcpy 取代，这里不再等 5423 推流。
+        QTimer.singleShot(250, self._start_scrcpy)
         QApplication.instance().exec_()
 
     def tick(self):
