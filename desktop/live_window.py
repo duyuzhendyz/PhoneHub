@@ -1103,6 +1103,9 @@ class LiveWindow(QWidget):
         self.scrcpy_btn = _Button("投屏B · scrcpy H.265", self.toggle_scrcpy)
         row2.addWidget(self.scrcpy_btn, 0)
         root.addWidget(bottom, 0)
+        # 存一下：投屏B 时要把它单独留着，其余隐藏（2026-10-22 用户要求
+        # 「把原来的 pyqt5 窗口下面那些组件也弄到 scrcpy 的窗口上」）
+        self.bottom_bar = bottom
 
         self.setStyleSheet(_local_qss())     # 本窗口专用配色（色源 = 调色板）
 
@@ -1230,6 +1233,8 @@ class LiveWindow(QWidget):
             "-m", "1080",                       # 最大边长 1080
             "--video-codec=h265",               # 用户指定 H.265
             "--no-audio",                       # Android 10 上 scrcpy 给不了音频
+            # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
+            "--window-title=" + self.SCRCPY_TITLE,
         ]
         try:
             # nowin 已全局给 Popen 打过 CREATE_NO_WINDOW，这里不用额外处理
@@ -1239,7 +1244,70 @@ class LiveWindow(QWidget):
             self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
             return
         self.scrcpy_btn.setText("■ 关闭投屏B")
-        # 等窗口出来再收养（scrcpy 要先 push server + 握手，通常 1~3 秒）
+        # 把本窗口压成「控制条」并贴到 scrcpy 窗口下面（跟随移动/缩放）
+        self._scrcpy_docked = False
+        if not hasattr(self, "_dock_timer"):
+            self._dock_timer = QTimer(self)
+            self._dock_timer.timeout.connect(self._dock_to_scrcpy)
+        self._dock_timer.start(300)
+        self._dock_to_scrcpy()
+
+    #: 贴条模式下本窗口的高度
+    DOCK_H = 132
+
+    def _dock_to_scrcpy(self):
+        """把本窗口压缩成只剩底部控制条，并贴在 scrcpy 窗口正下方跟随。
+
+        为什么这么做（2026-10-22 用户要求）：
+          scrcpy 的窗口是 SDL2/GL 自己渲染的，**不能**把 Qt 控件塞进去。
+          但用户希望「投屏B 时也能用原来那些按钮」——
+          所以让本窗口只保留底部控制条，像一条"播放器控制栏"贴在 scrcpy 窗口下方，
+          scrcpy 管画面，我们管按钮，各司其职。
+        """
+        if getattr(self, "_scrcpy_proc", None) is None:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.restype = wintypes.HWND
+            hwnd = user32.FindWindowW(None, self.SCRCPY_TITLE)
+            if not hwnd:
+                return
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return
+            w = max(rect.right - rect.left, 320)
+            x = rect.left
+            y = rect.bottom
+            if not getattr(self, "_scrcpy_docked", False):
+                self.view.setVisible(False)
+                self.scrcpy_host.setVisible(False)
+                self._dock_geom_bak = self.geometry()
+                self._scrcpy_docked = True
+            self.setGeometry(x, y, w, self.DOCK_H)
+        except Exception:
+            pass
+
+    def _undock_from_scrcpy(self):
+        """退出投屏B：恢复成正常的画面窗口。"""
+        try:
+            if getattr(self, "_dock_timer", None):
+                self._dock_timer.stop()
+        except Exception:
+            pass
+        if getattr(self, "_scrcpy_docked", False):
+            try:
+                bak = getattr(self, "_dock_geom_bak", None)
+                if bak is not None:
+                    self.setGeometry(bak)
+            except Exception:
+                pass
+            try:
+                self.view.setVisible(True)
+            except Exception:
+                pass
+            self._scrcpy_docked = False
 
     def _embed_scrcpy(self):
         """不做任何嵌入 —— 投屏B 直接用 scrcpy 自己的窗口（2026-10-22 用户要求）。
@@ -1300,6 +1368,7 @@ class LiveWindow(QWidget):
         try:
             self.scrcpy_host.setVisible(False)
             self.view.setVisible(True)
+            self._undock_from_scrcpy()
             self.scrcpy_btn.setText("投屏B · scrcpy H.265")
         except Exception:
             pass
