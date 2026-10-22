@@ -537,7 +537,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         } catch (_: Exception) {
             mirrorRunning
         }
-        mirrorUiBtn?.post { mirrorUiBtn?.text = if (running) "停止投屏" else "启动投屏" }
+        mirrorUiBtn?.post { mirrorUiBtn?.text = if (running) "断开" else "连接" }
         LogUtil.scrI("[投屏][UI] $msg")
     }
 
@@ -5224,15 +5224,17 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         // 一个按钮当开关用（原来是"开始投屏/停止投屏"两个并排按钮）
         mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
         // 进页面先按实际状态校准一次文案（投屏可能还在跑，或刚从电脑端发起）
-        mirrorUiBtn?.text = if (isMirrorRunningActual()) "停止投屏" else "启动投屏"
+        // 2026-10-23 极简化：本页只剩两个按钮，文案也随之改成「连接 / 断开」
+        // （画面由电脑端 scrcpy 提供，手机端只负责把声音传过去）
+        mirrorUiBtn?.text = if (isMirrorRunningActual()) "断开" else "连接"
         mirrorUiBtn?.setOnClickListener {
             // 点了立刻变文案（授权/启停要几秒才有结果，不乐观更新会让人以为没点上）；
             // 随后 setMirrorStatus 会按服务的真实状态再校准一次，失败时自动翻回去。
             if (isMirrorRunningActual()) {
-                mirrorUiBtn?.text = "启动投屏"
+                mirrorUiBtn?.text = "连接"
                 stopMirrorFlow()
             } else {
-                mirrorUiBtn?.text = "停止投屏"
+                mirrorUiBtn?.text = "断开"
                 // 地址传 null → startMirrorFlow 内部按**当前连接方式**自动推导
                 // （WiFi=局域网IP / 隧道=隧道根 / ADB=缓存的局域网IP）。
                 // 原来这里读的是手填的 IP/端口输入框，2026-10-06 按需求删掉了。
@@ -5245,9 +5247,46 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             setMirrorStatus("授权缓存已清除")
         }
         v.findViewById<Button>(R.id.mirBtnAccessibility)?.setOnClickListener {
+            // 2026-10-23：本页只剩「授予权限」「连接」两个按钮，所以这个按钮要把
+            // 投屏需要的权限**一次性**要齐，用户不用再去设置里东找西找：
+            //   ① 录音权限（内录手机声音上传给电脑，AudioPlaybackCapture 必需）
+            //   ② 通知权限（Android 13+ 前台服务通知；没有就静默降级）
+            //   ③ 电池优化豁免（华为/荣耀不豁免会被冻结，表现为周期性卡 1 秒）
+            //   ④ 无障碍（反向控制的点击注入靠它）
+            //     → 最后跳到系统的无障碍列表，手动开一下 PhoneHub
+            try {
+                if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
+                        != PackageManager.PERMISSION_GRANTED
+                ) {
+                    audioPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:$packageName")
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+            }
             try {
                 startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                Toast.makeText(this, "找到「PhoneHub」并开启，反向控制才能注入点击", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this,
+                    "录音/通知/电池优化已申请；最后在无障碍里找到「PhoneHub」并开启（反向控制用）",
+                    Toast.LENGTH_LONG
+                ).show()
             } catch (_: Exception) {
             }
         }

@@ -172,3 +172,10 @@ demo_build/.edgeprofile/
 
 # 临时虚拟 HOME（让 Python/Qt 把 %USERPROFILE% 落到工程内，绕开沙箱限制）
 _vh/
+
+# 构建/沙箱临时目录（2026-10-23）：Gradle 在受限沙箱里无法写 %USERPROFILE%\.gradle，
+# 必须把 GRADLE_USER_HOME / native dir / LOCALAPPDATA 指到工程内，这些目录不入库。
+.gradlehome/
+.gnative/
+.localappdata/
+.tmp/

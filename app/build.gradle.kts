@@ -103,6 +103,12 @@ android {
         debug {
             isMinifyEnabled = false
             isShrinkResources = false
+            // 2026-10-23：debug 也用工程自带的 phonehub.keystore 签名。
+            // 原来 debug 走 ~/.android/debug.keystore，和历史上装到手机上的
+            // 那个包签名对不上，每次 install 都报
+            //   INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match
+            // 只能先 uninstall（用户设置全丢）再装。统一到同一个钥匙就没这问题了。
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

@@ -1259,6 +1259,12 @@ class LiveWindow(QWidget):
         if not hasattr(self, "_dock_timer"):
             self._dock_timer = QTimer(self)
             self._dock_timer.timeout.connect(self._dock_to_scrcpy)
+        # ★ 2026-10-23：画面由 scrcpy 负责，手机端只需要把**声音**传过来。
+        # 下发 mirror_start（故意不带 mirror_ip/mirror_port）→ 手机端
+        # startMirrorFlow(null, null) 会按当前连接方式自己推导电脑地址，
+        # 再以「仅音频」模式启动 PhoneHubMirrorService（不采集、不上传任何画面）。
+        # 失败不影响投屏B，只会在窗口里少声音，所以这里不检查返回值。
+        self._main_cmd("mirror_start")
         self._dock_timer.start(5)
         self._dock_to_scrcpy()
 

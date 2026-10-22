@@ -426,6 +426,12 @@ def _note_client(ip=None, explicit_start=False):
     _open_live_window()
 
 _live_lock = threading.Lock()
+# ⛔ 2026-10-23（用户拍板）：画面全部交给电脑端的 scrcpy，自研视频链路停用。
+#   True  → 手机端发来的任何画面帧一律丢弃（204），服务端不跑 H.264 解码、
+#           不写 _live_jpeg、不合成瓦片；音频链路（/audio*、/record*）完全不受影响。
+#   False → 恢复旧行为（自研 MJPEG/H.264 投屏），仅排障时用。
+SCRCPY_ONLY = True
+
 _live_jpeg = None         # 最新一帧的原始 JPEG 字节（整帧路径）
 _live_w = 0
 _live_h = 0
@@ -1878,6 +1884,13 @@ def upload_frame():
     global _ts_origin_phone, _ts_origin_pc, _last_enqueued_ts, _queue_dropped
     global _size_change_count, _ctrl_ready
 
+    # ⛔ 2026-10-23：画面交给 scrcpy，这里直接丢弃（见文件顶部 SCRCPY_ONLY）。
+    # 手机端已改成「仅音频」模式，正常不会再有画面帧上来；这一层是给
+    # 老版本 App / 手滑改回音视频模式兜底的 —— 别让服务端白跑 ffmpeg 解码。
+    if SCRCPY_ONLY:
+        _note_client(ip)
+        return ("", 204)
+
     _ensure_threads()
     ip = request.remote_addr
     t_recv = time.monotonic()
@@ -2256,6 +2269,8 @@ def frame_jpg():
     ⚠️ 方案 A 后瓦片路径下这里返回的是**最后一次整帧**（瓦片包无法当单张图用）；
     要么是首帧，要么是最近一次退回整帧的那张。窗口不用它，仅自检/排障。
     """
+    if SCRCPY_ONLY:
+        return Response(status=204)
     with _live_lock:
         jpg = _live_jpeg
     if jpg is None:
