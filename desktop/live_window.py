@@ -1333,7 +1333,16 @@ class LiveWindow(QWidget):
           所以让本窗口只保留底部控制条，像一条"播放器控制栏"贴在 scrcpy 窗口下方，
           scrcpy 管画面，我们管按钮，各司其职。
         """
-        if getattr(self, "_scrcpy_proc", None) is None:
+        proc = getattr(self, "_scrcpy_proc", None)
+        if proc is None:
+            return
+        # ★ 用户要求：关掉 scrcpy 时本窗口也要同时关掉
+        if proc.poll() is not None:
+            try:
+                self.toast_msg.emit("scrcpy 已退出，关闭控制条", 2.5)
+            except Exception:
+                pass
+            self._stop_scrcpy()
             return
         try:
             import ctypes
@@ -1386,13 +1395,20 @@ class LiveWindow(QWidget):
             if self.isVisible() != want:
                 self.setVisible(want)
 
-            W_STICK = 240
-            # 高度**严格等于** scrcpy 窗口高度（用户反馈之前高出一大截）
+            # ★ 改成窄长条（用户要求「变成一个长条」）
+            W_STICK = 118
             stick_h = max(rect.bottom - rect.top, 1)
             stick_x = rect.left - W_STICK
             if stick_x < 0:                      # 左边放不下 → 贴右侧
                 stick_x = rect.right
-            self.setGeometry(stick_x, rect.top, W_STICK, stick_h)
+            # ⚠️ 必须用原生 SetWindowPos 对齐：Qt 的 setGeometry 会按窗口边框做换算，
+            #    和 GetWindowRect 拿到的外层矩形差一个标题栏高度 → 怎么调都"没对齐"。
+            #    这里直接对我们的 HWND 设**外层矩形**，和 scrcpy 逐像素对齐。
+            SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0004, 0x0010, 0x0040
+            user32.SetWindowPos(
+                int(self.winId()), None,
+                int(stick_x), int(rect.top), int(W_STICK), int(stick_h),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
         except Exception:
             pass
 
