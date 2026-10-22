@@ -1255,7 +1255,7 @@ class LiveWindow(QWidget):
         if not hasattr(self, "_dock_timer"):
             self._dock_timer = QTimer(self)
             self._dock_timer.timeout.connect(self._dock_to_scrcpy)
-        self._dock_timer.start(20)
+        self._dock_timer.start(5)
         self._dock_to_scrcpy()
 
     #: 贴条模式下本窗口的高度
@@ -1358,6 +1358,12 @@ class LiveWindow(QWidget):
                 except Exception:
                     pass
                 self._dock_geom_bak = self.geometry()
+                # ⚠️ 必须清掉最小尺寸：竖排 6 个按钮的 minimumSizeHint 有 300 多 px，
+                #    Qt 不让窗口缩到比它更矮 → 控制条比 scrcpy 窗口高一大截。
+                try:
+                    self.setMinimumSize(1, 1)
+                except Exception:
+                    pass
                 self._build_stick_panel()
                 self._scrcpy_docked = True
             # ★ 2026-10-22 用户改主意：贴**左侧**（底部不好弄）。
@@ -1381,7 +1387,8 @@ class LiveWindow(QWidget):
                 self.setVisible(want)
 
             W_STICK = 240
-            stick_h = max(rect.bottom - rect.top, 120)
+            # 高度**严格等于** scrcpy 窗口高度（用户反馈之前高出一大截）
+            stick_h = max(rect.bottom - rect.top, 1)
             stick_x = rect.left - W_STICK
             if stick_x < 0:                      # 左边放不下 → 贴右侧
                 stick_x = rect.right
@@ -1409,6 +1416,10 @@ class LiveWindow(QWidget):
                 pass
             try:
                 self.top_bar_row.setVisible(True)
+            except Exception:
+                pass
+            try:
+                self.setMinimumSize(0, 0)     # 恢复自动最小尺寸
             except Exception:
                 pass
             self._unbuild_stick_panel()
