@@ -1081,6 +1081,7 @@ class LiveWindow(QWidget):
         row2.setSpacing(6)
         bl.addLayout(row1)
         bl.addLayout(row2)
+        self._row1, self._row2 = row1, row2      # 贴条时要改成竖排
 
         self.audio = AudioMonitor(BASE, lambda t: self.audio_msg.emit(t))
         self.audio_btn = _Button(
@@ -1254,7 +1255,7 @@ class LiveWindow(QWidget):
         if not hasattr(self, "_dock_timer"):
             self._dock_timer = QTimer(self)
             self._dock_timer.timeout.connect(self._dock_to_scrcpy)
-        self._dock_timer.start(300)
+        self._dock_timer.start(20)
         self._dock_to_scrcpy()
 
     #: 贴条模式下本窗口的高度
@@ -1272,6 +1273,56 @@ class LiveWindow(QWidget):
             self.pin_stick_btn.setText("📌 已置顶" if self._pin_on else "📌 置顶")
         except Exception:
             pass
+
+    #: 贴条用的竖排按钮列表（顺序即显示顺序）
+    def _build_stick_panel(self):
+        """把底部按钮改成**竖排**，用于贴左侧的窄条。
+
+        ⚠️ 贴左边时宽度只有 240px，横排两列按钮根本挤不下，所以搬到一个
+        QVBoxLayout 里竖向排。退出投屏B 时再搬回原来的两排。
+        """
+        if getattr(self, "_stick_panel", None) is not None:
+            return
+        from PyQt5.QtWidgets import QVBoxLayout as _VBox, QWidget as _W
+        panel = _W(self)
+        col = _VBox(panel)
+        col.setContentsMargins(6, 6, 6, 6)
+        col.setSpacing(6)
+        btns = [getattr(self, n, None) for n in
+                ("audio_btn", "rec_btn", "ctrl_btn", "swipe_btn",
+                 "scrcpy_btn", "pin_stick_btn")]
+        for b in btns:
+            if b is not None:
+                col.addWidget(b)
+        col.addStretch(1)
+        root = self.layout()
+        if root is not None:
+            root.addWidget(panel)
+        self._stick_panel = panel
+        self.bottom_bar.setVisible(False)
+        panel.setVisible(True)
+
+    def _unbuild_stick_panel(self):
+        """退出投屏B：把按钮搬回原来的两排横排。"""
+        panel = getattr(self, "_stick_panel", None)
+        if panel is None:
+            return
+        back1 = [getattr(self, n, None) for n in ("audio_btn", "rec_btn")]
+        back2 = [getattr(self, n, None) for n in
+                 ("ctrl_btn", "swipe_btn", "scrcpy_btn", "pin_stick_btn")]
+        for b in back1:
+            if b is not None:
+                self._row1.addWidget(b)
+        for b in back2:
+            if b is not None:
+                self._row2.addWidget(b)
+        try:
+            panel.setVisible(False)
+            panel.deleteLater()
+        except Exception:
+            pass
+        self._stick_panel = None
+        self.bottom_bar.setVisible(True)
 
     def _dock_to_scrcpy(self):
         """把本窗口压缩成只剩底部控制条，并贴在 scrcpy 窗口正下方跟随。
@@ -1307,6 +1358,7 @@ class LiveWindow(QWidget):
                 except Exception:
                     pass
                 self._dock_geom_bak = self.geometry()
+                self._build_stick_panel()
                 self._scrcpy_docked = True
             # ★ 2026-10-22 用户改主意：贴**左侧**（底部不好弄）。
             #   左侧竖条，高度跟随 scrcpy 窗口；宽度固定 240。
@@ -1359,6 +1411,7 @@ class LiveWindow(QWidget):
                 self.top_bar_row.setVisible(True)
             except Exception:
                 pass
+            self._unbuild_stick_panel()
             self._scrcpy_docked = False
 
     def _embed_scrcpy(self):
