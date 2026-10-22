@@ -1104,6 +1104,9 @@ class LiveWindow(QWidget):
         # 投屏B：scrcpy -m 1080 --video-codec=h265，窗口被收养进本窗口
         self.scrcpy_btn = _Button("投屏B · scrcpy H.265", self.toggle_scrcpy)
         row2.addWidget(self.scrcpy_btn, 0)
+        # 贴条模式的「置顶」按钮（2026-10-22：贴左侧后，全屏时靠它保持可见）
+        self.pin_stick_btn = _Button("📌 置顶", self.toggle_pin_stick)
+        row2.addWidget(self.pin_stick_btn, 0)
         root.addWidget(bottom, 0)
         # 存一下：投屏B 时要把它单独留着，其余隐藏（2026-10-22 用户要求
         # 「把原来的 pyqt5 窗口下面那些组件也弄到 scrcpy 的窗口上」）
@@ -1257,6 +1260,19 @@ class LiveWindow(QWidget):
     #: 贴条模式下本窗口的高度
     DOCK_H = 132
 
+    def toggle_pin_stick(self):
+        """贴条「置顶」开关：置顶后 scrcpy 全屏时也一直显示。"""
+        self._pin_on = not getattr(self, "_pin_on", False)
+        try:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pin_on)
+            self.show()          # 改 window flag 后必须重新 show 才生效
+        except Exception:
+            pass
+        try:
+            self.pin_stick_btn.setText("📌 已置顶" if self._pin_on else "📌 置顶")
+        except Exception:
+            pass
+
     def _dock_to_scrcpy(self):
         """把本窗口压缩成只剩底部控制条，并贴在 scrcpy 窗口正下方跟随。
 
@@ -1292,13 +1308,32 @@ class LiveWindow(QWidget):
                     pass
                 self._dock_geom_bak = self.geometry()
                 self._scrcpy_docked = True
-            # 高度按按钮区实际需要算（别写死，字号/主题变了会裁掉按钮）
-            try:
-                bar_h = self.bottom_bar.sizeHint().height()
-            except Exception:
-                bar_h = self.DOCK_H
-            h = max(int(bar_h) + 6, 60)
-            self.setGeometry(x, y, w, h)
+            # ★ 2026-10-22 用户改主意：贴**左侧**（底部不好弄）。
+            #   左侧竖条，高度跟随 scrcpy 窗口；宽度固定 240。
+            sw = user32.GetSystemMetrics(0)
+            sh = user32.GetSystemMetrics(1)
+            fullscreen = (rect.left <= 0 and rect.top <= 0
+                          and (rect.right - rect.left) >= sw
+                          and (rect.bottom - rect.top) >= sh)
+
+            # 显隐规则（用户要求「全屏时显示状态随置顶和焦点变化」）：
+            #   · 置顶 → 一直显示
+            #   · 没置顶 → scrcpy 全屏时自动藏起来（否则挡住画面）；
+            #                非全屏时正常显示，且跟随 scrcpy 获得/失去焦点
+            pinned = bool(getattr(self, "_pin_on", False))
+            if fullscreen and not pinned:
+                want = False
+            else:
+                want = self.isActiveWindow() or pinned or (not fullscreen)
+            if self.isVisible() != want:
+                self.setVisible(want)
+
+            W_STICK = 240
+            stick_h = max(rect.bottom - rect.top, 120)
+            stick_x = rect.left - W_STICK
+            if stick_x < 0:                      # 左边放不下 → 贴右侧
+                stick_x = rect.right
+            self.setGeometry(stick_x, rect.top, W_STICK, stick_h)
         except Exception:
             pass
 
