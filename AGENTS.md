@@ -399,3 +399,41 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
   不能用一次编译结果代表全部文件。
 - push 需要 GitHub PAT；凭据过期时要明确告知用户，不能默默失败。
 
+
+---
+
+## 🔴 受限沙箱里跑 Gradle（2026-10-23 实测，踩了一小时）
+
+在"只允许写工作区"的沙箱里（Codex/DSH 都是），**Gradle 连启动都起不来**，跟代码无关。
+三处都会炸，且报错完全不提沙箱：
+
+| 现象 | 真因 | 修法（已写进 `gradle.properties`） |
+|---|---|---|
+| `Could not initialize native services` / `Failed to load native library 'native-platform.dll'` / `FileNotFoundException: registry.bin.lock (拒绝访问)` | 守护进程要写 `%USERPROFILE%\.gradle` | `org.gradle.jvmargs` 加 `-Dorg.gradle.native.dir=F:/PhoneHub/.gnative`；命令行再用 `GRADLE_USER_HOME=F:\PhoneHub\.gradlehome`（caches 需从 `%USERPROFILE%\.gradle\caches` robocopy 一份，约 1.5 GB，`.gitignore` 已忽略） |
+| `:app:compileDebugKotlin` 报 `AccessDeniedException: ...\Temp\kotlin-compiler-in-*.alive` | Kotlin 编译器往 `java.io.tmpdir` 写心跳文件 | `org.gradle.jvmargs` **和** `kotlin.daemon.jvmargs` 都要加 `-Djava.io.tmpdir=F:/PhoneHub/.tmp` |
+| `apksigner` 报 `createTempFile` 失败 | 同上，JVM 临时目录 | 设 `JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=F:/PhoneHub/.tmp`（`-J-D...` 会被 .bat 弄坏） |
+
+⚙️ 可用的构建命令（沙箱内）：
+
+```powershell
+cd F:\PhoneHub
+$env:GRADLE_USER_HOME="F:\PhoneHub\.gradlehome"
+$env:GRADLE_OPTS="-Dorg.gradle.native.dir=F:\PhoneHub\.gnative -Djava.io.tmpdir=F:\PhoneHub\.tmp"
+$env:LOCALAPPDATA="F:\PhoneHub\.localappdata"; $env:TEMP="F:\PhoneHub\.tmp"
+& "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" assembleDebug --console=plain --offline
+```
+
+**签名**：`app/build.gradle.kts` 的 `debug` 也改用 `phonehub.keystore`（2026-10-23）。
+之前 debug 走 `~/.android/debug.keystore`，跟手机里装着的包签名对不上，每次 install 都
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE`，只能 uninstall（用户设置全丢）。
+
+## 🔴 投屏只走 scrcpy（2026-10-23 用户拍板）
+
+自研投屏链路（JPEG 瓦片 / H.264 硬编 → ffmpeg 解码 → `/stream`）**已停用**：
+
+- 电脑端画面 = 直接跑 scrcpy（`-m 1080 --video-codec=h265 --no-audio --window-title=PhoneHubScrcpy`），
+  控制条（「竖条」）是 `live_window.py` 自己，贴左侧、`SetWindowPos` 原生对齐、5ms 跟随。
+- 手机端 = 只剩「授予权限」「连接」两个按钮，`getMirrorMode()` **恒为仅音频**，只上传内录 PCM。
+- `mirror_server.py` 的 `SCRCPY_ONLY = True` 让 `/upload`、`/frame.jpg` 直接 204；
+  音频（`/audio*`）与录制（`/record*`）不受影响。改 `False` 即可整条回滚。
+- ⚠️ 被隐藏的手机端控件 id **一个都不能删**（`public.xml` 固定 ID 表 + `findViewById` 都在用）。
