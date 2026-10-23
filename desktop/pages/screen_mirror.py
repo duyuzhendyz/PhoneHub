@@ -30,6 +30,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QMessageBox, QSl
 from styles import dark_msg_box
 from ui.compat import (CardWidget, TitleLabel, BodyLabel, SubtitleLabel,
                             PushButton, PrimaryPushButton, setFont, FlowLayout,
+                            ComboBox,
                             InfoBar, InfoBarPosition)
 
 try:
@@ -150,18 +151,6 @@ class ScreenMirrorPage(QWidget):
         self.btn_live_window = _flat(PushButton("打开手机屏幕窗口"))
         svc_btn_flow.addWidget(self.btn_live_window)
 
-        # ── 接收手机系统投屏（Miracast / 华为投屏）───────────────
-        # 2026-10-18 新增。动机：PhoneHub 自己那套「手机 App 采集 → H.264 →
-        # HTTP 推 5423」稳定 20~60fps、每帧几十 KB；而手机系统投屏（华为投屏）
-        # 走 Miracast/WiFi-Direct，实测 B 机下行 1.3MB/s、CPU 1%，流畅度和
-        # 清晰度都更好。所以这里反过来：**直接用 Windows 自带的接收端**，
-        # 再把它的画面抓进 PhoneHub 的显示窗口（cast_receive.py）。
-        # 只做「接收 + 显示 + 试听」；录制不走这条路（用户要求先放一边）。
-        self.btn_cast_receive = _flat(PushButton("接收手机系统投屏"))
-        self.btn_cast_receive.setToolTip(
-            "用 Windows「无线显示器」接收华为/系统投屏。\n"
-            "点它 → 系统接收端打开 → 手机上选「无线显示器」投到本机即可。")
-        svc_btn_flow.addWidget(self.btn_cast_receive)
 
         # 控制面板（Qt 三栏：快捷操作 / 播放器 / 通知 / 应用启动器）
         self.btn_control_panel = _flat(PushButton("控制面板"))
@@ -182,6 +171,28 @@ class ScreenMirrorPage(QWidget):
         run_layout.setSpacing(8)
 
         run_layout.addWidget(SubtitleLabel("本次投屏"))
+
+        # ── 两个下拉（2026-10-23 新增）────────────────────────────
+        # 选项与手机端「投屏」页**完全一致**，顺序也别改：
+        #   投屏方式：0=音视频 1=仅音频 2=仅画面
+        #   音频质量：0=标准48k 1=高96k 2=很高192k
+        # 点「启动手机投屏」时把这两个值随 mirror_start 一起下发，
+        # 手机端收到后先写 prefs 再启动，手机上的下拉也会跟着同步。
+        cfg_row = QHBoxLayout()
+        cfg_row.setSpacing(8)
+        cfg_row.addWidget(BodyLabel("投屏方式"))
+        self.mode_combo = ComboBox()
+        self.mode_combo.addItems(["音视频", "仅音频", "仅画面"])
+        self.mode_combo.setFixedWidth(110)
+        cfg_row.addWidget(self.mode_combo)
+        cfg_row.addSpacing(16)
+        cfg_row.addWidget(BodyLabel("音频质量"))
+        self.audio_combo = ComboBox()
+        self.audio_combo.addItems(["标准 · 48k", "高 · 96k", "很高 · 192k"])
+        self.audio_combo.setFixedWidth(130)
+        cfg_row.addWidget(self.audio_combo)
+        cfg_row.addStretch()
+        run_layout.addLayout(cfg_row)
 
         run_btn_flow = FlowLayout()
         run_btn_flow.setSpacing(6)
@@ -227,22 +238,38 @@ class ScreenMirrorPage(QWidget):
         vol_row.addStretch()
         control_layout.addLayout(vol_row)
 
-        btn_flow = FlowLayout()
-        btn_flow.setSpacing(4)
-        self.btn_lock = _flat(PushButton("锁屏"))
-        self.btn_back = _flat(PushButton("返回"))
-        self.btn_home = _flat(PushButton("主屏"))
-        self.btn_recents = _flat(PushButton("最近任务"))
-        self.btn_notif_panel = _flat(PushButton("通知栏"))
-        self.btn_control_center = _flat(PushButton("控制中心"))
-        self.btn_phone_screenshot = _flat(PushButton("手机截图"))
-        # 唤起：手机黑屏/锁屏时点亮到锁屏界面（等于按一下电源键），不是解锁
-        self.btn_wake = _flat(PushButton("唤起"))
-        for b in (self.btn_lock, self.btn_back, self.btn_home, self.btn_recents,
-                  self.btn_notif_panel, self.btn_control_center, self.btn_phone_screenshot,
-                  self.btn_wake):
-            btn_flow.addWidget(b)
-        control_layout.addLayout(btn_flow)
+        # 快捷控制按钮（2026-10-23 重排）：原来 8 个按钮挤在一个 FlowLayout 里，
+        # 宽度参差不齐、换行乱跳，用户原话「文字按钮太多了，太他妈乱了」。
+        # 现在固定 4 列等宽网格，每格同样大小，一眼就能找到。
+        from PyQt5.QtWidgets import QGridLayout
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        _acts = [
+            ("btn_lock", "锁屏", "lock"),
+            ("btn_back", "返回", "back"),
+            ("btn_home", "主屏", "home"),
+            ("btn_recents", "最近任务", "recents"),
+            ("btn_notif_panel", "通知栏", "open_notifications_panel"),
+            ("btn_control_center", "控制中心", "control_center"),
+            ("btn_phone_screenshot", "手机截图", "__screenshot__"),
+            ("btn_wake", "唤起", "wake"),
+        ]
+        for _i, (_attr, _txt, _cmd) in enumerate(_acts):
+            _b = _flat(PushButton(_txt))
+            _b.setFixedHeight(34)
+            _b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            if _cmd == "__screenshot__":
+                _b.clicked.connect(self._phone_screenshot)
+            else:
+                _b.clicked.connect(lambda _=False, c=_cmd: self.manager.send_command(c))
+            # ⚠️ 属性名必须和原来一致（_connect_signals / _update_button_states 都在按
+            #    btn_lock / btn_back ... 取控件）。2026-10-23 第一版这里写成
+            #    setattr(self, _kw[...], b)，把名字和命令值搞反了 →
+            #    页面一构造就 AttributeError: 'ScreenMirrorPage' object has no attribute 'btn_lock'。
+            setattr(self, _attr, _b)
+            grid.addWidget(_b, _i // 4, _i % 4)
+        control_layout.addLayout(grid)
         layout.addWidget(control_frame)
 
         # ---------- 卡片 4：反方向（电脑→手机）----------
@@ -280,7 +307,6 @@ class ScreenMirrorPage(QWidget):
     def _connect_signals(self):
         self.btn_live_window.clicked.connect(self._open_live_window)
         self.btn_control_panel.clicked.connect(self._open_control_panel)
-        self.btn_cast_receive.clicked.connect(self._toggle_cast_receive)
         self.phone_to_pc_btn.clicked.connect(self._toggle_phone_mirror)
         self.rec_btn.clicked.connect(self._toggle_record)
         self.btn_open_output.clicked.connect(self._open_output_dir)
@@ -612,6 +638,12 @@ class ScreenMirrorPage(QWidget):
             self._ensure_service()
 
             extra = {"mirror_port": self._port}
+            # 2026-10-23：两个下拉的值一起下发（0/1/2，与手机端同序）
+            try:
+                extra["mode"] = int(self.mode_combo.currentIndex())
+                extra["audio"] = int(self.audio_combo.currentIndex())
+            except Exception:
+                pass
             ip = None
             # Cloudflare 隧道下局域网 IP 到不了手机，必须把隧道地址下发；
             # 手机端会拼成 <隧道根>/<端口> 上传（电脑那侧是本地端口代理）。
@@ -635,6 +667,11 @@ class ScreenMirrorPage(QWidget):
             self._mirror_on = True
             self._live_suppressed = False      # 新发起的投屏：允许自动弹窗
             self.phone_to_pc_btn.setText("停止手机投屏")
+            # 2026-10-23：用户要求「点启动后自动弹出手机屏幕窗口」。
+            # 延迟 1.2s 再弹：先让手机那边把 MediaProjection / mediabridge 拉起来，
+            # 否则窗口一开就去找 scrcpy，adb 还没连上会白等一轮。
+            self._auto_open_after_start = True
+            QTimer.singleShot(1200, self._open_live_window)
             _tgt = extra.get('mirror_ip', '（手机端已配置的地址）')
             _tgt_disp = _tgt if str(_tgt).startswith(('http://', 'https://')) else f"{_tgt}:{self._port}"
             InfoBar.info("已通知手机开始投屏",
@@ -726,6 +763,8 @@ class ScreenMirrorPage(QWidget):
         threading.Thread(target=work, daemon=True, name="miracast-recv").start()
 
     def _stop_cast_receive(self):
+        # 2026-10-23：「接收手机系统投屏」按钮已按用户要求删除，这条路不再有任何入口。
+        return
         c = self._cast
         self._cast = None
         self._cast_on = False
@@ -759,6 +798,8 @@ class ScreenMirrorPage(QWidget):
         self._open_live_window()
 
     def _poll_cast_status(self):
+        # 2026-10-23：「接收手机系统投屏」已删除，这里直接返回，别再去碰不存在的控件。
+        return
         """轮询 Miracast 接收状态（帧率/帧数），1Hz。"""
         c = self._cast
         if c is None:

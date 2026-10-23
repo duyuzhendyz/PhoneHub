@@ -347,9 +347,15 @@ def _open_live_window(force=False):
     with _live_open_lock:
         if _live_window_proc is not None and _live_window_proc.poll() is None:
             _auto_opened_session = True
+            print("[实时] 窗口已开着（pid %s），跳过" % getattr(_live_window_proc, "pid", "?"))
             return                      # 窗口已经开着，不要重复弹
         if not LIVE_AUTO_OPEN and not force:
+            print("[实时] 跳过开窗：LIVE_AUTO_OPEN=0 且不是用户手动打开")
             return
+        # 2026-10-23：把"为什么没弹出来"说清楚。以前这里全是静默 return，
+        # 用户只能看到"一直打不开"，日志里一个字都没有。
+        print("[实时] 准备开窗（force=%s，上一个进程 poll=%s）"
+              % (force, None if _live_window_proc is None else _live_window_proc.poll()))
 
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_window.py")
         if not os.path.exists(script):
@@ -378,13 +384,53 @@ def _open_live_window(force=False):
         env = os.environ.copy()
         env["PHONEHUB_MIRROR_TOKEN"] = get_secret_token()
         env["PHONEHUB_MIRROR_PORT"] = str(PORT)
+        # ★ 2026-10-23：子进程曾经因为「没有任何可用临时目录」
+        #   （tempfile.gettempdir() 抛 FileNotFoundError）在启动 1 秒内就 exit code 1，
+        #   表现就是「手机屏幕窗口一直打不开」。这里给子进程钉一个**确定存在且可写**的
+        #   TEMP，父进程那条链上无论怎么变都影响不到它。
+        try:
+            # ⚠️ 必须放**工程内**：受限沙箱下用户目录不可写（WinError 5）。
+            _t = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "tmp")
+            os.makedirs(_t, exist_ok=True)
+            env["TEMP"] = _t
+            env["TMP"] = _t
+            env["TMPDIR"] = _t
+        except Exception:
+            pass
 
         try:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            # 2026-10-23：子进程的 stderr 以前是直接丢掉的（pythonw 没有控制台），
+            # 窗口一崩就完全没线索。现在落盘到 ~/PhoneHub/data/live_window.log。
+            try:
+                # ⚠️ 2026-10-23：并进**原有**的 ~/PhoneHub/live_window.log。
+                #   那个文件从 2026-10-22 起就由 live_window._log() 在写（带分阶段打点
+                #   「进程优先级 / 开始初始化 Qt / QApplication 就绪 / 窗口对象已创建」），
+                #   我再另开 data/live_window.log 会把同一个故障拆成两半，查起来更费劲。
+                _logdir = os.path.join(os.path.expanduser("~"), "PhoneHub")
+                os.makedirs(_logdir, exist_ok=True)
+                _lf = open(os.path.join(_logdir, "live_window.log"), "a",
+                           encoding="utf-8", errors="replace")
+            except Exception:
+                _lf = subprocess.DEVNULL
             _live_window_proc = subprocess.Popen(
-                [exe, script, str(PORT)], creationflags=flags, env=env)
+                [exe, script, str(PORT)], creationflags=flags, env=env,
+                stdout=_lf, stderr=subprocess.STDOUT)
             _auto_opened_session = True
-            print('[实时] 已自动打开"手机屏幕"窗口')
+            print('[实时] 已自动打开"手机屏幕"窗口（pid %s, exe=%s）'
+                  % (getattr(_live_window_proc, "pid", "?"), exe))
+
+            # 起来 1.5 秒后回头看一眼：真崩了就把退出码打出来，别让人干等。
+            def _check(proc=_live_window_proc):
+                try:
+                    time.sleep(1.5)
+                    code = proc.poll()
+                    if code is not None:
+                        print("[实时] 窗口进程已退出（code=%s），详见 ~/PhoneHub/data/live_window.log"
+                              % code)
+                except Exception:
+                    pass
+            threading.Thread(target=_check, daemon=True).start()
         except Exception as e:
             print(f"[实时] 自动打开窗口失败: {e}")
 
@@ -420,6 +466,25 @@ def _note_client(ip=None, explicit_start=False):
         new_session = False             # 同一会话内 / 停止后的尾巴包 → 绝不开窗
 
     if not new_session:
+        # ★ 2026-10-23 用户实测：「手机都点开始投屏了，电脑端窗口依然不弹」。
+        # 真因：手机在**持续发帧**，_note_last_ts 每 30ms 被刷新 → idle 永远为假；
+        # 而 _session_stopped 又是 False（上一次窗口是被手动关掉/进程退出的，没走 /stop），
+        # 于是每次都被判成"同一会话"直接 return，窗口永远不弹。
+        # 兜底：只要**没有活着的窗口进程**、且手机没说过"停止"，就补开一次。
+        # _session_stopped 必须保留 —— 否则点了「停止投屏」之后飞来的尾巴包
+        # 又会把窗口拉起来（这个 bug 以前报过）。
+        # ⚠️ 每帧都会走到这里，必须限流：窗口要是自己起不来（比如 live_window.py 崩了），
+        #    不能每 30ms 就 spawn 一次，否则进程风暴。用函数属性记时刻，5 秒最多试一次。
+        # ⚠️ 只有**手机明确说"开始"**（/start、/mode、/audio_start，即 explicit_start）
+        #    才允许补开窗口。普通画面帧 / 音频块一秒几十个，绝不能让它们触发 spawn——
+        #    否则窗口万一起不来，就会变成"每 5 秒拉起一次、拉起又立刻退"的抖动，
+        #    日志里刷满「已自动打开手机屏幕窗口」，scrcpy 也跟着反复重启（2026-10-23 实测）。
+        if explicit_start and not _session_stopped:
+            try:
+                if _live_window_proc is None or _live_window_proc.poll() is not None:
+                    _open_live_window()
+            except Exception:
+                pass
         return
     _session_stopped = False
     _auto_opened_session = False        # 新会话：允许再自动弹一次
@@ -1391,9 +1456,134 @@ def remote_swipe():
     return jsonify({"ok": True})
 
 
+# ══════════════════════════════════════════════════════════════════
+# 【scrcpy 窗口录制，2026-10-23】
+# 画面改由电脑端的 scrcpy 负责之后，手机不再往上发帧（/upload 直接 204），
+# 老那套 cv2.VideoWriter + 节拍器也就没有输入了 —— 这就是"点开始录制啥也录不上"的原因。
+# 现在改成：直接让 ffmpeg 用 gdigrab 抓 scrcpy 那扇窗口。
+#   · gdigrab 的 `title=` 只认窗口标题，所以 scrcpy 启动时必须带
+#     `--window-title=PhoneHubScrcpy`（live_window.py 里已经是这个值）。
+#   · 窗口**必须可见**：最小化时 gdigrab 抓到的是黑屏。
+#   · 音频仍走原来的 /audio 链路，单独存成 wav/mp3（这一段没动）。
+# ══════════════════════════════════════════════════════════════════
+SCRCPY_WINDOW_TITLE = "PhoneHubScrcpy"
+_scr_rec_proc = None
+_scr_rec_path = None
+_scr_rec_start_ts = 0.0
+
+
+def _scrcpy_record_start():
+    """开始录 scrcpy 窗口，返回文件名；失败返回 None。"""
+    global _scr_rec_proc, _scr_rec_path, _scr_rec_start_ts
+    if _scr_rec_proc is not None:
+        return None
+    import subprocess as _sp
+    # ⚠️ 2026-10-23 实测：scrcpy 窗口**最小化**时是 0x0，gdigrab 会
+    #    "Found window ..., capturing 0x0x32" → Invalid properties → 录出 0 字节文件。
+    #    所以先问一下窗口尺寸，太小就直接报错，别生成垃圾文件。
+    try:
+        import ctypes
+        from ctypes import wintypes
+        _u = ctypes.windll.user32
+        _u.FindWindowW.restype = wintypes.HWND
+        _h = _u.FindWindowW(None, SCRCPY_WINDOW_TITLE)
+        if _h:
+            _r = wintypes.RECT()
+            _u.GetClientRect(_h, ctypes.byref(_r))
+            if (_r.right - _r.left) < 16 or (_r.bottom - _r.top) < 16:
+                print("[录制] scrcpy 窗口被最小化（尺寸 %dx%d），请先还原窗口再录"
+                      % (_r.right - _r.left, _r.bottom - _r.top))
+                return None
+        else:
+            print("[录制] 没找到 scrcpy 窗口（标题 %s），先启动投屏B" % SCRCPY_WINDOW_TITLE)
+            return None
+    except Exception:
+        pass
+    try:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+    except Exception:
+        pass
+    fn = "mirror_%s.mp4" % datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(OUTPUT_DIR, fn)
+    cmd = [FFMPEG, "-y", "-loglevel", "error",
+           "-f", "gdigrab", "-framerate", "30",
+           "-i", "title=%s" % SCRCPY_WINDOW_TITLE,
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+           "-pix_fmt", "yuv420p", path]
+    try:
+        _scr_rec_proc = _sp.Popen(cmd, stdin=_sp.PIPE,
+                                  stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                                  creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+    except Exception as e:
+        print("[录制] 启动 scrcpy 窗口录制失败:", e)
+        _scr_rec_proc = None
+        return None
+    _scr_rec_path = path
+    _scr_rec_start_ts = time.monotonic()
+    print("[录制] 开始录 scrcpy 窗口 ->", fn)
+    return fn
+
+
+def _scrcpy_record_stop():
+    """停止录制，返回 (文件名, 时长)；没有在录返回 (None, 0)。"""
+    global _scr_rec_proc, _scr_rec_path, _scr_rec_start_ts
+    proc = _scr_rec_proc
+    if proc is None:
+        return None, 0.0
+    _scr_rec_proc = None
+    dur = round(time.monotonic() - _scr_rec_start_ts, 1) if _scr_rec_start_ts else 0.0
+    # 先往 stdin 发 q 让它把 moov 写完再退 —— 直接 terminate/kill 是
+    # TerminateProcess，ffmpeg 来不及写 trailer，得到的就是「无法播放的 mp4」。
+    try:
+        if getattr(proc, "stdin", None) is not None:
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=15)
+    except Exception:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    path = _scr_rec_path
+    _scr_rec_path = None
+    fn = os.path.basename(path) if path else None
+    if fn:
+        print("[录制] 结束 %s（%.1fs）" % (fn, dur))
+        _recorded_files.insert(0, {
+            "filename": fn,
+            "time": datetime.now().isoformat(),
+            "frames": 0,
+            "received": 0,
+            "duration": dur,
+            "fps": 30,
+            "measured_fps": (_measured_fps or _live_fps),
+            "popped": 0,
+            "qdrop": 0,
+        })
+    return fn, dur
+
+
 @app.route("/record/start", methods=["POST"])
 def record_start():
     """PC 预览窗口的「开始录制」：开始一段新录制（视频按到达帧写，音频同时开新段）"""
+    if SCRCPY_ONLY:
+        # 2026-10-23：画面走 scrcpy，录的是**那扇窗口**（见文件上方 _scrcpy_record_start）
+        fn = _scrcpy_record_start()
+        if not fn:
+            return jsonify({"ok": False, "error": "scrcpy 窗口没找到（先启动投屏B）"}), 409
+        with _audio_lock:
+            _open_audio_segment_locked()
+        with _lock:
+            global _recording
+            _recording = True
+        return jsonify({"ok": True, "recording_id": fn})
     with _lock:
         if _recording:
             return jsonify({"ok": True, "already": True})
@@ -1407,6 +1597,16 @@ def record_start():
 @app.route("/record/stop", methods=["POST"])
 def record_stop():
     """PC 预览窗口的「停止录制」：收尾当前录制（独立 mp3 + 音轨合并进 mp4）"""
+    if SCRCPY_ONLY:
+        fn, dur = _scrcpy_record_stop()
+        with _audio_lock:
+            _finish_audio_locked()
+        with _lock:
+            global _recording
+            _recording = False
+        if not fn:
+            return jsonify({"ok": True, "already": True, "note": "没有进行中的录制"})
+        return jsonify({"ok": True, "filename": fn, "duration": dur})
     with _lock:
         if not _recording and _video_writer is None:
             return jsonify({"ok": True, "already": True, "note": "没有进行中的录制"})
@@ -1888,7 +2088,9 @@ def upload_frame():
     # 手机端已改成「仅音频」模式，正常不会再有画面帧上来；这一层是给
     # 老版本 App / 手滑改回音视频模式兜底的 —— 别让服务端白跑 ffmpeg 解码。
     if SCRCPY_ONLY:
-        _note_client(ip)
+        # ⚠️ 这里**不能**用 ip 变量：ip = request.remote_addr 是本函数后面才赋值的，
+        #    在它之前引用会变成 UnboundLocalError（2026-10-23 实测，被真实运行时抓到）。
+        _note_client(request.remote_addr)
         return ("", 204)
 
     _ensure_threads()
@@ -2423,7 +2625,13 @@ def stop_server():
             server.close()
         except Exception:
             server.shutdown()
-        server.server_close()
+        # waitress 的 server 只有 close()，没有 WSGI 那套 server_close()。
+        # 以前这里直接调 server_close → 每次退出都打印 "停止出错: 'TcpWSGIServer'
+        # object has no attribute 'server_close'"（2026-10-23 修）。
+        if hasattr(server, "server_close"):
+            server.server_close()
+        elif hasattr(server, "close"):
+            server.close()
         print("[投屏服务] 已停止")
     except Exception as e:
         print(f"[投屏服务] 停止出错: {e}")

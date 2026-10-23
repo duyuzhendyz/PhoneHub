@@ -93,12 +93,22 @@ def _log(msg):
         pass
     # ⚠️ 必须落盘（2026-10-22）：pythonw 下 sys.stdout 是 None，只 print 等于**什么都没记**。
     #    窗口起不来时这是唯一线索。
+    # ⚠️ 双写（2026-10-23 用户要求）：
+    #   ① ~/PhoneHub/live_window.log      —— 用户自己看
+    #   ② <工程>/desktop/.cache/live_window.log —— Agent 看
+    #      （受限沙箱里用户目录可能不可写，工程内这份一定写得进）
     try:
         import time as _t
-        _f = os.path.join(os.path.expanduser("~"), "PhoneHub", "live_window.log")
-        os.makedirs(os.path.dirname(_f), exist_ok=True)
-        with open(_f, "a", encoding="utf-8") as _fp:
-            _fp.write("%s  %s\n" % (_t.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        _line = "%s  %s\n" % (_t.strftime("%Y-%m-%d %H:%M:%S"), msg)
+        _here = os.path.dirname(os.path.abspath(__file__))
+        for _f in (os.path.join(os.path.expanduser("~"), "PhoneHub", "live_window.log"),
+                   os.path.join(_here, ".cache", "live_window.log")):
+            try:
+                os.makedirs(os.path.dirname(_f), exist_ok=True)
+                with open(_f, "a", encoding="utf-8") as _fp:
+                    _fp.write(_line)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -138,6 +148,19 @@ SHARED = {
     "error": "",
 }
 RUNNING = True
+
+
+def _wrap_stick_text(text):
+    """把按钮文字拆成多行，好塞进竖条里的正方形按钮（用户要求：文字允许换行）。
+
+    例：'🔊 声音' → '🔊\n声音'；'投屏B · scrcpy' → '投屏B\nscrcpy'
+    只在贴条时用，退出贴条后按钮恢复原样由 _unbuild_stick_panel 负责（它不还原文字，
+    但按钮变宽了不会影响功能）。
+    """
+    if not text:
+        return text
+    t = text.replace(" · ", "\n").replace("· ", "\n").replace(" ", "\n")
+    return t
 
 
 class _TileAssembler:
@@ -1106,6 +1129,15 @@ class LiveWindow(QWidget):
         self.scrcpy_btn = _Button("投屏B · scrcpy H.265", self.toggle_scrcpy)
         row2.addWidget(self.scrcpy_btn, 0)
         # 贴条模式的「置顶」按钮（2026-10-22：贴左侧后，全屏时靠它保持可见）
+        # ⌨ 键盘输入（2026-10-23 用户要求）：
+        # scrcpy 本身就把物理键盘映射进手机，但前提是 **scrcpy 窗口拿到焦点**。
+        # 竖条是独立窗口，点它一下焦点就跑竖条上来了，打字全被吞掉。
+        # 所以给一个按钮：点它 → 把 scrcpy 窗口提到前台并还原（若被最小化）→ 直接开打。
+        # ⌨ 键盘：把焦点交给**本窗口**，之后按键走原有的实体键盘转发
+        # （keyPressEvent → _main_cmd("key") → 手机 performKeyInput）。
+        # 注意不是把焦点给 scrcpy —— scrcpy 已经被 --keyboard=disabled 关掉键盘了。
+        self.kbd_btn = _Button("⌨ 键盘", self.focus_keyboard)
+        self.kbd_btn.setObjectName("liveFlat")
         self.pin_stick_btn = _Button("📌 置顶", self.toggle_pin_stick)
         row2.addWidget(self.pin_stick_btn, 0)
         root.addWidget(bottom, 0)
@@ -1179,12 +1211,24 @@ class LiveWindow(QWidget):
     SCRCPY_TITLE = "PhoneHubScrcpy"
 
     def _scrcpy_exe(self):
-        """找 scrcpy.exe：PATH 优先，再退回已知安装目录。"""
+        """找 scrcpy.exe。
+
+        2026-10-23：scrcpy 已**内嵌到工程内**（`desktop/scrcpy/`），统一走
+        `toolpaths.SCRCPY` —— 工程内优先，然后才是本机旧安装目录 / PATH。
+        这样电脑上没装 scrcpy 也能跑（和 adb / ffmpeg / python 同一个约定）。
+        """
+        try:
+            from toolpaths import SCRCPY as _sc
+            if _sc:
+                return _sc
+        except Exception:
+            pass
         import shutil as _sh
         p = _sh.which("scrcpy")
         if p:
             return p
         for cand in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "scrcpy", "scrcpy.exe"),
             r"F:\Program Files\scrcpy-win64-v3.3.3\scrcpy.exe",
             r"F:\Program Files\scrcpy\scrcpy.exe",
             r"F:\scrcpy\scrcpy.exe",
@@ -1193,25 +1237,98 @@ class LiveWindow(QWidget):
                 return cand
         return None
 
-    def _pick_serial(self):
-        """取 adb 上第一台在线设备（scrcpy -s 需要）。"""
+    def _adb_exe(self):
         try:
             from toolpaths import ADB as adb
         except Exception:
             adb = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "adb", "adb.exe")
-        if not adb or not os.path.exists(adb):
-            return None
+        return adb if (adb and os.path.exists(adb)) else None
+
+    def _adb_device_list(self, adb):
         try:
             out = subprocess.run([adb, "devices"], capture_output=True,
                                  text=True, timeout=6).stdout
         except Exception:
-            return None
+            return []
+        found = []
         for line in (out or "").splitlines()[1:]:
             line = line.strip()
             if line.endswith("\tdevice") or line.endswith(" device"):
-                return line.split()[0]
+                found.append(line.split()[0])
+        return found
+
+    @staticmethod
+    def _scan_ip(obj):
+        """从任意 JSON 里挑出一个像手机局域网地址的字符串（排除本机回环）。"""
+        if isinstance(obj, str):
+            parts = obj.split(".")
+            if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+                if not obj.startswith("127.") and not obj.startswith("0."):
+                    return obj
+            return None
+        if isinstance(obj, dict):
+            # 先看名字里带 ip / addr 的键，命中率最高
+            for k, v in obj.items():
+                if isinstance(v, str) and ("ip" in k.lower() or "addr" in k.lower()):
+                    hit = LiveWindow._scan_ip(v)
+                    if hit:
+                        return hit
+            for v in obj.values():
+                hit = LiveWindow._scan_ip(v)
+                if hit:
+                    return hit
+            return None
+        if isinstance(obj, (list, tuple)):
+            for v in obj:
+                hit = LiveWindow._scan_ip(v)
+                if hit:
+                    return hit
         return None
+
+    def _phone_ip(self):
+        """向本机两个服务问「手机现在是什么地址」。
+
+        2026-10-23：用户要求 —— adb 里没有设备时，先通过主程序拿到手机 IP，
+        再 `adb connect ip:5555`，然后才 scrcpy。
+        5423（投屏服务）里 `_active_client` 就是手机 request.remote_addr，最准；
+        退回 58627 主程序的 /api/status。
+        """
+        for url in (BASE + "/status", MAIN_BASE + "/api/status"):
+            try:
+                d = requests.get(url, timeout=2, headers=AUTH_HDR).json()
+            except Exception:
+                continue
+            ip = self._scan_ip(d)
+            if ip:
+                return ip
+        return None
+
+    def _pick_serial(self):
+        """取 adb 上第一台在线设备（scrcpy -s 需要）。
+
+        没有设备时自动尝试 `adb connect <手机IP>:5555`（用户 2026-10-23 要求）。
+        """
+        adb = self._adb_exe()
+        if not adb:
+            return None
+        devs = self._adb_device_list(adb)
+        if devs:
+            # ★ 2026-10-23：同时插着 USB 和 WiFi(adb tcpip) 时**优先 USB**。
+            #   走 WiFi 的 adb 视频流和手机自己的网络抢带宽，高负载下延迟会无限堆积；
+            #   USB 基本没有这个问题。serial 里带冒号的就是 TCP 设备。
+            usb = [d for d in devs if ":" not in d]
+            return usb[0] if usb else devs[0]
+        ip = self._phone_ip()
+        if not ip:
+            return None
+        try:
+            subprocess.run([adb, "connect", "%s:5555" % ip],
+                           capture_output=True, text=True, timeout=8)
+        except Exception:
+            return None
+        devs = self._adb_device_list(adb)
+        return devs[0] if devs else None
 
     def toggle_scrcpy(self):
         """按钮：开/关投屏B。"""
@@ -1222,6 +1339,16 @@ class LiveWindow(QWidget):
 
     def _start_scrcpy(self):
         if getattr(self, "_scrcpy_proc", None) is not None:
+            return
+        # 2026-10-23：按「投屏方式」决定要不要跑 scrcpy。
+        #   0 音视频 / 2 仅画面 → 跑（画面走 adb，scrcpy 负责）
+        #   1 仅音频          → 不跑，本窗口只当竖条用，声音照旧走自研链路
+        # _mirror_mode 由 /status 每秒同步（见 _on_status）。
+        if str(getattr(self, "_mirror_mode", "0")) == "1":
+            try:
+                self.toast_msg.emit("仅音频模式：不启动 scrcpy", 2.5)
+            except Exception:
+                pass
             return
         exe = self._scrcpy_exe()
         if not exe:
@@ -1239,12 +1366,33 @@ class LiveWindow(QWidget):
             "-m", "1080",                       # 最大边长 1080
             "--video-codec=h265",               # 用户指定 H.265
             "--no-audio",                       # Android 10 上 scrcpy 给不了音频
+            # ★ 2026-10-23（解决高负载下延迟无上限）：
+            #   scrcpy 本身是"来不及就丢帧"，但**编码器和 TCP 发送缓冲**不会丢 ——
+            #   码率一高，WiFi 上行堵住，延迟就只增不减堆到 10 秒以上。
+            #   给码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
+            "--max-fps=60",
+            "-b", "8M",
+            # ★★ 2026-10-23：键盘**一律交给本程序自己转发**，scrcpy 不接管。
+            #   · --keyboard=sdk 会让 Android 认为接了物理键盘 → 手机软键盘 +
+            #     键盘切换器里的那条一起消失（用户实测反馈）。
+            #   · 本窗口本来就有「实体键盘转发」（见 keyPressEvent + _KB_KEYMAP）：
+            #     按键 → _main_cmd("key") → 58627 → 手机 performKeyInput，
+            #     这条路不会让 Android 以为有物理键盘，软键盘/切换器都正常。
+            #   所以 scrcpy 这边必须 disabled，否则它先把按键吃掉，我们的转发收不到。
+            "--keyboard=disabled",
+            # ★ 2026-10-23（用户澄清后重定）：scrcpy 用**原生带标题栏窗口**。
+            #   用户原意是「删掉那个带「投屏B」按钮的 PyQt5 手机屏幕程序，只留 scrcpy + 竖条」。
+            #   我上一版把 PyQt5 窗口当外壳叠在 scrcpy 上 → 两个窗口抢 Z 序。
+            #   现在 scrcpy 什么包装都不加，自己管自己（用户自己拖/关）；
+            #   PyQt5 只留左侧竖条，贴在 scrcpy 窗口**外面**，不重叠，不可能抢层级。
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
         try:
             # nowin 已全局给 Popen 打过 CREATE_NO_WINDOW，这里不用额外处理
             self._scrcpy_proc = subprocess.Popen(args)
+            self._scrcpy_start_ts = time.monotonic()   # 用来区分"秒退"和"正常退出"（见 _dock_to_scrcpy）
+            self._scrcpy_fail_notified = False
         except Exception as e:
             self._scrcpy_proc = None
             self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
@@ -1254,28 +1402,144 @@ class LiveWindow(QWidget):
             self.swipe_btn.setVisible(False)   # 两点滑动属于自研画面链路，scrcpy 下没有
         except Exception:
             pass
-        # 把本窗口压成「控制条」并贴到 scrcpy 窗口下面（跟随移动/缩放）
-        self._scrcpy_docked = False
-        if not hasattr(self, "_dock_timer"):
-            self._dock_timer = QTimer(self)
-            self._dock_timer.timeout.connect(self._dock_to_scrcpy)
+        # ★ 2026-10-23（用户澄清后重定）：不再跟随、不再叠层。
+        #   PyQt5 窗口在 scrcpy 出现后压成左侧竖条（见 _dock_to_scrcpy）。
+        self._scrcpy_following = False
         # ★ 2026-10-23：画面由 scrcpy 负责，手机端只需要把**声音**传过来。
         # 下发 mirror_start（故意不带 mirror_ip/mirror_port）→ 手机端
         # startMirrorFlow(null, null) 会按当前连接方式自己推导电脑地址，
         # 再以「仅音频」模式启动 PhoneHubMirrorService（不采集、不上传任何画面）。
         # 失败不影响投屏B，只会在窗口里少声音，所以这里不检查返回值。
         self._main_cmd("mirror_start")
+        # 竖条：贴在 scrcpy 窗口左侧外面，跟随位置/显隐（原 _dock_to_scrcpy）
+        self._scrcpy_docked = False
+        if not hasattr(self, "_dock_timer"):
+            self._dock_timer = QTimer(self)
+            self._dock_timer.timeout.connect(self._dock_to_scrcpy)
         self._dock_timer.start(5)
         self._dock_to_scrcpy()
 
+    # ── scrcpy 跟随逻辑已于 2026-10-23 撤回 ──
+    # 用户澄清：要**删掉**带「投屏B」按钮的 PyQt5 手机屏幕窗口，只留 scrcpy + 竖条。
+    # 之前"让 scrcpy 跟着 PyQt5 窗口"的理解是反的，而且会造成两窗口抢 Z 序。
+    # 现在：scrcpy 原生窗口自己管自己；PyQt5 只做左侧竖条，贴在它外面。
+    #: 是否处于"scrcpy 竖条"模式（供 _poll_status 判断要不要开键盘转发）
+    _scrcpy_following = False
+
     #: 贴条模式下本窗口的高度
     DOCK_H = 132
+    #: 贴条宽度（2026-10-23 用户嫌 118 还太宽 → 78）
+    STICK_W = 78
+    #: 竖条里按钮的边长（正方形）
+    STICK_BTN = 60
+
+    def _show_fallback_if_no_scrcpy(self):
+        """8 秒还没等到 scrcpy 窗口 → 把普通窗口显示出来，别让用户干瞪眼。"""
+        if not getattr(self, "_hide_until_scrcpy", False):
+            return
+        self._hide_until_scrcpy = False
+        try:
+            self.show()
+            self.toast_msg.emit("scrcpy 没起来（看 ~/PhoneHub/data/live_window.log）", 6.0)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _force_foreground(hwnd):
+        """把任意窗口强行提到前台。
+
+        ⚠️ Windows 有前台锁（SetForegroundWindow 对非前台进程常常静默失败），
+        所以先模拟一次 ALT 键（系统认为"用户有输入意图"就放行），再 SetForegroundWindow；
+        还不行就用 AttachThreadInput 把本线程挂到目标线程上再抢。
+        """
+        import ctypes
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        SW_RESTORE = 9
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, SW_RESTORE)
+        try:
+            u.keybd_event(0x12, 0, 0, 0)      # ALT down
+            u.keybd_event(0x12, 0, 2, 0)      # ALT up
+        except Exception:
+            pass
+        u.SetForegroundWindow(hwnd)
+        u.SetFocus(hwnd)
+        if int(u.GetForegroundWindow()) == int(hwnd):
+            return True
+        # 兜底：AttachThreadInput
+        try:
+            fg = u.GetForegroundWindow()
+            tid_cur = k.GetCurrentThreadId()
+            tid_fg = u.GetWindowThreadProcessId(fg, None)
+            if tid_fg and tid_fg != tid_cur:
+                u.AttachThreadInput(tid_cur, tid_fg, True)
+                u.SetForegroundWindow(hwnd)
+                u.SetFocus(hwnd)
+                u.AttachThreadInput(tid_cur, tid_fg, False)
+        except Exception:
+            pass
+        return int(u.GetForegroundWindow()) == int(hwnd)
+
+    #: 电脑键盘是否直接打进手机（见 _start_scrcpy 里的 --keyboard= 说明）
+    _kbd_mode = "sdk"
+
+    def focus_keyboard(self):
+        """把键盘焦点交给本窗口，之后直接打字即可（走原有 keyPressEvent 转发）。
+
+        为什么不是交给 scrcpy：scrcpy 用 --keyboard=disabled 启动，键盘由我们自己转发
+        （_KB_KEYMAP → _main_cmd("key") → 手机 performKeyInput），这样手机的软键盘和
+        键盘切换器都不会被顶掉。
+        """
+        try:
+            self.raise_()
+            self.activateWindow()
+            self.setFocus(Qt.OtherFocusReason)
+            self._set_kb_enabled(True)
+            self.toast_msg.emit("键盘已就绪：直接打字会转发到手机", 4.0)
+        except Exception as e:
+            try:
+                self.toast_msg.emit("切键盘失败: %s" % e, 3.0)
+            except Exception:
+                pass
+
+    def focus_scrcpy(self):
+        """把键盘焦点交给 scrcpy 窗口（键盘/中文输入法就能直接打进手机）。
+
+        为什么要这个按钮：竖条是独立窗口，点它会把焦点抢过来，之后打字全落在竖条上，
+        手机完全收不到。scrcpy 本身支持物理键盘映射 + Android 输入法，只要窗口有焦点就行。
+        """
+        proc = getattr(self, "_scrcpy_proc", None)
+        if proc is None or proc.poll() is not None:
+            self.toast_msg.emit("投屏B 没在跑，先点「投屏B」", 3.0)
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.restype = wintypes.HWND
+            hwnd = user32.FindWindowW(None, self.SCRCPY_TITLE)
+            if not hwnd:
+                self.toast_msg.emit("找不到 scrcpy 窗口", 3.0)
+                return
+            ok = self._force_foreground(hwnd)
+            self.toast_msg.emit(
+                "键盘已切换到手机，直接打字即可" if ok
+                else "切前台被系统拦住了，手动点一下 scrcpy 窗口再打字", 4.0)
+        except Exception as e:
+            self.toast_msg.emit("切换键盘焦点失败: %s" % e, 3.0)
 
     def toggle_pin_stick(self):
         """贴条「置顶」开关：置顶后 scrcpy 全屏时也一直显示。"""
         self._pin_on = not getattr(self, "_pin_on", False)
         try:
-            self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pin_on)
+            # 2026-10-23：贴条状态下 setWindowFlag 会把 Tool/Frameless 一起冲掉，
+            # 任务栏图标就又回来了。所以贴条时整组标志重设一遍。
+            if getattr(self, "_scrcpy_docked", False):
+                on_top = Qt.WindowStaysOnTopHint if self._pin_on else Qt.Widget
+                self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | on_top)
+            else:
+                self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pin_on)
             self.show()          # 改 window flag 后必须重新 show 才生效
         except Exception:
             pass
@@ -1298,12 +1562,22 @@ class LiveWindow(QWidget):
         col = _VBox(panel)
         col.setContentsMargins(6, 6, 6, 6)
         col.setSpacing(6)
+        # 2026-10-23（用户要求）：
+        #   · 去掉「关闭投屏B」按钮（要关 scrcpy 直接关它自己的窗口就行）
+        #   · 按钮全部做成正方形，文字允许换行（多行显示）
+        col.setSpacing(8)
         btns = [getattr(self, n, None) for n in
-                ("audio_btn", "rec_btn", "ctrl_btn", "swipe_btn",
-                 "scrcpy_btn", "pin_stick_btn")]
+                ("audio_btn", "rec_btn", "kbd_btn", "ctrl_btn", "swipe_btn",
+                 "pin_stick_btn")]
         for b in btns:
-            if b is not None:
-                col.addWidget(b)
+            if b is None:
+                continue
+            try:
+                b.setFixedSize(self.STICK_BTN, self.STICK_BTN)
+                b.setText(_wrap_stick_text(b.text()))
+            except Exception:
+                pass
+            col.addWidget(b, 0, Qt.AlignHCenter)
         col.addStretch(1)
         root = self.layout()
         if root is not None:
@@ -1348,6 +1622,26 @@ class LiveWindow(QWidget):
             return
         # ★ 用户要求：关掉 scrcpy 时本窗口也要同时关掉
         if proc.poll() is not None:
+            # ⚠️ 2026-10-23：不能一看到 scrcpy 退出就把窗口收掉。
+            #   scrcpy 起不来（adb 忙 / 设备没连上 / 端口占用）时它会在 1 秒内就退，
+            #   这里若无条件 close，用户看到的就是「窗口一闪就没了，一直打不开」。
+            #   只有**真正跑过一会儿**（>3s，说明画面正常过）的退出才收窗口；
+            #   秒退的只提示原因，窗口留着，用户可以手动再点「投屏B」。
+            _ran = 0.0
+            try:
+                _ran = time.monotonic() - getattr(self, "_scrcpy_start_ts", 0.0)
+            except Exception:
+                pass
+            if _ran < 3.0:
+                if not getattr(self, "_scrcpy_fail_notified", False):
+                    self._scrcpy_fail_notified = True
+                    try:
+                        self.toast_msg.emit(
+                            "scrcpy 启动失败（退出码 %s），窗口保留；查 ~/PhoneHub/data/live_window.log"
+                            % proc.poll(), 6.0)
+                    except Exception:
+                        pass
+                return
             try:
                 self.toast_msg.emit("scrcpy 已退出，关闭控制条", 2.5)
             except Exception:
@@ -1385,6 +1679,27 @@ class LiveWindow(QWidget):
                     pass
                 self._build_stick_panel()
                 self._scrcpy_docked = True
+                # 2026-10-23（用户要求）：去掉标题栏，并且在任务栏和 Alt+Tab 里都消失。
+                # Qt.Tool = 工具窗口：不进任务栏、不进 Alt+Tab；
+                # FramelessWindowHint = 没有标题栏；再叠 WindowStaysOnTop 让它不被 scrcpy 压住。
+                # ⚠️ setWindowFlags 会重建原生窗口，winId 变了，所以必须放在
+                #    _build_stick_panel() 之后、下面用 self.winId() 之前。
+                try:
+                    # 2026-10-23：**不再加 WindowStaysOnTop** —— 竖条贴在 scrcpy 左侧外面、
+                    # 不重叠，不需要抢 Z 序；之前加了它反而和 scrcpy 互相盖。
+                    self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+                    self._stick_flags_on = True
+                except Exception:
+                    pass
+                # scrcpy 窗口已经存在 → 现在才允许露面（之前一直是隐藏待命状态）。
+                try:
+                    self._hide_until_scrcpy = False
+                    # 刚出现时给 3 秒"宽限期"：无论前台是谁都先显示出来，
+                    # 否则 scrcpy 万一没拿到前台，竖条会一直藏着，用户以为没反应。
+                    self._dock_grace_until = time.monotonic() + 3.0
+                    self.show()
+                except Exception:
+                    pass
             # ★ 2026-10-22 用户改主意：贴**左侧**（底部不好弄）。
             #   左侧竖条，高度跟随 scrcpy 窗口；宽度固定 240。
             sw = user32.GetSystemMetrics(0)
@@ -1397,16 +1712,26 @@ class LiveWindow(QWidget):
             #   · 置顶 → 一直显示
             #   · 没置顶 → scrcpy 全屏时自动藏起来（否则挡住画面）；
             #                非全屏时正常显示，且跟随 scrcpy 获得/失去焦点
-            pinned = bool(getattr(self, "_pin_on", False))
-            if fullscreen and not pinned:
-                want = False
-            else:
-                want = self.isActiveWindow() or pinned or (not fullscreen)
-            if self.isVisible() != want:
-                self.setVisible(want)
+            # ★ 2026-10-23（用户要求）：竖条和 scrcpy 窗口**随对方的显隐而显隐**。
+            #   scrcpy 被最小化 / 隐藏（Alt+Tab 切走、点了最小化）→ 竖条一起藏起来；
+            #   恢复显示 → 竖条也跟着回来。
+            try:
+                sw_visible = bool(user32.IsWindowVisible(hwnd)) and not bool(user32.IsIconic(hwnd))
+            except Exception:
+                sw_visible = True
+            if not sw_visible:
+                if self.isVisible():
+                    self.setVisible(False)
+                return
+            # ★ 2026-10-23（用户澄清后重定）：竖条贴在 scrcpy 窗口**左侧外面**，
+            #   两者不重叠 ⇒ **不需要任何"躲遮挡"逻辑**，无条件显示即可。
+            #   （之前那套"跟随前台/遮挡切换"是竖条叠在 scrcpy 上时才需要的，
+            #     而且会把刚起好的竖条立刻藏起来，用户看到的就是"窗口又没了"。）
+            #   唯一例外：scrcpy 被最小化/隐藏 → 竖条跟着藏（见上面的 sw_visible 判断）。
+            want = True
 
             # ★ 改成窄长条（用户要求「变成一个长条」）
-            W_STICK = 118
+            W_STICK = self.STICK_W
             stick_h = max(rect.bottom - rect.top, 1)
             stick_x = rect.left - W_STICK
             if stick_x < 0:                      # 左边放不下 → 贴右侧
@@ -1414,19 +1739,39 @@ class LiveWindow(QWidget):
             # ⚠️ 必须用原生 SetWindowPos 对齐：Qt 的 setGeometry 会按窗口边框做换算，
             #    和 GetWindowRect 拿到的外层矩形差一个标题栏高度 → 怎么调都"没对齐"。
             #    这里直接对我们的 HWND 设**外层矩形**，和 scrcpy 逐像素对齐。
-            SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0004, 0x0010, 0x0040
+            SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+            SWP_SHOWWINDOW, SWP_HIDEWINDOW = 0x0040, 0x0080
+            # ⚠️ SWP_SHOWWINDOW 会**强制**显示窗口 —— 我们刚 setVisible(False) 收起来的
+            #    竖条会被它每 5ms 又拉回来，等于"跟着遮挡切换"完全失效。
+            #    所以显隐先交给 Qt，再由这里按 want 选 SHOW / HIDE。
+            if self.isVisible() != want:
+                self.setVisible(want)
             user32.SetWindowPos(
                 int(self.winId()), None,
                 int(stick_x), int(rect.top), int(W_STICK), int(stick_h),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                SWP_NOZORDER | SWP_NOACTIVATE |
+                (SWP_SHOWWINDOW if want else SWP_HIDEWINDOW))
         except Exception:
             pass
 
     def _undock_from_scrcpy(self):
         """退出投屏B：恢复成正常的画面窗口。"""
+        # 2026-10-23：贴条时是无边框工具窗口，退出来要还原成普通窗口，
+        # 否则关掉 scrcpy 之后这个窗口既没标题栏、也不在任务栏里。
+        if getattr(self, "_stick_flags_on", False):
+            try:
+                self.setWindowFlags(Qt.Window)
+                self.show()
+            except Exception:
+                pass
+            self._stick_flags_on = False
         try:
             if getattr(self, "_dock_timer", None):
                 self._dock_timer.stop()
+            if getattr(self, "_follow_timer", None):
+                self._follow_timer.stop()
+            self._scrcpy_following = False
+            self._follow_ready = False
         except Exception:
             pass
         if getattr(self, "_scrcpy_docked", False):
@@ -1573,6 +1918,11 @@ class LiveWindow(QWidget):
 
     # ── 实体键盘转发 ──
     def _set_kb_enabled(self, on):
+        try:
+            # QWidget 默认 NoFocus，要点「⌨ 键盘」后能收到 keyPressEvent 必须显式设。
+            self.setFocusPolicy(Qt.StrongFocus)
+        except Exception:
+            pass
         """开关键盘转发。开启时 f/t/Escape 单键快捷键让位给打字（按钮仍可切换）。
 
         ⚠️ Qt 版没有 unbind：快捷键的让位直接写在 keyPressEvent 里 ——
@@ -1592,7 +1942,12 @@ class LiveWindow(QWidget):
             # 键盘转发启用条件（用户要求）：投屏进行中 且 模式为 音视频(0)/仅画面(2)。
             # 仅音频(1)没有画面、通常没有输入场景，不启用。
             # 「焦点在投屏窗口」由 Qt 的 keyPressEvent 天然满足（无全局钩子）。
-            self._set_kb_enabled(session and self._mirror_mode in ("0", "2"))
+            # 2026-10-23：贴条（投屏B）期间也必须开键盘转发 ——
+            # 画面在 scrcpy 那扇窗口里，键盘是我们自己转发的（scrcpy --keyboard=disabled）。
+            kb_on = bool(session and self._mirror_mode in ("0", "2"))
+            if getattr(self, "_scrcpy_docked", False) or getattr(self, "_scrcpy_following", False):
+                kb_on = True
+            self._set_kb_enabled(kb_on)
         except Exception:
             pass
 
@@ -1968,10 +2323,20 @@ class LiveWindow(QWidget):
             ctypes.windll.winmm.timeBeginPeriod(1)
         except Exception:
             pass
-        self.show()
-        # ★ 2026-10-22：窗口一出来就自动进「投屏B（scrcpy）」。
-        #   自研投屏已被 scrcpy 取代，这里不再等 5423 推流。
-        QTimer.singleShot(250, self._start_scrcpy)
+        # ★ 2026-10-23（用户要求）：**不要在 scrcpy 出现之前先把旧投屏窗口弹出来**。
+        #   以前的顺序是 show() → 250ms 后起 scrcpy → 再压成竖条，
+        #   所以用户先看到一个带画面/状态栏的普通窗口闪一下，才变成竖条。
+        #   现在：窗口先不显示，直接起 scrcpy；等 scrcpy 窗口真的出现了，
+        #   由 _dock_to_scrcpy 把它压成竖条后再显示。
+        # ★ 2026-10-23（用户澄清后重定）：**不要先弹这个带「投屏B」按钮的窗口**。
+        #   用户原意是「删掉它，只留 scrcpy + 竖条」。保留本进程只因为：
+        #     · 音频链路（WASAPI 播放 + 录制）在它里面
+        #     · 键盘转发 / 鼠标 tap-swipe / 竖条按钮 都在它里面
+        #   但对用户来说它**只有一个形态**：贴在 scrcpy 左侧的竖条。
+        #   所以这里先不显示，等 scrcpy 窗口真的出现、_dock_to_scrcpy 压成竖条后再 show()。
+        self._hide_until_scrcpy = True
+        QTimer.singleShot(150, self._start_scrcpy)
+        QTimer.singleShot(8000, self._show_fallback_if_no_scrcpy)
         QApplication.instance().exec_()
 
     def tick(self):
