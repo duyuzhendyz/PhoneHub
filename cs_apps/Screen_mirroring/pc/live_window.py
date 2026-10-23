@@ -104,12 +104,22 @@ def _log(msg):
         pass
     # ⚠️ 必须落盘（2026-10-22）：pythonw 下 sys.stdout 是 None，只 print 等于**什么都没记**。
     #    窗口起不来时这是唯一线索。
+    # ⚠️ 双写（2026-10-23 用户要求）：
+    #   ① ~/PhoneHub/live_window.log      —— 用户自己看
+    #   ② <工程>/desktop/.cache/live_window.log —— Agent 看
+    #      （受限沙箱里用户目录可能不可写，工程内这份一定写得进）
     try:
         import time as _t
-        _f = os.path.join(os.path.expanduser("~"), "PhoneHub", "live_window.log")
-        os.makedirs(os.path.dirname(_f), exist_ok=True)
-        with open(_f, "a", encoding="utf-8") as _fp:
-            _fp.write("%s  %s\n" % (_t.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        _line = "%s  %s\n" % (_t.strftime("%Y-%m-%d %H:%M:%S"), msg)
+        _here = os.path.dirname(os.path.abspath(__file__))
+        for _f in (os.path.join(os.path.expanduser("~"), "PhoneHub", "live_window.log"),
+                   os.path.join(_here, ".cache", "live_window.log")):
+            try:
+                os.makedirs(os.path.dirname(_f), exist_ok=True)
+                with open(_f, "a", encoding="utf-8") as _fp:
+                    _fp.write(_line)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -1369,6 +1379,11 @@ class LiveWindow(QWidget):
             #     这条路不会让 Android 以为有物理键盘，软键盘/切换器都正常。
             #   所以 scrcpy 这边必须 disabled，否则它先把按键吃掉，我们的转发收不到。
             "--keyboard=disabled",
+            # ★ 2026-10-23（用户要求）：把 scrcpy 的显示窗口做成**无边框**，
+            #   然后让它跟着本 PyQt5 窗口走（见 _follow_scrcpy）。
+            #   这样画面还是 scrcpy 自己硬解渲染（不 SetParent，不会黑屏），
+            #   但"外壳"是我们的窗口 —— 键盘焦点留在我们这边，原有键盘转发就能用。
+            "--window-borderless",
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
@@ -1386,19 +1401,135 @@ class LiveWindow(QWidget):
             self.swipe_btn.setVisible(False)   # 两点滑动属于自研画面链路，scrcpy 下没有
         except Exception:
             pass
-        # 把本窗口压成「控制条」并贴到 scrcpy 窗口下面（跟随移动/缩放）
-        self._scrcpy_docked = False
-        if not hasattr(self, "_dock_timer"):
-            self._dock_timer = QTimer(self)
-            self._dock_timer.timeout.connect(self._dock_to_scrcpy)
+        # ★ 2026-10-23（用户要求）：反过来 —— 让 scrcpy 的无边框窗口
+        #   **跟着本 PyQt5 窗口的画布区**走，不再把本窗口压成竖条。
+        #   本窗口保住焦点 ⇒ keyPressEvent 收得到 ⇒ 原有实体键盘转发可用。
+        self._scrcpy_following = True
+        self.scrcpy_btn.setText("■ 关闭投屏B")
         # ★ 2026-10-23：画面由 scrcpy 负责，手机端只需要把**声音**传过来。
         # 下发 mirror_start（故意不带 mirror_ip/mirror_port）→ 手机端
         # startMirrorFlow(null, null) 会按当前连接方式自己推导电脑地址，
         # 再以「仅音频」模式启动 PhoneHubMirrorService（不采集、不上传任何画面）。
         # 失败不影响投屏B，只会在窗口里少声音，所以这里不检查返回值。
         self._main_cmd("mirror_start")
-        self._dock_timer.start(5)
-        self._dock_to_scrcpy()
+        if not hasattr(self, "_follow_timer"):
+            self._follow_timer = QTimer(self)
+            self._follow_timer.timeout.connect(self._follow_scrcpy)
+        self._follow_ready = False
+        self._follow_timer.start(5)      # 5ms 跟随，和原来竖条同一档
+        self._follow_scrcpy()
+
+    # ── scrcpy 无边框窗口跟随本窗口（2026-10-23 用户要求）──────────────────
+    #: scrcpy 窗口是否已做过 owner/扩展样式设置
+    _follow_ready = False
+    #: 是否处于"scrcpy 跟随"模式（供 _poll_status 判断要不要开键盘转发）
+    _scrcpy_following = False
+
+    def _follow_attach(self, hwnd):
+        """把 scrcpy 窗口变成"本窗口的、点得穿的、无边框覆盖层"。
+
+        · GWLP_HWNDPARENT(-8) = 本窗口 → owned window 永远压在 owner 之上、
+          不占任务栏、跟着本窗口的显隐。
+        · WS_EX_TRANSPARENT  → 鼠标**穿透**到本窗口（我们自己的 tap/swipe 转发才收得到）
+        · WS_EX_NOACTIVATE   → 点它不会抢焦点，键盘始终留在本窗口
+        · WS_EX_TOOLWINDOW   → 不进 Alt+Tab
+        ⚠️ 只改样式、**不 SetParent**：SetParent 会让 SDL/GL 表面停止绘制（纯黑，10-22 踩过）。
+        """
+        import ctypes
+        u = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        GWLP_HWNDPARENT = -8
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_NOACTIVATE = 0x08000000
+        WS_EX_TOOLWINDOW = 0x00000080
+        try:
+            u.SetWindowLongW(int(hwnd), GWLP_HWNDPARENT, int(self.winId()))
+        except Exception:
+            pass
+        try:
+            ex = u.GetWindowLongW(int(hwnd), GWL_EXSTYLE)
+            u.SetWindowLongW(int(hwnd), GWL_EXSTYLE,
+                             ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        except Exception:
+            pass
+
+    def _follow_scrcpy(self):
+        """每 5ms 把 scrcpy 的无边框窗口摆到本窗口画布区，并保持在本窗口之上。"""
+        proc = getattr(self, "_scrcpy_proc", None)
+        if proc is None:
+            return
+        if proc.poll() is not None:
+            _ran = 0.0
+            try:
+                _ran = time.monotonic() - getattr(self, "_scrcpy_start_ts", 0.0)
+            except Exception:
+                pass
+            if _ran < 3.0:
+                if not getattr(self, "_scrcpy_fail_notified", False):
+                    self._scrcpy_fail_notified = True
+                    try:
+                        self.toast_msg.emit(
+                            "scrcpy 启动失败（退出码 %s）；看 ~/PhoneHub/live_window.log"
+                            % proc.poll(), 6.0)
+                    except Exception:
+                        pass
+                return
+            self._stop_scrcpy()
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            u.FindWindowW.restype = wintypes.HWND
+            hwnd = u.FindWindowW(None, self.SCRCPY_TITLE)
+            if not hwnd:
+                return
+            if not getattr(self, "_follow_ready", False):
+                self._follow_attach(hwnd)
+                self._follow_ready = True
+                _log("[投屏B] scrcpy 窗口已接管：无边框跟随本窗口")
+            SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+            if (not self.isVisible()) or self.isMinimized():
+                u.ShowWindow(int(hwnd), SW_HIDE)
+                return
+            # ⚠️ 2026-10-23 实测：用 self.view 的几何会算歪（view 在布局里不等于
+            #   窗口客户区的宽，实测 scrcpy 只铺到 290px 而窗口宽 436）。
+            #   改用**窗口客户区**减去底部按钮栏/顶部状态条的高度，最稳。
+            # ⚠️ 2026-10-23 实测：本文件**没有 import QPoint**，原来这里
+            #   mapToGlobal(QPoint(0,0)) 抛 NameError 又被外层 except 吞掉 →
+            #   跟随逻辑整段静默失效（scrcpy 窗口纹丝不动）。
+            #   rect().topLeft() 不需要额外 import。
+            p = self.mapToGlobal(self.rect().topLeft())
+            w = max(int(self.width()), 1)
+            cut = 0
+            for _n in ("top_bar_row", "bottom_bar"):
+                _w = getattr(self, _n, None)
+                try:
+                    if _w is not None and _w.isVisible():
+                        cut += int(_w.height())
+                except Exception:
+                    pass
+            h = max(int(self.height()) - cut, 1)
+            SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0010, 0x0040
+            SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
+            u.ShowWindow(int(hwnd), SW_SHOWNOACTIVATE)
+            u.SetWindowPos(int(hwnd), None, int(p.x()), int(p.y()), w, h,
+                           SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            # 再压回本窗口正上方（hWndInsertAfter=本窗口 ⇒ 紧跟在我们之后）
+            u.SetWindowPos(int(hwnd), int(self.winId()), 0, 0, 0, 0,
+                           SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+            # owner 会被 SDL 在窗口完全就绪后冲掉（实测第一次设完读回来是 0），
+            # 所以每秒补一次，成本可以忽略。
+            _now3 = time.monotonic()
+            if _now3 - getattr(self, "_owner_rearm_ts", 0.0) > 1.0:
+                self._owner_rearm_ts = _now3
+                try:
+                    if int(u.GetWindowLongW(int(hwnd), -8)) != int(self.winId()):
+                        u.SetWindowLongW(int(hwnd), -8, int(self.winId()))
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     #: 贴条模式下本窗口的高度
     DOCK_H = 132
@@ -1754,6 +1885,10 @@ class LiveWindow(QWidget):
         try:
             if getattr(self, "_dock_timer", None):
                 self._dock_timer.stop()
+            if getattr(self, "_follow_timer", None):
+                self._follow_timer.stop()
+            self._scrcpy_following = False
+            self._follow_ready = False
         except Exception:
             pass
         if getattr(self, "_scrcpy_docked", False):
@@ -1927,7 +2062,7 @@ class LiveWindow(QWidget):
             # 2026-10-23：贴条（投屏B）期间也必须开键盘转发 ——
             # 画面在 scrcpy 那扇窗口里，键盘是我们自己转发的（scrcpy --keyboard=disabled）。
             kb_on = bool(session and self._mirror_mode in ("0", "2"))
-            if getattr(self, "_scrcpy_docked", False):
+            if getattr(self, "_scrcpy_docked", False) or getattr(self, "_scrcpy_following", False):
                 kb_on = True
             self._set_kb_enabled(kb_on)
         except Exception:
@@ -2310,11 +2445,10 @@ class LiveWindow(QWidget):
         #   所以用户先看到一个带画面/状态栏的普通窗口闪一下，才变成竖条。
         #   现在：窗口先不显示，直接起 scrcpy；等 scrcpy 窗口真的出现了，
         #   由 _dock_to_scrcpy 把它压成竖条后再显示。
-        self._hide_until_scrcpy = True
+        # ★ 2026-10-23（用户要求）：本窗口**正常显示**（它就是外壳，键盘焦点在这），
+        #   scrcpy 的无边框画面窗口由 _follow_scrcpy 叠在它的画布区上。
+        self.show()
         QTimer.singleShot(150, self._start_scrcpy)
-        # 兜底：8 秒都没等到 scrcpy 窗口就把普通窗口显示出来并说明原因，
-        # 免得用户面对"什么都没出现"。
-        QTimer.singleShot(8000, self._show_fallback_if_no_scrcpy)
         QApplication.instance().exec_()
 
     def tick(self):

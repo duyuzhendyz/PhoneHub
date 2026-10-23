@@ -159,6 +159,28 @@ def setup(level=logging.INFO):
             # 日志建不起来也绝不能拦住程序启动
             pass
 
+        # ★ 2026-10-23（用户要求）：**日志双写**。
+        #   ① ~/PhoneHub/PhoneHub.log        —— 用户看
+        #   ② <工程>/desktop/.cache/PhoneHub.log —— Agent 看
+        #   为什么必须双写：受限沙箱里用户目录对子进程是只读的（ACL 只有
+        #   CodexSandboxUsers:ReadAndExecute），而工程内一定写得进；
+        #   两边各留一份，谁都不用去猜"日志到底落没落盘"。
+        try:
+            _mirror = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   ".cache", "PhoneHub.log")
+            os.makedirs(os.path.dirname(_mirror), exist_ok=True)
+            _mh = RotatingFileHandler(
+                _mirror,
+                maxBytes=MAX_BYTES,
+                backupCount=BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            _mh.setLevel(level)
+            _mh.setFormatter(fmt)
+            logger.addHandler(_mh)
+        except Exception:
+            pass
+
     # 控制台 handler：**只在真的有控制台时**加，而且必须绑到原始 stderr。
     # ⚠️ 绝对不能绑 sys.stderr —— 下面会把 sys.stderr 换成 _StreamToLogger，
     #    那样 console handler → sys.stderr → logger → console handler 会无限递归。
