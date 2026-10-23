@@ -429,12 +429,13 @@ def _note_client(ip=None, explicit_start=False):
         # 又会把窗口拉起来（这个 bug 以前报过）。
         # ⚠️ 每帧都会走到这里，必须限流：窗口要是自己起不来（比如 live_window.py 崩了），
         #    不能每 30ms 就 spawn 一次，否则进程风暴。用函数属性记时刻，5 秒最多试一次。
-        if not _session_stopped:
+        # ⚠️ 只有**手机明确说"开始"**（/start、/mode、/audio_start，即 explicit_start）
+        #    才允许补开窗口。普通画面帧 / 音频块一秒几十个，绝不能让它们触发 spawn——
+        #    否则窗口万一起不来，就会变成"每 5 秒拉起一次、拉起又立刻退"的抖动，
+        #    日志里刷满「已自动打开手机屏幕窗口」，scrcpy 也跟着反复重启（2026-10-23 实测）。
+        if explicit_start and not _session_stopped:
             try:
-                _now2 = time.monotonic()
-                if (_now2 - getattr(_note_client, "_last_try", 0.0)) > 5.0 and (
-                        _live_window_proc is None or _live_window_proc.poll() is not None):
-                    _note_client._last_try = _now2
+                if _live_window_proc is None or _live_window_proc.poll() is not None:
                     _open_live_window()
             except Exception:
                 pass
@@ -2578,7 +2579,13 @@ def stop_server():
             server.close()
         except Exception:
             server.shutdown()
-        server.server_close()
+        # waitress 的 server 只有 close()，没有 WSGI 那套 server_close()。
+        # 以前这里直接调 server_close → 每次退出都打印 "停止出错: 'TcpWSGIServer'
+        # object has no attribute 'server_close'"（2026-10-23 修）。
+        if hasattr(server, "server_close"):
+            server.server_close()
+        elif hasattr(server, "close"):
+            server.close()
         print("[投屏服务] 已停止")
     except Exception as e:
         print(f"[投屏服务] 停止出错: {e}")
