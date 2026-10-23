@@ -1283,7 +1283,11 @@ class LiveWindow(QWidget):
             return None
         devs = self._adb_device_list(adb)
         if devs:
-            return devs[0]
+            # ★ 2026-10-23：同时插着 USB 和 WiFi(adb tcpip) 时**优先 USB**。
+            #   走 WiFi 的 adb 视频流和手机自己的网络抢带宽，高负载下延迟会无限堆积；
+            #   USB 基本没有这个问题。serial 里带冒号的就是 TCP 设备。
+            usb = [d for d in devs if ":" not in d]
+            return usb[0] if usb else devs[0]
         ip = self._phone_ip()
         if not ip:
             return None
@@ -1331,6 +1335,12 @@ class LiveWindow(QWidget):
             "-m", "1080",                       # 最大边长 1080
             "--video-codec=h265",               # 用户指定 H.265
             "--no-audio",                       # Android 10 上 scrcpy 给不了音频
+            # ★ 2026-10-23（解决高负载下延迟无上限）：
+            #   scrcpy 本身是"来不及就丢帧"，但**编码器和 TCP 发送缓冲**不会丢 ——
+            #   码率一高，WiFi 上行堵住，延迟就只增不减堆到 10 秒以上。
+            #   给码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
+            "--max-fps=60",
+            "-b", "8M",
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]

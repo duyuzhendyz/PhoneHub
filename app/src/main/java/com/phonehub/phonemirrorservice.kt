@@ -311,6 +311,19 @@ class PhoneHubMirrorService : Service() {
         const val MODE_AUDIO_ONLY = 1  // 仅音频：手机端不发送画面
         const val MODE_VIDEO_ONLY = 2  // 仅画面：手机端不发送声音
 
+        /**
+         * ⛔ 2026-10-23（解决高负载下投屏延迟无上限）：
+         * 画面**永远**由电脑端的 scrcpy（走 adb）负责，手机端不再采集/编码/上传任何画面。
+         *
+         * 之前 mode=音视频 时这里仍然会：建 VirtualDisplay → MediaCodec 硬编 H.264 →
+         * 通过 WiFi 往 5423 上传，而服务端已经从 SCRCPY_ONLY 改成直接回 204 丢弃了。
+         * 等于白烧一颗大核 + 一直占满 WiFi 上行，scrcpy 的视频流就被挤到排队 ——
+         * 这就是「高负载下延迟无上限（>10s）」的主因：TCP 发送缓冲无限堆积，延迟只增不减。
+         *
+         * 改回 true 才能恢复自研视频链路（仅排障用）。
+         */
+        const val CAPTURE_VIDEO = false
+
         @Volatile
         var mirrorMode: Int = MODE_BOTH
 
@@ -1053,17 +1066,27 @@ class PhoneHubMirrorService : Service() {
             mirrorStartMs = SystemClock.elapsedRealtime()
             sendResult("正在启动投屏...")
 
-            if (!setupDisplay()) {
-                sendResult("投屏异常: 创建虚拟屏失败")
-                finishLoop()
-                return
+            if (CAPTURE_VIDEO) {
+                if (!setupDisplay()) {
+                    sendResult("投屏异常: 创建虚拟屏失败")
+                    finishLoop()
+                    return
+                }
+            } else {
+                // 只传声音：不建虚拟屏、不编码，MediaProjection 只给 AudioPlaybackCapture 用。
+                capW = 0
+                capH = 0
+                usingH264 = false
+                Log.i(TAG, "画面交给电脑端 scrcpy：手机端跳过画面采集（只传内录音频）")
             }
 
             acquireKeepAwake()             // 退后台/灭屏防卡顿：CPU + Wi-Fi 双锁
             startRotationWatch()           // 横竖屏切换时自动重建虚拟屏
 
             startUploaders()
-            startEncoder()                 // 优化 #4：编码独立线程（采集不再被编码阻塞）
+            if (CAPTURE_VIDEO) {
+                startEncoder()             // 优化 #4：编码独立线程（采集不再被编码阻塞）
+            }
             startAudioCapture(mp)          // 内部录音：复用同一个 MediaProjection，无需二次授权
             sendResult("投屏中 · ${capW}x$capH（采集/发送已解耦）")
 
