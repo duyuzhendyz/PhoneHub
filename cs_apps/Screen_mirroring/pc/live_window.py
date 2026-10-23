@@ -1134,7 +1134,10 @@ class LiveWindow(QWidget):
         # scrcpy 本身就把物理键盘映射进手机，但前提是 **scrcpy 窗口拿到焦点**。
         # 竖条是独立窗口，点它一下焦点就跑竖条上来了，打字全被吞掉。
         # 所以给一个按钮：点它 → 把 scrcpy 窗口提到前台并还原（若被最小化）→ 直接开打。
-        self.kbd_btn = _Button("⌨ 键盘输入", self.focus_scrcpy)
+        # 键盘模式切换（2026-10-23）：
+        #   sdk      → 电脑键盘直接打到手机（但会顶掉手机软键盘与键盘切换器）
+        #   disabled → 不碰键盘，手机自己的输入法/切换器正常工作
+        self.kbd_btn = _Button("⌨ 键盘:电脑", self.toggle_kbd_mode)
         self.kbd_btn.setObjectName("liveFlat")
         self.pin_stick_btn = _Button("📌 置顶", self.toggle_pin_stick)
         row2.addWidget(self.pin_stick_btn, 0)
@@ -1358,6 +1361,15 @@ class LiveWindow(QWidget):
             #   给码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
             "--max-fps=60",
             "-b", "8M",
+            # ★ 2026-10-23（用户反馈"手机系统键盘切换器里的键盘切换也没了"）：
+            #   根因不是输入法渲染位置，而是 --keyboard=sdk 让 Android 认为**外接了物理键盘**，
+            #   于是它把软键盘（以及键盘切换器里的那条）收起来了。
+            #   ⚠️ 本想用 --display-ime-policy=local 解决，但实测直接报
+            #      "ERROR: --display-ime-policy is only supported on a secondary display"
+            #      然后退出码 1（本机 Android 10 + 主屏）。所以改用键盘模式开关：
+            #      sdk      = 电脑键盘直接打进手机（英文/数字/快捷键）
+            #      disabled = 完全不碰键盘，手机的软键盘与切换器照常工作（打中文用这个）
+            "--keyboard=" + str(getattr(self, "_kbd_mode", "sdk")),
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
@@ -1396,6 +1408,89 @@ class LiveWindow(QWidget):
     #: 竖条里按钮的边长（正方形）
     STICK_BTN = 60
 
+    def _show_fallback_if_no_scrcpy(self):
+        """8 秒还没等到 scrcpy 窗口 → 把普通窗口显示出来，别让用户干瞪眼。"""
+        if not getattr(self, "_hide_until_scrcpy", False):
+            return
+        self._hide_until_scrcpy = False
+        try:
+            self.show()
+            self.toast_msg.emit("scrcpy 没起来（看 ~/PhoneHub/data/live_window.log）", 6.0)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _force_foreground(hwnd):
+        """把任意窗口强行提到前台。
+
+        ⚠️ Windows 有前台锁（SetForegroundWindow 对非前台进程常常静默失败），
+        所以先模拟一次 ALT 键（系统认为"用户有输入意图"就放行），再 SetForegroundWindow；
+        还不行就用 AttachThreadInput 把本线程挂到目标线程上再抢。
+        """
+        import ctypes
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        SW_RESTORE = 9
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, SW_RESTORE)
+        try:
+            u.keybd_event(0x12, 0, 0, 0)      # ALT down
+            u.keybd_event(0x12, 0, 2, 0)      # ALT up
+        except Exception:
+            pass
+        u.SetForegroundWindow(hwnd)
+        u.SetFocus(hwnd)
+        if int(u.GetForegroundWindow()) == int(hwnd):
+            return True
+        # 兜底：AttachThreadInput
+        try:
+            fg = u.GetForegroundWindow()
+            tid_cur = k.GetCurrentThreadId()
+            tid_fg = u.GetWindowThreadProcessId(fg, None)
+            if tid_fg and tid_fg != tid_cur:
+                u.AttachThreadInput(tid_cur, tid_fg, True)
+                u.SetForegroundWindow(hwnd)
+                u.SetFocus(hwnd)
+                u.AttachThreadInput(tid_cur, tid_fg, False)
+        except Exception:
+            pass
+        return int(u.GetForegroundWindow()) == int(hwnd)
+
+    #: 电脑键盘是否直接打进手机（见 _start_scrcpy 里的 --keyboard= 说明）
+    _kbd_mode = "sdk"
+
+    def toggle_kbd_mode(self):
+        """在「电脑键盘打进手机」和「用手机自己的输入法」之间切换，并重启 scrcpy 生效。
+
+        为什么必须重启：--keyboard 是启动参数，scrcpy 不支持运行中切换。
+        """
+        self._kbd_mode = "disabled" if self._kbd_mode == "sdk" else "sdk"
+        try:
+            self.kbd_btn.setText("⌨ 键盘:" + ("电脑" if self._kbd_mode == "sdk" else "手机"))
+        except Exception:
+            pass
+        self._restart_scrcpy()
+        try:
+            self.toast_msg.emit(
+                "键盘切换为：电脑键盘直接输入（手机软键盘会被顶掉）"
+                if self._kbd_mode == "sdk" else
+                "键盘切换为：手机自己的输入法（软键盘/切换器恢复）", 4.0)
+        except Exception:
+            pass
+
+    def _restart_scrcpy(self):
+        """杀掉当前 scrcpy 并用新参数重开（不改本窗口状态）。"""
+        proc = getattr(self, "_scrcpy_proc", None)
+        self._scrcpy_proc = None
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        self._scrcpy_docked = False
+        QTimer.singleShot(500, self._start_scrcpy)
+
     def focus_scrcpy(self):
         """把键盘焦点交给 scrcpy 窗口（键盘/中文输入法就能直接打进手机）。
 
@@ -1415,12 +1510,10 @@ class LiveWindow(QWidget):
             if not hwnd:
                 self.toast_msg.emit("找不到 scrcpy 窗口", 3.0)
                 return
-            SW_RESTORE = 9
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, SW_RESTORE)
-            user32.SetForegroundWindow(hwnd)
-            user32.SetFocus(hwnd)
-            self.toast_msg.emit("键盘已切换到手机，直接打字即可", 3.0)
+            ok = self._force_foreground(hwnd)
+            self.toast_msg.emit(
+                "键盘已切换到手机，直接打字即可" if ok
+                else "切前台被系统拦住了，手动点一下 scrcpy 窗口再打字", 4.0)
         except Exception as e:
             self.toast_msg.emit("切换键盘焦点失败: %s" % e, 3.0)
 
@@ -1582,8 +1675,16 @@ class LiveWindow(QWidget):
                 try:
                     self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool
                                         | Qt.WindowStaysOnTopHint)
-                    self.show()
                     self._stick_flags_on = True
+                except Exception:
+                    pass
+                # scrcpy 窗口已经存在 → 现在才允许露面（之前一直是隐藏待命状态）。
+                try:
+                    self._hide_until_scrcpy = False
+                    # 刚出现时给 3 秒"宽限期"：无论前台是谁都先显示出来，
+                    # 否则 scrcpy 万一没拿到前台，竖条会一直藏着，用户以为没反应。
+                    self._dock_grace_until = time.monotonic() + 3.0
+                    self.show()
                 except Exception:
                     pass
             # ★ 2026-10-22 用户改主意：贴**左侧**（底部不好弄）。
@@ -1624,7 +1725,7 @@ class LiveWindow(QWidget):
             fg_is_scrcpy = bool(fg) and (
                 fg == int(hwnd) or bool(user32.IsChild(int(hwnd), fg))
                 or bool(user32.GetAncestor(fg, 2) == int(hwnd)))   # GA_ROOT=2
-            if pinned:
+            if pinned or time.monotonic() < getattr(self, "_dock_grace_until", 0.0):
                 want = True
             else:
                 want = fg_is_scrcpy or fg_is_ours
@@ -2208,10 +2309,16 @@ class LiveWindow(QWidget):
             ctypes.windll.winmm.timeBeginPeriod(1)
         except Exception:
             pass
-        self.show()
-        # ★ 2026-10-22：窗口一出来就自动进「投屏B（scrcpy）」。
-        #   自研投屏已被 scrcpy 取代，这里不再等 5423 推流。
-        QTimer.singleShot(250, self._start_scrcpy)
+        # ★ 2026-10-23（用户要求）：**不要在 scrcpy 出现之前先把旧投屏窗口弹出来**。
+        #   以前的顺序是 show() → 250ms 后起 scrcpy → 再压成竖条，
+        #   所以用户先看到一个带画面/状态栏的普通窗口闪一下，才变成竖条。
+        #   现在：窗口先不显示，直接起 scrcpy；等 scrcpy 窗口真的出现了，
+        #   由 _dock_to_scrcpy 把它压成竖条后再显示。
+        self._hide_until_scrcpy = True
+        QTimer.singleShot(150, self._start_scrcpy)
+        # 兜底：8 秒都没等到 scrcpy 窗口就把普通窗口显示出来并说明原因，
+        # 免得用户面对"什么都没出现"。
+        QTimer.singleShot(8000, self._show_fallback_if_no_scrcpy)
         QApplication.instance().exec_()
 
     def tick(self):
