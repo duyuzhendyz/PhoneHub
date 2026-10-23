@@ -416,7 +416,11 @@ def _open_live_window(force=False):
             # 2026-10-23：子进程的 stderr 以前是直接丢掉的（pythonw 没有控制台），
             # 窗口一崩就完全没线索。现在落盘到 ~/PhoneHub/data/live_window.log。
             try:
-                _logdir = os.path.join(os.path.expanduser("~"), "PhoneHub", "data")
+                # ⚠️ 2026-10-23：并进**原有**的 ~/PhoneHub/live_window.log。
+                #   那个文件从 2026-10-22 起就由 live_window._log() 在写（带分阶段打点
+                #   「进程优先级 / 开始初始化 Qt / QApplication 就绪 / 窗口对象已创建」），
+                #   我再另开 data/live_window.log 会把同一个故障拆成两半，查起来更费劲。
+                _logdir = os.path.join(os.path.expanduser("~"), "PhoneHub")
                 os.makedirs(_logdir, exist_ok=True)
                 _lf = open(os.path.join(_logdir, "live_window.log"), "a",
                            encoding="utf-8", errors="replace")

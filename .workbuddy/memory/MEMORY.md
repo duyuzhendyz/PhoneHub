@@ -22,8 +22,11 @@
 
 **已同步清单（改任一项两边都要动）**：`live_window.py`（音频降采样 Hamming / 缩放 draft+BOX / 线程 HIGHEST+win_priority / 渲染耗时统计 / 键盘转发 / **Tk 版非 Qt**）；`connection_manager.py`（adb 超时+封面曲库）；`media_library.py`；`win_priority.py`；`main.py`（优先级 + `setQuitOnLastWindowClosed(False)`）；`file_manager.py`（异步化+真进度条）；`notifications.py`（缩略图）；`mirror_server.py`（孤儿窗口清理）。**不搬**：`ui/` 主题层、`control_panel.py`。
 
-### 🔴 投屏窗口用 **Tk 版**（2026-10-07 用户明确要求）
-`live_window.py` 曾迁 Qt（`61d0fda`），用户不要；两版都用 Tk 版（继承 10-04 备份 + 后续修复）。
+### 🔴 投屏窗口用 **Tk 版**（2026-10-07）→ ⚠️ 已过期，现在是 **PyQt5**
+原记录：`live_window.py` 曾迁 Qt（`61d0fda`），用户不要；两版都用 Tk 版。
+**2026-10-22 起实际是 PyQt5**（`live_window.py` 里是 `from PyQt5...`，tkinter/ImageTk 已彻底移除，
+仓库自带 `desktop/_smoke_live_kb.py` 里还有「Tkinter / ImageTk 已彻底移除」的断言）。
+改这个文件前先确认版本，别再按 tkinter 写。
 
 ### 🔴⚠️ 模块级常量不能插进 class 方法中间（后果隐蔽）
 会把类体截断，后面的 `_reader/_downsample/_push/_callback` 变成**模块级函数**，`mon._push` 报 `AttributeError`，音频降采样**静默失效**。自查别靠肉眼：`ast.parse` 打印 `ClassDef.body` 方法名，或 `hasattr(AudioMonitor,'_push')`。常量/函数必须放 **class 语句之前**。
@@ -50,6 +53,11 @@
 - **UI 改动做完就交，别反复跑渲染验证**（2026-10-06 用户：「我自己测吧」）。
 - **拿到现象再动手，别靠猜**：闪退先取堆栈（`adb logcat -d -b crash` / `dumpsys dropbox --print`）；**抓不到证据就直说**，别拿推测连改几版。
 - **做组件先 grep 同类页面照抄**。
+- 🔴 **改任何已有功能前，先把它的现有实现找出来照着改**（2026-10-23 血的教训）：
+  `git log -S "<关键字>" -- <文件>` + `grep -n "<关键字>"`。
+  当天我从零造了一套 scrcpy `--keyboard` 方案，而工程里 **2026-10-05 就有**完整的
+  实体键盘转发（`keyPressEvent` → `_main_cmd("key")` → 手机 `performKeyInput`），
+  被用户骂「你要不好好看看之前的代码」。**先读再写，别另起炉灶。**
 
 ## 二、Git / 工作区
 - 远端 `github.com/duyuzhendyz/PhoneHub.git` master，**私有**。推送 `git -c credential.helper= -c credential.helper=manager push origin master`，**成功看 `git ls-remote`**。凭据在 Windows 凭据管理器。
@@ -61,6 +69,11 @@
 
 ## 三、构建 / 运行环境
 - **gradle 必须从 `F:\PhoneHub` 跑**（`C:` 是 junction，报 `assembleDebug not found`）。Kotlin daemon 被杀加 `-Pkotlin.compiler.execution.strategy=in-process`。编译失败别连着 install。
+- 🔴 **受限沙箱只允许写工作区**（2026-10-23 再次踩到）：用户桌面端的子进程写
+  `%USERPROFILE%\PhoneHub\data` 会 `PermissionError [WinError 5]`（该目录 ACL 只有
+  `CodexSandboxUsers:ReadAndExecute`），`tempfile.gettempdir()` 甚至找不到可用临时目录。
+  → 缓存/临时/资产一律落**工程内**（`desktop/.cache/...`），子进程启动时显式钉
+  `TEMP/TMP/TMPDIR`。**别用「我自己的 shell 是 Administrator」去验证用户的进程。**
 - 🔴 **构建必须「前台」跑，不能后台**（2026-10-10 实测）：后台任务在 **~2 分钟被硬杀**（连纯 `Start-Sleep` 循环都死在 2 分整），表现是日志停住、无 FAILURE、收尾语句没执行。前台有 10 分钟窗口。
 - 🔴 **PowerShell 会把「带点号的裸参数」按第一个点拆开**：`-Pfoo.bar=baz` → `-Pfoo` + `.bar=baz`。**带点的参数一律加双引号**。
 - 能跑通的完整命令（前台、`F:\PhoneHub` 下）：
