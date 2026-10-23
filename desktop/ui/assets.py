@@ -9,7 +9,36 @@ import tempfile
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap
 
-_DIR = os.path.join(tempfile.gettempdir(), 'phonehub_ui_assets')
+def _assets_dir():
+    """资产目录：优先 %TEMP%，拿不到就退到 ~/PhoneHub/data/ui_assets。
+
+    ⚠️ 2026-10-23 实测踩坑：`tempfile.gettempdir()` 在**没有任何可用临时目录**的
+    环境里会直接抛 FileNotFoundError（候选里连 %TEMP% 都不可用时）。这会让
+    `import ui.assets` 失败 → palette.apply() 炸 → 「手机屏幕」子进程一起启动就退出
+    （退出码 1），表现就是「窗口一直打不开」。所以这里必须兜底，不能让主题层
+    因为一个临时目录把整个窗口拖死。
+    """
+    cands = []
+    try:
+        cands.append(os.path.join(tempfile.gettempdir(), 'phonehub_ui_assets'))
+    except Exception:
+        pass
+    cands.append(os.path.join(os.path.expanduser('~'), 'PhoneHub', 'data', 'ui_assets'))
+    for d in cands:
+        try:
+            os.makedirs(d, exist_ok=True)
+            # 真正验证可写：只在目录存在是不够的
+            probe = os.path.join(d, '.w')
+            with open(probe, 'w') as f:
+                f.write('1')
+            os.remove(probe)
+            return d
+        except Exception:
+            continue
+    return cands[-1]
+
+
+_DIR = _assets_dir()
 _cache = {}
 
 

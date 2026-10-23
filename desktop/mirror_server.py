@@ -384,6 +384,18 @@ def _open_live_window(force=False):
         env = os.environ.copy()
         env["PHONEHUB_MIRROR_TOKEN"] = get_secret_token()
         env["PHONEHUB_MIRROR_PORT"] = str(PORT)
+        # ★ 2026-10-23：子进程曾经因为「没有任何可用临时目录」
+        #   （tempfile.gettempdir() 抛 FileNotFoundError）在启动 1 秒内就 exit code 1，
+        #   表现就是「手机屏幕窗口一直打不开」。这里给子进程钉一个**确定存在且可写**的
+        #   TEMP，父进程那条链上无论怎么变都影响不到它。
+        try:
+            _t = os.path.join(os.path.expanduser("~"), "PhoneHub", "data", "tmp")
+            os.makedirs(_t, exist_ok=True)
+            env["TEMP"] = _t
+            env["TMP"] = _t
+            env["TMPDIR"] = _t
+        except Exception:
+            pass
 
         try:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
