@@ -182,3 +182,7 @@ _vh/
 
 # 运行时缓存（沙箱内唯一可写的落点）
 .cache/
+
+# 随工程走的外置工具（scrcpy，约 11 MB：scrcpy.exe + scrcpy-server + SDL2/av*.dll）
+# 2026-10-23 内嵌到 desktop/scrcpy/，与 adb/ffmpeg/python 同一约定（二进制不入库）。
+desktop/scrcpy/

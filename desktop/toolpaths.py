@@ -75,6 +75,17 @@ FFPROBE = _first_existing([
 ], name_on_path="ffprobe")
 
 
+# ── SCRCPY ─────────────────────────────────────────────────────────────
+# 工程内主位置：desktop/scrcpy/scrcpy.exe（2026-10-23 内嵌，连同 SDL2/avcodec/scrcpy-server）
+# 兜底：老的外置目录（本机原来装在 Program Files），最后才走 PATH。
+# ⚠️ scrcpy 必须整目录一起用：它要和同目录的 scrcpy-server（推给手机的 jar）、
+#    SDL2.dll、av*.dll 在一起，单独拷 exe 是跑不起来的。
+SCRCPY = _first_existing([
+    os.path.join(_HERE, "scrcpy", "scrcpy.exe"),
+    r"F:\Program Files\scrcpy-win64-v3.3.3\scrcpy.exe",
+    r"F:\Program Files\scrcpy\scrcpy.exe",
+], name_on_path="scrcpy")
+
 # ── Python 解释器 ──────────────────────────────────────────────────────
 # 优先用**工程内自带的**那份（desktop/python/python.exe）—— 这样"电脑上没装
 # Python 也能跑"，不再依赖系统环境变量。
