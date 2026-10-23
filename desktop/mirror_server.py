@@ -389,7 +389,8 @@ def _open_live_window(force=False):
         #   表现就是「手机屏幕窗口一直打不开」。这里给子进程钉一个**确定存在且可写**的
         #   TEMP，父进程那条链上无论怎么变都影响不到它。
         try:
-            _t = os.path.join(os.path.expanduser("~"), "PhoneHub", "data", "tmp")
+            # ⚠️ 必须放**工程内**：受限沙箱下用户目录不可写（WinError 5）。
+            _t = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "tmp")
             os.makedirs(_t, exist_ok=True)
             env["TEMP"] = _t
             env["TMP"] = _t

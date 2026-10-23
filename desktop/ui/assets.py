@@ -9,7 +9,7 @@ import tempfile
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap
 
-def _assets_dir():
+def _assets_dir():  # _assets_dir_fixed
     """资产目录：优先 %TEMP%，拿不到就退到 ~/PhoneHub/data/ui_assets。
 
     ⚠️ 2026-10-23 实测踩坑：`tempfile.gettempdir()` 在**没有任何可用临时目录**的
@@ -18,7 +18,11 @@ def _assets_dir():
     （退出码 1），表现就是「窗口一直打不开」。所以这里必须兜底，不能让主题层
     因为一个临时目录把整个窗口拖死。
     """
-    cands = []
+    # ⚠️ 2026-10-23 实测：在受限沙箱里启动的桌面端，**用户目录不可写**
+    #   （%USERPROFILE%\PhoneHub\data 的 ACL 里只有 CodexSandboxUsers:ReadAndExecute），
+    #   makedirs 直接 WinError 5。而工程目录是可写的，所以**工程内优先**。
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # desktop/
+    cands = [os.path.join(here, '.cache', 'ui_assets')]
     try:
         cands.append(os.path.join(tempfile.gettempdir(), 'phonehub_ui_assets'))
     except Exception:

@@ -179,3 +179,6 @@ _vh/
 .gnative/
 .localappdata/
 .tmp/
+
+# 运行时缓存（沙箱内唯一可写的落点）
+.cache/
