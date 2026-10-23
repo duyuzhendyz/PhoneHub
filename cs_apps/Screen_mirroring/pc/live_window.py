@@ -1130,6 +1130,12 @@ class LiveWindow(QWidget):
         self.scrcpy_btn = _Button("投屏B · scrcpy H.265", self.toggle_scrcpy)
         row2.addWidget(self.scrcpy_btn, 0)
         # 贴条模式的「置顶」按钮（2026-10-22：贴左侧后，全屏时靠它保持可见）
+        # ⌨ 键盘输入（2026-10-23 用户要求）：
+        # scrcpy 本身就把物理键盘映射进手机，但前提是 **scrcpy 窗口拿到焦点**。
+        # 竖条是独立窗口，点它一下焦点就跑竖条上来了，打字全被吞掉。
+        # 所以给一个按钮：点它 → 把 scrcpy 窗口提到前台并还原（若被最小化）→ 直接开打。
+        self.kbd_btn = _Button("⌨ 键盘输入", self.focus_scrcpy)
+        self.kbd_btn.setObjectName("liveFlat")
         self.pin_stick_btn = _Button("📌 置顶", self.toggle_pin_stick)
         row2.addWidget(self.pin_stick_btn, 0)
         root.addWidget(bottom, 0)
@@ -1390,6 +1396,34 @@ class LiveWindow(QWidget):
     #: 竖条里按钮的边长（正方形）
     STICK_BTN = 60
 
+    def focus_scrcpy(self):
+        """把键盘焦点交给 scrcpy 窗口（键盘/中文输入法就能直接打进手机）。
+
+        为什么要这个按钮：竖条是独立窗口，点它会把焦点抢过来，之后打字全落在竖条上，
+        手机完全收不到。scrcpy 本身支持物理键盘映射 + Android 输入法，只要窗口有焦点就行。
+        """
+        proc = getattr(self, "_scrcpy_proc", None)
+        if proc is None or proc.poll() is not None:
+            self.toast_msg.emit("投屏B 没在跑，先点「投屏B」", 3.0)
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.restype = wintypes.HWND
+            hwnd = user32.FindWindowW(None, self.SCRCPY_TITLE)
+            if not hwnd:
+                self.toast_msg.emit("找不到 scrcpy 窗口", 3.0)
+                return
+            SW_RESTORE = 9
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetFocus(hwnd)
+            self.toast_msg.emit("键盘已切换到手机，直接打字即可", 3.0)
+        except Exception as e:
+            self.toast_msg.emit("切换键盘焦点失败: %s" % e, 3.0)
+
     def toggle_pin_stick(self):
         """贴条「置顶」开关：置顶后 scrcpy 全屏时也一直显示。"""
         self._pin_on = not getattr(self, "_pin_on", False)
@@ -1428,7 +1462,8 @@ class LiveWindow(QWidget):
         #   · 按钮全部做成正方形，文字允许换行（多行显示）
         col.setSpacing(8)
         btns = [getattr(self, n, None) for n in
-                ("audio_btn", "rec_btn", "ctrl_btn", "swipe_btn", "pin_stick_btn")]
+                ("audio_btn", "rec_btn", "kbd_btn", "ctrl_btn", "swipe_btn",
+                 "pin_stick_btn")]
         for b in btns:
             if b is None:
                 continue
@@ -1575,11 +1610,24 @@ class LiveWindow(QWidget):
                     self.setVisible(False)
                 return
             pinned = bool(getattr(self, "_pin_on", False))
-            # 不再用 isActiveWindow()：以前点一下 scrcpy 竖条就消失，很别扭。
-            # 现在只要 scrcpy 露着就显示；只有全屏且没置顶时才让开（否则挡住画面）。
-            want = (not fullscreen) or pinned
-            if self.isVisible() != want:
-                self.setVisible(want)
+            # ★ 2026-10-23（用户要求）：竖条要**跟着 scrcpy 的遮挡状态切换**，
+            #   不能一直挂在那儿挡着别的窗口。
+            #   规则：竖条自己处于前台，或者 scrcpy 是前台窗口时 → 显示；
+            #         别的程序被切到前台（scrcpy 被遮挡/最小化）→ 收起；
+            #         「📌 置顶」打开时 → 无视上面规则，一直显示。
+            try:
+                fg = int(user32.GetForegroundWindow())
+            except Exception:
+                fg = 0
+            ours = int(self.winId())
+            fg_is_ours = (fg == ours)
+            fg_is_scrcpy = bool(fg) and (
+                fg == int(hwnd) or bool(user32.IsChild(int(hwnd), fg))
+                or bool(user32.GetAncestor(fg, 2) == int(hwnd)))   # GA_ROOT=2
+            if pinned:
+                want = True
+            else:
+                want = fg_is_scrcpy or fg_is_ours
 
             # ★ 改成窄长条（用户要求「变成一个长条」）
             W_STICK = self.STICK_W
@@ -1590,11 +1638,18 @@ class LiveWindow(QWidget):
             # ⚠️ 必须用原生 SetWindowPos 对齐：Qt 的 setGeometry 会按窗口边框做换算，
             #    和 GetWindowRect 拿到的外层矩形差一个标题栏高度 → 怎么调都"没对齐"。
             #    这里直接对我们的 HWND 设**外层矩形**，和 scrcpy 逐像素对齐。
-            SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0004, 0x0010, 0x0040
+            SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+            SWP_SHOWWINDOW, SWP_HIDEWINDOW = 0x0040, 0x0080
+            # ⚠️ SWP_SHOWWINDOW 会**强制**显示窗口 —— 我们刚 setVisible(False) 收起来的
+            #    竖条会被它每 5ms 又拉回来，等于"跟着遮挡切换"完全失效。
+            #    所以显隐先交给 Qt，再由这里按 want 选 SHOW / HIDE。
+            if self.isVisible() != want:
+                self.setVisible(want)
             user32.SetWindowPos(
                 int(self.winId()), None,
                 int(stick_x), int(rect.top), int(W_STICK), int(stick_h),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                SWP_NOZORDER | SWP_NOACTIVATE |
+                (SWP_SHOWWINDOW if want else SWP_HIDEWINDOW))
         except Exception:
             pass
 
