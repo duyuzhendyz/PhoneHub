@@ -433,6 +433,24 @@ def _note_client(ip=None, explicit_start=False):
         new_session = False             # 同一会话内 / 停止后的尾巴包 → 绝不开窗
 
     if not new_session:
+        # ★ 2026-10-23 用户实测：「手机都点开始投屏了，电脑端窗口依然不弹」。
+        # 真因：手机在**持续发帧**，_note_last_ts 每 30ms 被刷新 → idle 永远为假；
+        # 而 _session_stopped 又是 False（上一次窗口是被手动关掉/进程退出的，没走 /stop），
+        # 于是每次都被判成"同一会话"直接 return，窗口永远不弹。
+        # 兜底：只要**没有活着的窗口进程**、且手机没说过"停止"，就补开一次。
+        # _session_stopped 必须保留 —— 否则点了「停止投屏」之后飞来的尾巴包
+        # 又会把窗口拉起来（这个 bug 以前报过）。
+        # ⚠️ 每帧都会走到这里，必须限流：窗口要是自己起不来（比如 live_window.py 崩了），
+        #    不能每 30ms 就 spawn 一次，否则进程风暴。用函数属性记时刻，5 秒最多试一次。
+        if not _session_stopped:
+            try:
+                _now2 = time.monotonic()
+                if (_now2 - getattr(_note_client, "_last_try", 0.0)) > 5.0 and (
+                        _live_window_proc is None or _live_window_proc.poll() is not None):
+                    _note_client._last_try = _now2
+                    _open_live_window()
+            except Exception:
+                pass
         return
     _session_stopped = False
     _auto_opened_session = False        # 新会话：允许再自动弹一次
