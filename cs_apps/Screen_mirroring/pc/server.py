@@ -2036,7 +2036,9 @@ def upload_frame():
     # 手机端已改成「仅音频」模式，正常不会再有画面帧上来；这一层是给
     # 老版本 App / 手滑改回音视频模式兜底的 —— 别让服务端白跑 ffmpeg 解码。
     if SCRCPY_ONLY:
-        _note_client(ip)
+        # ⚠️ 这里**不能**用 ip 变量：ip = request.remote_addr 是本函数后面才赋值的，
+        #    在它之前引用会变成 UnboundLocalError（2026-10-23 实测，被真实运行时抓到）。
+        _note_client(request.remote_addr)
         return ("", 204)
 
     _ensure_threads()
