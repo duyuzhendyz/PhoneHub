@@ -1426,6 +1426,27 @@ def _scrcpy_record_start():
     if _scr_rec_proc is not None:
         return None
     import subprocess as _sp
+    # ⚠️ 2026-10-23 实测：scrcpy 窗口**最小化**时是 0x0，gdigrab 会
+    #    "Found window ..., capturing 0x0x32" → Invalid properties → 录出 0 字节文件。
+    #    所以先问一下窗口尺寸，太小就直接报错，别生成垃圾文件。
+    try:
+        import ctypes
+        from ctypes import wintypes
+        _u = ctypes.windll.user32
+        _u.FindWindowW.restype = wintypes.HWND
+        _h = _u.FindWindowW(None, SCRCPY_WINDOW_TITLE)
+        if _h:
+            _r = wintypes.RECT()
+            _u.GetClientRect(_h, ctypes.byref(_r))
+            if (_r.right - _r.left) < 16 or (_r.bottom - _r.top) < 16:
+                print("[录制] scrcpy 窗口被最小化（尺寸 %dx%d），请先还原窗口再录"
+                      % (_r.right - _r.left, _r.bottom - _r.top))
+                return None
+        else:
+            print("[录制] 没找到 scrcpy 窗口（标题 %s），先启动投屏B" % SCRCPY_WINDOW_TITLE)
+            return None
+    except Exception:
+        pass
     try:
         os.makedirs(OUTPUT_DIR, exist_ok=True)
     except Exception:
@@ -1438,7 +1459,7 @@ def _scrcpy_record_start():
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
            "-pix_fmt", "yuv420p", path]
     try:
-        _scr_rec_proc = _sp.Popen(cmd,
+        _scr_rec_proc = _sp.Popen(cmd, stdin=_sp.PIPE,
                                   stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
                                   creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
     except Exception as e:
@@ -1459,15 +1480,25 @@ def _scrcpy_record_stop():
         return None, 0.0
     _scr_rec_proc = None
     dur = round(time.monotonic() - _scr_rec_start_ts, 1) if _scr_rec_start_ts else 0.0
-    # 先发 q 让它把 moov 写完再退，直接 kill 会得到「无法播放的 mp4」
+    # 先往 stdin 发 q 让它把 moov 写完再退 —— 直接 terminate/kill 是
+    # TerminateProcess，ffmpeg 来不及写 trailer，得到的就是「无法播放的 mp4」。
     try:
-        proc.terminate()
-        proc.wait(timeout=10)
+        if getattr(proc, "stdin", None) is not None:
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=15)
     except Exception:
         try:
-            proc.kill()
+            proc.terminate()
+            proc.wait(timeout=5)
         except Exception:
-            pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
     path = _scr_rec_path
     _scr_rec_path = None
     fn = os.path.basename(path) if path else None

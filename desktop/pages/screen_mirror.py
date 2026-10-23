@@ -246,11 +246,16 @@ class ScreenMirrorPage(QWidget):
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(6)
         _acts = [
-            ("锁屏", "lock"), ("返回", "back"), ("主屏", "home"), ("最近任务", "recents"),
-            ("通知栏", "open_notifications_panel"), ("控制中心", "control_center"),
-            ("手机截图", "__screenshot__"), ("唤起", "wake"),
+            ("btn_lock", "锁屏", "lock"),
+            ("btn_back", "返回", "back"),
+            ("btn_home", "主屏", "home"),
+            ("btn_recents", "最近任务", "recents"),
+            ("btn_notif_panel", "通知栏", "open_notifications_panel"),
+            ("btn_control_center", "控制中心", "control_center"),
+            ("btn_phone_screenshot", "手机截图", "__screenshot__"),
+            ("btn_wake", "唤起", "wake"),
         ]
-        for _i, (_txt, _cmd) in enumerate(_acts):
+        for _i, (_attr, _txt, _cmd) in enumerate(_acts):
             _b = _flat(PushButton(_txt))
             _b.setFixedHeight(34)
             _b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -258,13 +263,11 @@ class ScreenMirrorPage(QWidget):
                 _b.clicked.connect(self._phone_screenshot)
             else:
                 _b.clicked.connect(lambda _=False, c=_cmd: self.manager.send_command(c))
-            _kw = {"btn_lock": "lock", "btn_back": "back", "btn_home": "home",
-                   "btn_recents": "recents", "btn_notif_panel": "open_notifications_panel",
-                   "btn_control_center": "control_center", "btn_phone_screenshot": "screenshot",
-                   "btn_wake": "wake"}
-            setattr(self, _kw[("btn_" + ["lock", "back", "home", "recents",
-                                         "notif_panel", "control_center",
-                                         "phone_screenshot", "wake"][_i])], _b)
+            # ⚠️ 属性名必须和原来一致（_connect_signals / _update_button_states 都在按
+            #    btn_lock / btn_back ... 取控件）。2026-10-23 第一版这里写成
+            #    setattr(self, _kw[...], b)，把名字和命令值搞反了 →
+            #    页面一构造就 AttributeError: 'ScreenMirrorPage' object has no attribute 'btn_lock'。
+            setattr(self, _attr, _b)
             grid.addWidget(_b, _i // 4, _i % 4)
         control_layout.addLayout(grid)
         layout.addWidget(control_frame)
