@@ -1347,6 +1347,8 @@ class LiveWindow(QWidget):
         try:
             # nowin 已全局给 Popen 打过 CREATE_NO_WINDOW，这里不用额外处理
             self._scrcpy_proc = subprocess.Popen(args)
+            self._scrcpy_start_ts = time.monotonic()   # 用来区分"秒退"和"正常退出"（见 _dock_to_scrcpy）
+            self._scrcpy_fail_notified = False
         except Exception as e:
             self._scrcpy_proc = None
             self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
@@ -1469,6 +1471,26 @@ class LiveWindow(QWidget):
             return
         # ★ 用户要求：关掉 scrcpy 时本窗口也要同时关掉
         if proc.poll() is not None:
+            # ⚠️ 2026-10-23：不能一看到 scrcpy 退出就把窗口收掉。
+            #   scrcpy 起不来（adb 忙 / 设备没连上 / 端口占用）时它会在 1 秒内就退，
+            #   这里若无条件 close，用户看到的就是「窗口一闪就没了，一直打不开」。
+            #   只有**真正跑过一会儿**（>3s，说明画面正常过）的退出才收窗口；
+            #   秒退的只提示原因，窗口留着，用户可以手动再点「投屏B」。
+            _ran = 0.0
+            try:
+                _ran = time.monotonic() - getattr(self, "_scrcpy_start_ts", 0.0)
+            except Exception:
+                pass
+            if _ran < 3.0:
+                if not getattr(self, "_scrcpy_fail_notified", False):
+                    self._scrcpy_fail_notified = True
+                    try:
+                        self.toast_msg.emit(
+                            "scrcpy 启动失败（退出码 %s），窗口保留；查 ~/PhoneHub/data/live_window.log"
+                            % proc.poll(), 6.0)
+                    except Exception:
+                        pass
+                return
             try:
                 self.toast_msg.emit("scrcpy 已退出，关闭控制条", 2.5)
             except Exception:

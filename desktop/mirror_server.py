@@ -347,9 +347,15 @@ def _open_live_window(force=False):
     with _live_open_lock:
         if _live_window_proc is not None and _live_window_proc.poll() is None:
             _auto_opened_session = True
+            print("[实时] 窗口已开着（pid %s），跳过" % getattr(_live_window_proc, "pid", "?"))
             return                      # 窗口已经开着，不要重复弹
         if not LIVE_AUTO_OPEN and not force:
+            print("[实时] 跳过开窗：LIVE_AUTO_OPEN=0 且不是用户手动打开")
             return
+        # 2026-10-23：把"为什么没弹出来"说清楚。以前这里全是静默 return，
+        # 用户只能看到"一直打不开"，日志里一个字都没有。
+        print("[实时] 准备开窗（force=%s，上一个进程 poll=%s）"
+              % (force, None if _live_window_proc is None else _live_window_proc.poll()))
 
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_window.py")
         if not os.path.exists(script):
@@ -381,10 +387,33 @@ def _open_live_window(force=False):
 
         try:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            # 2026-10-23：子进程的 stderr 以前是直接丢掉的（pythonw 没有控制台），
+            # 窗口一崩就完全没线索。现在落盘到 ~/PhoneHub/data/live_window.log。
+            try:
+                _logdir = os.path.join(os.path.expanduser("~"), "PhoneHub", "data")
+                os.makedirs(_logdir, exist_ok=True)
+                _lf = open(os.path.join(_logdir, "live_window.log"), "a",
+                           encoding="utf-8", errors="replace")
+            except Exception:
+                _lf = subprocess.DEVNULL
             _live_window_proc = subprocess.Popen(
-                [exe, script, str(PORT)], creationflags=flags, env=env)
+                [exe, script, str(PORT)], creationflags=flags, env=env,
+                stdout=_lf, stderr=subprocess.STDOUT)
             _auto_opened_session = True
-            print('[实时] 已自动打开"手机屏幕"窗口')
+            print('[实时] 已自动打开"手机屏幕"窗口（pid %s, exe=%s）'
+                  % (getattr(_live_window_proc, "pid", "?"), exe))
+
+            # 起来 1.5 秒后回头看一眼：真崩了就把退出码打出来，别让人干等。
+            def _check(proc=_live_window_proc):
+                try:
+                    time.sleep(1.5)
+                    code = proc.poll()
+                    if code is not None:
+                        print("[实时] 窗口进程已退出（code=%s），详见 ~/PhoneHub/data/live_window.log"
+                              % code)
+                except Exception:
+                    pass
+            threading.Thread(target=_check, daemon=True).start()
         except Exception as e:
             print(f"[实时] 自动打开窗口失败: {e}")
 
