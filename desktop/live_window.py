@@ -1123,10 +1123,10 @@ class LiveWindow(QWidget):
         # scrcpy 本身就把物理键盘映射进手机，但前提是 **scrcpy 窗口拿到焦点**。
         # 竖条是独立窗口，点它一下焦点就跑竖条上来了，打字全被吞掉。
         # 所以给一个按钮：点它 → 把 scrcpy 窗口提到前台并还原（若被最小化）→ 直接开打。
-        # 键盘模式切换（2026-10-23）：
-        #   sdk      → 电脑键盘直接打到手机（但会顶掉手机软键盘与键盘切换器）
-        #   disabled → 不碰键盘，手机自己的输入法/切换器正常工作
-        self.kbd_btn = _Button("⌨ 键盘:电脑", self.toggle_kbd_mode)
+        # ⌨ 键盘：把焦点交给**本窗口**，之后按键走原有的实体键盘转发
+        # （keyPressEvent → _main_cmd("key") → 手机 performKeyInput）。
+        # 注意不是把焦点给 scrcpy —— scrcpy 已经被 --keyboard=disabled 关掉键盘了。
+        self.kbd_btn = _Button("⌨ 键盘", self.focus_keyboard)
         self.kbd_btn.setObjectName("liveFlat")
         self.pin_stick_btn = _Button("📌 置顶", self.toggle_pin_stick)
         row2.addWidget(self.pin_stick_btn, 0)
@@ -1350,15 +1350,14 @@ class LiveWindow(QWidget):
             #   给码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
             "--max-fps=60",
             "-b", "8M",
-            # ★ 2026-10-23（用户反馈"手机系统键盘切换器里的键盘切换也没了"）：
-            #   根因不是输入法渲染位置，而是 --keyboard=sdk 让 Android 认为**外接了物理键盘**，
-            #   于是它把软键盘（以及键盘切换器里的那条）收起来了。
-            #   ⚠️ 本想用 --display-ime-policy=local 解决，但实测直接报
-            #      "ERROR: --display-ime-policy is only supported on a secondary display"
-            #      然后退出码 1（本机 Android 10 + 主屏）。所以改用键盘模式开关：
-            #      sdk      = 电脑键盘直接打进手机（英文/数字/快捷键）
-            #      disabled = 完全不碰键盘，手机的软键盘与切换器照常工作（打中文用这个）
-            "--keyboard=" + str(getattr(self, "_kbd_mode", "sdk")),
+            # ★★ 2026-10-23：键盘**一律交给本程序自己转发**，scrcpy 不接管。
+            #   · --keyboard=sdk 会让 Android 认为接了物理键盘 → 手机软键盘 +
+            #     键盘切换器里的那条一起消失（用户实测反馈）。
+            #   · 本窗口本来就有「实体键盘转发」（见 keyPressEvent + _KB_KEYMAP）：
+            #     按键 → _main_cmd("key") → 58627 → 手机 performKeyInput，
+            #     这条路不会让 Android 以为有物理键盘，软键盘/切换器都正常。
+            #   所以 scrcpy 这边必须 disabled，否则它先把按键吃掉，我们的转发收不到。
+            "--keyboard=disabled",
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
@@ -1448,37 +1447,24 @@ class LiveWindow(QWidget):
     #: 电脑键盘是否直接打进手机（见 _start_scrcpy 里的 --keyboard= 说明）
     _kbd_mode = "sdk"
 
-    def toggle_kbd_mode(self):
-        """在「电脑键盘打进手机」和「用手机自己的输入法」之间切换，并重启 scrcpy 生效。
+    def focus_keyboard(self):
+        """把键盘焦点交给本窗口，之后直接打字即可（走原有 keyPressEvent 转发）。
 
-        为什么必须重启：--keyboard 是启动参数，scrcpy 不支持运行中切换。
+        为什么不是交给 scrcpy：scrcpy 用 --keyboard=disabled 启动，键盘由我们自己转发
+        （_KB_KEYMAP → _main_cmd("key") → 手机 performKeyInput），这样手机的软键盘和
+        键盘切换器都不会被顶掉。
         """
-        self._kbd_mode = "disabled" if self._kbd_mode == "sdk" else "sdk"
         try:
-            self.kbd_btn.setText("⌨ 键盘:" + ("电脑" if self._kbd_mode == "sdk" else "手机"))
-        except Exception:
-            pass
-        self._restart_scrcpy()
-        try:
-            self.toast_msg.emit(
-                "键盘切换为：电脑键盘直接输入（手机软键盘会被顶掉）"
-                if self._kbd_mode == "sdk" else
-                "键盘切换为：手机自己的输入法（软键盘/切换器恢复）", 4.0)
-        except Exception:
-            pass
-
-    def _restart_scrcpy(self):
-        """杀掉当前 scrcpy 并用新参数重开（不改本窗口状态）。"""
-        proc = getattr(self, "_scrcpy_proc", None)
-        self._scrcpy_proc = None
-        if proc is not None:
+            self.raise_()
+            self.activateWindow()
+            self.setFocus(Qt.OtherFocusReason)
+            self._set_kb_enabled(True)
+            self.toast_msg.emit("键盘已就绪：直接打字会转发到手机", 4.0)
+        except Exception as e:
             try:
-                proc.kill()
-                proc.wait(timeout=3)
+                self.toast_msg.emit("切键盘失败: %s" % e, 3.0)
             except Exception:
                 pass
-        self._scrcpy_docked = False
-        QTimer.singleShot(500, self._start_scrcpy)
 
     def focus_scrcpy(self):
         """把键盘焦点交给 scrcpy 窗口（键盘/中文输入法就能直接打进手机）。
@@ -1903,6 +1889,11 @@ class LiveWindow(QWidget):
 
     # ── 实体键盘转发 ──
     def _set_kb_enabled(self, on):
+        try:
+            # QWidget 默认 NoFocus，要点「⌨ 键盘」后能收到 keyPressEvent 必须显式设。
+            self.setFocusPolicy(Qt.StrongFocus)
+        except Exception:
+            pass
         """开关键盘转发。开启时 f/t/Escape 单键快捷键让位给打字（按钮仍可切换）。
 
         ⚠️ Qt 版没有 unbind：快捷键的让位直接写在 keyPressEvent 里 ——
@@ -1922,7 +1913,12 @@ class LiveWindow(QWidget):
             # 键盘转发启用条件（用户要求）：投屏进行中 且 模式为 音视频(0)/仅画面(2)。
             # 仅音频(1)没有画面、通常没有输入场景，不启用。
             # 「焦点在投屏窗口」由 Qt 的 keyPressEvent 天然满足（无全局钩子）。
-            self._set_kb_enabled(session and self._mirror_mode in ("0", "2"))
+            # 2026-10-23：贴条（投屏B）期间也必须开键盘转发 ——
+            # 画面在 scrcpy 那扇窗口里，键盘是我们自己转发的（scrcpy --keyboard=disabled）。
+            kb_on = bool(session and self._mirror_mode in ("0", "2"))
+            if getattr(self, "_scrcpy_docked", False):
+                kb_on = True
+            self._set_kb_enabled(kb_on)
         except Exception:
             pass
 
