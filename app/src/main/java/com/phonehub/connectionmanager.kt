@@ -242,7 +242,14 @@ object ConnectionManager {
 
     // S5: 手机投屏命令（启动/停止）- PC→手机方向
     // ip/port 是电脑端随命令带下来的投屏目标（电脑可能不在默认网段），可为空
-    data class MirrorCommand(val action: String, val ip: String? = null, val port: Int? = null) // "start" or "stop"
+    // mode: 0=音视频 1=仅音频 2=仅画面；audio: 0=标准48k 1=高96k 2=很高192k（PC 端两个下拉下发）
+    data class MirrorCommand(
+        val action: String,
+        val ip: String? = null,
+        val port: Int? = null,
+        val mode: Int? = null,
+        val audio: Int? = null
+    ) // "start" or "stop"
 
     // S8a: 摄像头推送命令（启动/停止）- PC→手机方向
     data class CameraPushCommand(val action: String) // "start" or "stop"
@@ -1415,7 +1422,11 @@ object ConnectionManager {
                 _mirrorCommand.tryEmit(MirrorCommand(
                     "start",
                     data["mirror_ip"]?.jsonPrimitive?.contentOrNull,
-                    data["mirror_port"]?.jsonPrimitive?.intOrNull
+                    data["mirror_port"]?.jsonPrimitive?.intOrNull,
+                    // 2026-10-23：电脑端两个下拉（投屏方式 / 音频质量）随命令下发，
+                    // 手机端收到后先写进 prefs，再按新档位启动投屏。
+                    data["mode"]?.jsonPrimitive?.intOrNull,
+                    data["audio"]?.jsonPrimitive?.intOrNull
                 ))
             }
             "mirror_stop" -> {
@@ -1917,7 +1928,11 @@ object ConnectionManager {
                 _mirrorCommand.tryEmit(MirrorCommand(
                     "start",
                     data["mirror_ip"]?.jsonPrimitive?.contentOrNull,
-                    data["mirror_port"]?.jsonPrimitive?.intOrNull
+                    data["mirror_port"]?.jsonPrimitive?.intOrNull,
+                    // 2026-10-23：电脑端两个下拉（投屏方式 / 音频质量）随命令下发，
+                    // 手机端收到后先写进 prefs，再按新档位启动投屏。
+                    data["mode"]?.jsonPrimitive?.intOrNull,
+                    data["audio"]?.jsonPrimitive?.intOrNull
                 ))
             }
             "mirror_stop" -> {

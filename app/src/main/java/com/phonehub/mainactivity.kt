@@ -537,7 +537,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         } catch (_: Exception) {
             mirrorRunning
         }
-        mirrorUiBtn?.post { mirrorUiBtn?.text = if (running) "断开" else "连接" }
+        mirrorUiBtn?.post { mirrorUiBtn?.text = if (running) "停止投屏" else "开启投屏" }
         LogUtil.scrI("[投屏][UI] $msg")
     }
 
@@ -5226,15 +5226,15 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         // 进页面先按实际状态校准一次文案（投屏可能还在跑，或刚从电脑端发起）
         // 2026-10-23 极简化：本页只剩两个按钮，文案也随之改成「连接 / 断开」
         // （画面由电脑端 scrcpy 提供，手机端只负责把声音传过去）
-        mirrorUiBtn?.text = if (isMirrorRunningActual()) "断开" else "连接"
+        mirrorUiBtn?.text = if (isMirrorRunningActual()) "停止投屏" else "开启投屏"
         mirrorUiBtn?.setOnClickListener {
             // 点了立刻变文案（授权/启停要几秒才有结果，不乐观更新会让人以为没点上）；
             // 随后 setMirrorStatus 会按服务的真实状态再校准一次，失败时自动翻回去。
             if (isMirrorRunningActual()) {
-                mirrorUiBtn?.text = "连接"
+                mirrorUiBtn?.text = "开启投屏"
                 stopMirrorFlow()
             } else {
-                mirrorUiBtn?.text = "断开"
+                mirrorUiBtn?.text = "停止投屏"
                 // 地址传 null → startMirrorFlow 内部按**当前连接方式**自动推导
                 // （WiFi=局域网IP / 隧道=隧道根 / ADB=缓存的局域网IP）。
                 // 原来这里读的是手填的 IP/端口输入框，2026-10-06 按需求删掉了。
@@ -7847,6 +7847,22 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                     "start" -> {
                         // 电脑端请求开始投屏：和手机端点「开始投屏」走同一条路
                         // （没有授权时手机会弹系统授权框，地址由电脑端随命令带下来）
+                        //
+                        // 2026-10-23：电脑端那两个下拉（投屏方式 / 音频质量）随命令下发，
+                        // 这里先写进 prefs 并同步手机上对应的下拉，再按新档位启动。
+                        try {
+                            cmd.mode?.let {
+                                PhoneHubMirrorService.setMirrorMode(this@MainActivity, it)
+                                (findViewById<android.widget.Spinner>(R.id.mirMode))
+                                    ?.setSelection(it.coerceIn(0, 2))
+                            }
+                            cmd.audio?.let {
+                                PhoneHubMirrorService.setAudioLevel(this@MainActivity, it)
+                                (findViewById<android.widget.Spinner>(R.id.mirAudio))
+                                    ?.setSelection(it.coerceIn(0, 2))
+                            }
+                        } catch (_: Exception) {
+                        }
                         if (!mirrorRunning) {
                             if (PhoneHubAccessibilityService.instance == null) {
                                 Toast.makeText(this@MainActivity, "无障碍服务未开启，正在引导开启...", Toast.LENGTH_LONG).show()

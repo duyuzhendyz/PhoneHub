@@ -1,64 +1,55 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 投屏页 —— 2026-10-23 极简化（用户要求：手机端只留「授予权限」和「连接」两个按钮）。
+<!-- 投屏页（2026-10-23 第二次改版，按用户当天 12:51 的要求）
 
-     背景：画面改由电脑端的 scrcpy 负责（效果远好于自研链路），手机端不再需要
-     清晰度/音质/模式/H.264 开关/预览区/全屏那一整套控件，也不需要"电脑 → 手机"方向。
-     手机端现在只做两件事：
-       ① 授予权限 —— 无障碍授权 + MediaProjection 授权（内录音频要用）
-       ② 连接     —— 启动 PhoneHubMirrorService（默认「仅音频」模式，把手机声音传给电脑）
+     本页承载**两个方向**，两段互不影响：
+       ┌ 上半部「手机 → 电脑」：只有 1 个按钮（开启投屏）+ 2 个下拉（投屏方式 / 音频质量）
+       └ 下半部「电脑 → 手机」：查看电脑端画面的全屏区 + 全屏 / 停止电脑投屏
+         ⚠️ 下半部用户明确要求「一律不动」，本次一个字都没改，别顺手删。
 
-     ⚠️ 被隐藏的控件**一个 id 都不能删**：public.xml 的固定 ID 表（PublicXmlTest 会校验）
-        和 mainactivity.kt 的 findViewById/applyDarkTheme 都还在引用它们。
-        删掉 id 会导致 R 表与 Kotlin 不一致（NoSuchFieldError / NPE）。
-        所以统一用 android:visibility="gone" 留在原地，等以后整体清理时一起删。
-     本文件只改"看得见什么"，不改协议、不改 id。 -->
-<LinearLayout android:orientation="vertical" android:background="?android:attr/colorBackground" android:padding="16.0dip" android:layout_width="fill_parent" android:layout_height="fill_parent"
+     背景：手机→电脑的画面改由电脑端跑 scrcpy（走 adb，H.265），手机端只负责内录音频。
+     所以上半部不再需要「清晰度」下拉（分辨率由 scrcpy 的 -m 1080 决定），
+     只留真正有意义的两个：投屏方式、音频质量。
+
+     ⚠️ 隐藏的控件 id 一个都不能删：public.xml 固定 ID 表（PublicXmlTest 校验）
+        和 mainactivity.kt 的 findViewById / applyDarkTheme 都还在引用它们。 -->
+<LinearLayout android:orientation="vertical" android:background="?android:attr/colorBackground" android:padding="12.0dip" android:layout_width="fill_parent" android:layout_height="fill_parent"
   xmlns:android="http://schemas.android.com/apk/res/android"
   xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <TextView android:textSize="18.0sp" android:textStyle="bold" android:textColor="?attr/colorOnSurface" android:id="@id/mirrorTitle" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginBottom="6.0dip" android:text="投屏" />
 
-    <!-- 状态行：只显示"未开始 / 投屏中 · 已传声音"，不是按钮，保留（用户靠它判断连没连上） -->
-    <TextView android:textSize="13.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirStatus" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="12.0dip" android:text="未开始" />
+    <!-- ==================== 手机 → 电脑 ==================== -->
+    <TextView android:textSize="12.0sp" android:textColor="?attr/colorPrimary" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginBottom="4.0dip" android:text="手机 → 电脑" />
 
-    <!-- ============ 唯一主操作：连接 ============ -->
-    <Button android:textSize="16.0sp" style="@style/Widget.PhoneHub.Button.Compact" android:id="@+id/mirBtnStart" android:layout_width="fill_parent" android:layout_height="52.0dip" android:layout_marginBottom="8.0dip" android:text="连接" />
+    <!-- 状态行：会带上"将投屏到哪个地址"（电脑地址自动跟随当前连接方式，不用手填） -->
+    <TextView android:textSize="13.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirStatus" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="6.0dip" android:text="未开始" />
 
-    <!-- ============ 次要操作：授予权限 ============ -->
-    <Button android:textSize="14.0sp" style="@style/Widget.PhoneHub.Button.Text" android:id="@+id/mirBtnAccessibility" android:layout_width="fill_parent" android:layout_height="44.0dip" android:layout_marginBottom="2.0dip" android:text="授予权限" />
-
-    <!-- ==================================================================
-         以下全部隐藏（2026-10-23 极简化）。id 必须保留，理由见文件头。
-         ================================================================== -->
-
-    <!-- 帧率 / 清除授权 / 电脑→手机 方向的预览与操控 -->
-    <TextView android:textSize="11.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirFps" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="" />
-    <Button android:textSize="12.0sp" style="@style/Widget.PhoneHub.Button.Text" android:id="@+id/mirBtnClearCache" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="34.0dip" android:text="清除授权" />
-
-    <FrameLayout android:id="@id/mirrorFrame" android:background="#ff000000" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_weight="1.0">
-        <SurfaceView android:id="@id/mirrorPreview" android:layout_width="fill_parent" android:layout_height="fill_parent" />
-        <TextView android:textSize="14.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:layout_gravity="center" android:id="@id/mirrorStatus" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="未启动" />
-        <Button android:textSize="18.0sp" android:textColor="?attr/colorOnSurface" android:layout_gravity="end|center|top" android:id="@id/btnMirrorFullscreenExit" android:background="#80000000" android:backgroundTint="@null" app:icon="@drawable/ic_ph_close" app:iconTint="?attr/colorOnSurface" app:iconGravity="textStart" app:iconPadding="0dp" android:visibility="gone" android:layout_width="44.0dip" android:layout_height="44.0dip" android:layout_margin="8.0dip" android:text="" />
-        <LinearLayout android:id="@+id/mirrorFullCtrlRow" android:orientation="vertical" android:layout_gravity="end|bottom" android:layout_margin="8.0dip" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content">
-            <Button android:textSize="13.0sp" android:textColor="?attr/colorOnSurface" android:background="#99000000" android:backgroundTint="@null" app:icon="@drawable/ic_ph_kbd" app:iconTint="?attr/colorOnSurface" app:iconPadding="4dp" app:iconGravity="textStart" android:id="@+id/btnMirrorKeyboard" android:layout_width="88.0dip" android:layout_height="40.0dip" android:text="键盘" />
-            <Button android:textSize="13.0sp" android:textColor="?attr/colorOnSurface" android:background="#99000000" android:backgroundTint="@null" android:id="@+id/btnMirrorMouseLeft" android:layout_width="88.0dip" android:layout_height="40.0dip" android:layout_marginTop="5.0dip" android:text="鼠标左键" />
-            <Button android:textSize="13.0sp" android:textColor="?attr/colorOnSurface" android:background="#99000000" android:backgroundTint="@null" android:id="@+id/btnMirrorMouseRight" android:layout_width="88.0dip" android:layout_height="40.0dip" android:layout_marginTop="5.0dip" android:text="鼠标右键" />
-        </LinearLayout>
-    </FrameLayout>
-
-    <LinearLayout android:orientation="horizontal" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="wrap_content">
-        <Button android:textSize="13.0sp" style="@style/Widget.PhoneHub.Button.Compact" android:id="@id/btnFullscreen" android:layout_width="0.0dip" android:layout_height="40.0dip" android:text="全屏" android:layout_weight="1.0" android:layout_marginEnd="4.0dip" />
-        <Button android:textSize="13.0sp" style="@style/Widget.PhoneHub.Button.Text" android:id="@id/btnStopPcStream" android:layout_width="0.0dip" android:layout_height="40.0dip" android:text="停止电脑投屏" android:layout_weight="1.0" android:layout_marginStart="4.0dip" />
+    <!-- 两个下拉：投屏方式（音视频/仅音频/仅画面）+ 音频质量 -->
+    <LinearLayout android:orientation="horizontal" android:gravity="center_vertical" android:background="@drawable/bg_card" android:padding="8.0dip" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="6.0dip">
+        <TextView android:textSize="13.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="投屏方式" />
+        <Spinner android:id="@+id/mirMode" android:backgroundTint="?attr/colorPrimary" android:popupBackground="?attr/colorSurface" android:layout_width="0.0dip" android:layout_height="40.0dip" android:layout_weight="1.0" android:layout_marginStart="4.0dip" />
+        <TextView android:textSize="13.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="6.0dip" android:text="音频质量" />
+        <Spinner android:id="@+id/mirAudio" android:backgroundTint="?attr/colorPrimary" android:popupBackground="?attr/colorSurface" android:layout_width="0.0dip" android:layout_height="40.0dip" android:layout_weight="1.0" android:layout_marginStart="4.0dip" />
     </LinearLayout>
 
-    <!-- 清晰度 / 音质 / 模式 三个下拉：隐藏，值仍可读写（服务端还会上报，不影响投屏） -->
+    <!-- 本段唯一的主操作 -->
+    <Button android:textSize="14.0sp" style="@style/Widget.PhoneHub.Button.Compact" android:id="@+id/mirBtnStart" android:layout_width="fill_parent" android:layout_height="44.0dip" android:layout_marginBottom="8.0dip" android:text="开启投屏" />
+
+    <!-- ============ 以下隐藏（id 保留，理由见文件头） ============ -->
+    <TextView android:textSize="11.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirFps" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="" />
+
+    <!-- 清晰度下拉：分辨率现在由电脑端 scrcpy 的 -m 1080 决定，本页不再暴露 -->
     <LinearLayout android:orientation="horizontal" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="wrap_content">
         <Spinner android:id="@+id/mirQuality" android:backgroundTint="?attr/colorPrimary" android:popupBackground="?attr/colorSurface" android:layout_width="0.0dip" android:layout_height="40.0dip" android:layout_weight="1.0" />
-        <Spinner android:id="@+id/mirAudio" android:backgroundTint="?attr/colorPrimary" android:popupBackground="?attr/colorSurface" android:layout_width="0.0dip" android:layout_height="40.0dip" android:layout_weight="1.0" />
-        <Spinner android:id="@+id/mirMode" android:backgroundTint="?attr/colorPrimary" android:popupBackground="?attr/colorSurface" android:layout_width="0.0dip" android:layout_height="40.0dip" android:layout_weight="1.0" />
     </LinearLayout>
 
-    <!-- H.264 / 省带宽档 开关：隐藏（画面已交给 scrcpy，这两档不再有意义） -->
+    <!-- 两个低频按钮：收进隐藏区（本段只留一个主按钮） -->
+    <LinearLayout android:orientation="horizontal" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="wrap_content">
+        <Button android:textSize="12.0sp" style="@style/Widget.PhoneHub.Button.Text" android:id="@+id/mirBtnAccessibility" android:layout_width="0.0dip" android:layout_height="34.0dip" android:layout_weight="1.0" android:text="无障碍设置" />
+        <Button android:textSize="12.0sp" style="@style/Widget.PhoneHub.Button.Text" android:id="@+id/mirBtnClearCache" android:layout_width="0.0dip" android:layout_height="34.0dip" android:layout_weight="1.0" android:text="清除授权" />
+    </LinearLayout>
+
+    <!-- H.264 / 省带宽档开关：隐藏（画面已交给 scrcpy，这两档不再有意义） -->
     <LinearLayout android:orientation="vertical" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="wrap_content">
         <com.google.android.material.materialswitch.MaterialSwitch
             android:id="@+id/zWMirrorH264"
@@ -74,5 +65,26 @@
             android:text="抗抖动 · 720x1560"
             android:textColor="?attr/colorOnSurface"
             android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- ==================== 电脑 → 手机（用户要求：这块一律不动） ==================== -->
+    <TextView android:textSize="12.0sp" android:textColor="?attr/colorPrimary" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginBottom="4.0dip" android:text="电脑 → 手机" />
+
+    <!-- 画面区：平时 GONE，点「全屏」后 enterMirrorFullscreen 把它撑满整屏当画面容器 -->
+    <FrameLayout android:id="@id/mirrorFrame" android:background="#ff000000" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_marginBottom="8.0dip" android:layout_weight="1.0">
+        <SurfaceView android:id="@id/mirrorPreview" android:layout_width="fill_parent" android:layout_height="fill_parent" />
+        <TextView android:textSize="14.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:layout_gravity="center" android:id="@id/mirrorStatus" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="未启动" />
+        <Button android:textSize="18.0sp" android:textColor="?attr/colorOnSurface" android:layout_gravity="end|center|top" android:id="@id/btnMirrorFullscreenExit" android:background="#80000000" android:backgroundTint="@null" app:icon="@drawable/ic_ph_close" app:iconTint="?attr/colorOnSurface" app:iconGravity="textStart" app:iconPadding="0dp" android:visibility="gone" android:layout_width="44.0dip" android:layout_height="44.0dip" android:layout_margin="8.0dip" android:text="" />
+        <LinearLayout android:id="@+id/mirrorFullCtrlRow" android:orientation="vertical" android:layout_gravity="end|bottom" android:layout_margin="8.0dip" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content">
+            <Button android:textSize="13.0sp" android:textColor="?attr/colorOnSurface" android:background="#99000000" android:backgroundTint="@null" app:icon="@drawable/ic_ph_kbd" app:iconTint="?attr/colorOnSurface" app:iconPadding="4dp" app:iconGravity="textStart" android:id="@+id/btnMirrorKeyboard" android:layout_width="88.0dip" android:layout_height="40.0dip" android:text="键盘" />
+            <Button android:textSize="13.0sp" android:textColor="?attr/colorOnSurface" android:background="#99000000" android:backgroundTint="@null" android:id="@+id/btnMirrorMouseLeft" android:layout_width="88.0dip" android:layout_height="40.0dip" android:layout_marginTop="5.0dip" android:text="鼠标左键" />
+            <Button android:textSize="13.0sp" android:textColor="?attr/colorOnSurface" android:background="#99000000" android:backgroundTint="@null" android:id="@+id/btnMirrorMouseRight" android:layout_width="88.0dip" android:layout_height="40.0dip" android:layout_marginTop="5.0dip" android:text="鼠标右键" />
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- 预览区操作：全屏（次要实心）+ 电脑画面开关（文字） -->
+    <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginTop="6.0dip">
+        <Button android:textSize="13.0sp" style="@style/Widget.PhoneHub.Button.Compact" android:id="@id/btnFullscreen" android:layout_width="0.0dip" android:layout_height="40.0dip" android:text="全屏" android:layout_weight="1.0" android:layout_marginEnd="4.0dip" />
+        <Button android:textSize="13.0sp" style="@style/Widget.PhoneHub.Button.Text" android:id="@id/btnStopPcStream" android:layout_width="0.0dip" android:layout_height="40.0dip" android:text="停止电脑投屏" android:layout_weight="1.0" android:layout_marginStart="4.0dip" />
     </LinearLayout>
 </LinearLayout>

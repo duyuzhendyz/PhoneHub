@@ -151,6 +151,19 @@ SHARED = {
 RUNNING = True
 
 
+def _wrap_stick_text(text):
+    """把按钮文字拆成多行，好塞进竖条里的正方形按钮（用户要求：文字允许换行）。
+
+    例：'🔊 声音' → '🔊\n声音'；'投屏B · scrcpy' → '投屏B\nscrcpy'
+    只在贴条时用，退出贴条后按钮恢复原样由 _unbuild_stick_panel 负责（它不还原文字，
+    但按钮变宽了不会影响功能）。
+    """
+    if not text:
+        return text
+    t = text.replace(" · ", "\n").replace("· ", "\n").replace(" ", "\n")
+    return t
+
+
 class _TileAssembler:
     """窗口侧的瓦片贴图器（方案 A）。
 
@@ -1204,25 +1217,94 @@ class LiveWindow(QWidget):
                 return cand
         return None
 
-    def _pick_serial(self):
-        """取 adb 上第一台在线设备（scrcpy -s 需要）。"""
+    def _adb_exe(self):
         try:
             from toolpaths import ADB as adb
         except Exception:
             adb = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "adb", "adb.exe")
-        if not adb or not os.path.exists(adb):
-            return None
+        return adb if (adb and os.path.exists(adb)) else None
+
+    def _adb_device_list(self, adb):
         try:
             out = subprocess.run([adb, "devices"], capture_output=True,
                                  text=True, timeout=6).stdout
         except Exception:
-            return None
+            return []
+        found = []
         for line in (out or "").splitlines()[1:]:
             line = line.strip()
             if line.endswith("\tdevice") or line.endswith(" device"):
-                return line.split()[0]
+                found.append(line.split()[0])
+        return found
+
+    @staticmethod
+    def _scan_ip(obj):
+        """从任意 JSON 里挑出一个像手机局域网地址的字符串（排除本机回环）。"""
+        if isinstance(obj, str):
+            parts = obj.split(".")
+            if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+                if not obj.startswith("127.") and not obj.startswith("0."):
+                    return obj
+            return None
+        if isinstance(obj, dict):
+            # 先看名字里带 ip / addr 的键，命中率最高
+            for k, v in obj.items():
+                if isinstance(v, str) and ("ip" in k.lower() or "addr" in k.lower()):
+                    hit = LiveWindow._scan_ip(v)
+                    if hit:
+                        return hit
+            for v in obj.values():
+                hit = LiveWindow._scan_ip(v)
+                if hit:
+                    return hit
+            return None
+        if isinstance(obj, (list, tuple)):
+            for v in obj:
+                hit = LiveWindow._scan_ip(v)
+                if hit:
+                    return hit
         return None
+
+    def _phone_ip(self):
+        """向本机两个服务问「手机现在是什么地址」。
+
+        2026-10-23：用户要求 —— adb 里没有设备时，先通过主程序拿到手机 IP，
+        再 `adb connect ip:5555`，然后才 scrcpy。
+        5423（投屏服务）里 `_active_client` 就是手机 request.remote_addr，最准；
+        退回 58627 主程序的 /api/status。
+        """
+        for url in (BASE + "/status", MAIN_BASE + "/api/status"):
+            try:
+                d = requests.get(url, timeout=2, headers=AUTH_HDR).json()
+            except Exception:
+                continue
+            ip = self._scan_ip(d)
+            if ip:
+                return ip
+        return None
+
+    def _pick_serial(self):
+        """取 adb 上第一台在线设备（scrcpy -s 需要）。
+
+        没有设备时自动尝试 `adb connect <手机IP>:5555`（用户 2026-10-23 要求）。
+        """
+        adb = self._adb_exe()
+        if not adb:
+            return None
+        devs = self._adb_device_list(adb)
+        if devs:
+            return devs[0]
+        ip = self._phone_ip()
+        if not ip:
+            return None
+        try:
+            subprocess.run([adb, "connect", "%s:5555" % ip],
+                           capture_output=True, text=True, timeout=8)
+        except Exception:
+            return None
+        devs = self._adb_device_list(adb)
+        return devs[0] if devs else None
 
     def toggle_scrcpy(self):
         """按钮：开/关投屏B。"""
@@ -1233,6 +1315,16 @@ class LiveWindow(QWidget):
 
     def _start_scrcpy(self):
         if getattr(self, "_scrcpy_proc", None) is not None:
+            return
+        # 2026-10-23：按「投屏方式」决定要不要跑 scrcpy。
+        #   0 音视频 / 2 仅画面 → 跑（画面走 adb，scrcpy 负责）
+        #   1 仅音频          → 不跑，本窗口只当竖条用，声音照旧走自研链路
+        # _mirror_mode 由 /status 每秒同步（见 _on_status）。
+        if str(getattr(self, "_mirror_mode", "0")) == "1":
+            try:
+                self.toast_msg.emit("仅音频模式：不启动 scrcpy", 2.5)
+            except Exception:
+                pass
             return
         exe = self._scrcpy_exe()
         if not exe:
@@ -1281,12 +1373,22 @@ class LiveWindow(QWidget):
 
     #: 贴条模式下本窗口的高度
     DOCK_H = 132
+    #: 贴条宽度（2026-10-23 用户嫌 118 还太宽 → 78）
+    STICK_W = 78
+    #: 竖条里按钮的边长（正方形）
+    STICK_BTN = 60
 
     def toggle_pin_stick(self):
         """贴条「置顶」开关：置顶后 scrcpy 全屏时也一直显示。"""
         self._pin_on = not getattr(self, "_pin_on", False)
         try:
-            self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pin_on)
+            # 2026-10-23：贴条状态下 setWindowFlag 会把 Tool/Frameless 一起冲掉，
+            # 任务栏图标就又回来了。所以贴条时整组标志重设一遍。
+            if getattr(self, "_scrcpy_docked", False):
+                on_top = Qt.WindowStaysOnTopHint if self._pin_on else Qt.Widget
+                self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | on_top)
+            else:
+                self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pin_on)
             self.show()          # 改 window flag 后必须重新 show 才生效
         except Exception:
             pass
@@ -1309,12 +1411,21 @@ class LiveWindow(QWidget):
         col = _VBox(panel)
         col.setContentsMargins(6, 6, 6, 6)
         col.setSpacing(6)
+        # 2026-10-23（用户要求）：
+        #   · 去掉「关闭投屏B」按钮（要关 scrcpy 直接关它自己的窗口就行）
+        #   · 按钮全部做成正方形，文字允许换行（多行显示）
+        col.setSpacing(8)
         btns = [getattr(self, n, None) for n in
-                ("audio_btn", "rec_btn", "ctrl_btn", "swipe_btn",
-                 "scrcpy_btn", "pin_stick_btn")]
+                ("audio_btn", "rec_btn", "ctrl_btn", "swipe_btn", "pin_stick_btn")]
         for b in btns:
-            if b is not None:
-                col.addWidget(b)
+            if b is None:
+                continue
+            try:
+                b.setFixedSize(self.STICK_BTN, self.STICK_BTN)
+                b.setText(_wrap_stick_text(b.text()))
+            except Exception:
+                pass
+            col.addWidget(b, 0, Qt.AlignHCenter)
         col.addStretch(1)
         root = self.layout()
         if root is not None:
@@ -1396,6 +1507,18 @@ class LiveWindow(QWidget):
                     pass
                 self._build_stick_panel()
                 self._scrcpy_docked = True
+                # 2026-10-23（用户要求）：去掉标题栏，并且在任务栏和 Alt+Tab 里都消失。
+                # Qt.Tool = 工具窗口：不进任务栏、不进 Alt+Tab；
+                # FramelessWindowHint = 没有标题栏；再叠 WindowStaysOnTop 让它不被 scrcpy 压住。
+                # ⚠️ setWindowFlags 会重建原生窗口，winId 变了，所以必须放在
+                #    _build_stick_panel() 之后、下面用 self.winId() 之前。
+                try:
+                    self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool
+                                        | Qt.WindowStaysOnTopHint)
+                    self.show()
+                    self._stick_flags_on = True
+                except Exception:
+                    pass
             # ★ 2026-10-22 用户改主意：贴**左侧**（底部不好弄）。
             #   左侧竖条，高度跟随 scrcpy 窗口；宽度固定 240。
             sw = user32.GetSystemMetrics(0)
@@ -1408,16 +1531,26 @@ class LiveWindow(QWidget):
             #   · 置顶 → 一直显示
             #   · 没置顶 → scrcpy 全屏时自动藏起来（否则挡住画面）；
             #                非全屏时正常显示，且跟随 scrcpy 获得/失去焦点
+            # ★ 2026-10-23（用户要求）：竖条和 scrcpy 窗口**随对方的显隐而显隐**。
+            #   scrcpy 被最小化 / 隐藏（Alt+Tab 切走、点了最小化）→ 竖条一起藏起来；
+            #   恢复显示 → 竖条也跟着回来。
+            try:
+                sw_visible = bool(user32.IsWindowVisible(hwnd)) and not bool(user32.IsIconic(hwnd))
+            except Exception:
+                sw_visible = True
+            if not sw_visible:
+                if self.isVisible():
+                    self.setVisible(False)
+                return
             pinned = bool(getattr(self, "_pin_on", False))
-            if fullscreen and not pinned:
-                want = False
-            else:
-                want = self.isActiveWindow() or pinned or (not fullscreen)
+            # 不再用 isActiveWindow()：以前点一下 scrcpy 竖条就消失，很别扭。
+            # 现在只要 scrcpy 露着就显示；只有全屏且没置顶时才让开（否则挡住画面）。
+            want = (not fullscreen) or pinned
             if self.isVisible() != want:
                 self.setVisible(want)
 
             # ★ 改成窄长条（用户要求「变成一个长条」）
-            W_STICK = 118
+            W_STICK = self.STICK_W
             stick_h = max(rect.bottom - rect.top, 1)
             stick_x = rect.left - W_STICK
             if stick_x < 0:                      # 左边放不下 → 贴右侧
@@ -1435,6 +1568,15 @@ class LiveWindow(QWidget):
 
     def _undock_from_scrcpy(self):
         """退出投屏B：恢复成正常的画面窗口。"""
+        # 2026-10-23：贴条时是无边框工具窗口，退出来要还原成普通窗口，
+        # 否则关掉 scrcpy 之后这个窗口既没标题栏、也不在任务栏里。
+        if getattr(self, "_stick_flags_on", False):
+            try:
+                self.setWindowFlags(Qt.Window)
+                self.show()
+            except Exception:
+                pass
+            self._stick_flags_on = False
         try:
             if getattr(self, "_dock_timer", None):
                 self._dock_timer.stop()

@@ -1404,9 +1404,103 @@ def remote_swipe():
     return jsonify({"ok": True})
 
 
+# ══════════════════════════════════════════════════════════════════
+# 【scrcpy 窗口录制，2026-10-23】
+# 画面改由电脑端的 scrcpy 负责之后，手机不再往上发帧（/upload 直接 204），
+# 老那套 cv2.VideoWriter + 节拍器也就没有输入了 —— 这就是"点开始录制啥也录不上"的原因。
+# 现在改成：直接让 ffmpeg 用 gdigrab 抓 scrcpy 那扇窗口。
+#   · gdigrab 的 `title=` 只认窗口标题，所以 scrcpy 启动时必须带
+#     `--window-title=PhoneHubScrcpy`（live_window.py 里已经是这个值）。
+#   · 窗口**必须可见**：最小化时 gdigrab 抓到的是黑屏。
+#   · 音频仍走原来的 /audio 链路，单独存成 wav/mp3（这一段没动）。
+# ══════════════════════════════════════════════════════════════════
+SCRCPY_WINDOW_TITLE = "PhoneHubScrcpy"
+_scr_rec_proc = None
+_scr_rec_path = None
+_scr_rec_start_ts = 0.0
+
+
+def _scrcpy_record_start():
+    """开始录 scrcpy 窗口，返回文件名；失败返回 None。"""
+    global _scr_rec_proc, _scr_rec_path, _scr_rec_start_ts
+    if _scr_rec_proc is not None:
+        return None
+    import subprocess as _sp
+    try:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+    except Exception:
+        pass
+    fn = "mirror_%s.mp4" % datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(OUTPUT_DIR, fn)
+    cmd = [FFMPEG, "-y", "-loglevel", "error",
+           "-f", "gdigrab", "-framerate", "30",
+           "-i", "title=%s" % SCRCPY_WINDOW_TITLE,
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+           "-pix_fmt", "yuv420p", path]
+    try:
+        _scr_rec_proc = _sp.Popen(cmd,
+                                  stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                                  creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+    except Exception as e:
+        print("[录制] 启动 scrcpy 窗口录制失败:", e)
+        _scr_rec_proc = None
+        return None
+    _scr_rec_path = path
+    _scr_rec_start_ts = time.monotonic()
+    print("[录制] 开始录 scrcpy 窗口 ->", fn)
+    return fn
+
+
+def _scrcpy_record_stop():
+    """停止录制，返回 (文件名, 时长)；没有在录返回 (None, 0)。"""
+    global _scr_rec_proc, _scr_rec_path, _scr_rec_start_ts
+    proc = _scr_rec_proc
+    if proc is None:
+        return None, 0.0
+    _scr_rec_proc = None
+    dur = round(time.monotonic() - _scr_rec_start_ts, 1) if _scr_rec_start_ts else 0.0
+    # 先发 q 让它把 moov 写完再退，直接 kill 会得到「无法播放的 mp4」
+    try:
+        proc.terminate()
+        proc.wait(timeout=10)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    path = _scr_rec_path
+    _scr_rec_path = None
+    fn = os.path.basename(path) if path else None
+    if fn:
+        print("[录制] 结束 %s（%.1fs）" % (fn, dur))
+        _recorded_files.insert(0, {
+            "filename": fn,
+            "time": datetime.now().isoformat(),
+            "frames": 0,
+            "received": 0,
+            "duration": dur,
+            "fps": 30,
+            "measured_fps": (_measured_fps or _live_fps),
+            "popped": 0,
+            "qdrop": 0,
+        })
+    return fn, dur
+
+
 @app.route("/record/start", methods=["POST"])
 def record_start():
     """PC 预览窗口的「开始录制」：开始一段新录制（视频按到达帧写，音频同时开新段）"""
+    if SCRCPY_ONLY:
+        # 2026-10-23：画面走 scrcpy，录的是**那扇窗口**（见文件上方 _scrcpy_record_start）
+        fn = _scrcpy_record_start()
+        if not fn:
+            return jsonify({"ok": False, "error": "scrcpy 窗口没找到（先启动投屏B）"}), 409
+        with _audio_lock:
+            _open_audio_segment_locked()
+        with _lock:
+            global _recording
+            _recording = True
+        return jsonify({"ok": True, "recording_id": fn})
     with _lock:
         if _recording:
             return jsonify({"ok": True, "already": True})
@@ -1420,6 +1514,16 @@ def record_start():
 @app.route("/record/stop", methods=["POST"])
 def record_stop():
     """PC 预览窗口的「停止录制」：收尾当前录制（独立 mp3 + 音轨合并进 mp4）"""
+    if SCRCPY_ONLY:
+        fn, dur = _scrcpy_record_stop()
+        with _audio_lock:
+            _finish_audio_locked()
+        with _lock:
+            global _recording
+            _recording = False
+        if not fn:
+            return jsonify({"ok": True, "already": True, "note": "没有进行中的录制"})
+        return jsonify({"ok": True, "filename": fn, "duration": dur})
     with _lock:
         if not _recording and _video_writer is None:
             return jsonify({"ok": True, "already": True, "note": "没有进行中的录制"})

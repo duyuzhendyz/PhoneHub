@@ -385,14 +385,13 @@ class PhoneHubMirrorService : Service() {
 
         /** 获取投屏模式（0=音视频 1=仅音频 2=仅画面）
          *
-         * ⚠️ 2026-10-23 起**恒为「仅音频」**（用户拍板）：
-         * 画面改由电脑端直接跑 scrcpy（H.265 硬解，效果远好于自研链路），
-         * 手机端不再编码/上传任何画面，只把内录的 PCM 传给电脑。
-         * 所以这里不再读 prefs —— 旧机器里存着 mirror_mode=0（音视频）时
-         * 会继续跑那条已经没人看的视频链路，白烧 CPU 和带宽。
-         * 手机端界面上的「模式」下拉也已经隐藏（见 page_screen_mirror.xml）。
-         * 想看回音视频模式：改这里 + 恢复下拉即可，音频链路不受影响。 */
-        fun getMirrorMode(context: Context): Int = MODE_AUDIO_ONLY
+         * 2026-10-23：恢复成读 prefs（用户要求手机端保留「投屏方式」下拉）。
+         * 画面由电脑端 scrcpy 负责，手机端不再采集/上传任何画面；
+         * 本值现在只决定**音频**要不要传：MODE_VIDEO_ONLY 不传，其余都传。 */
+        fun getMirrorMode(context: Context): Int {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getInt("mirror_mode", MODE_BOTH).coerceIn(0, 2)
+        }
 
         /** 设置投屏模式（运行中即时生效） */
         fun setMirrorMode(context: Context, mode: Int) {
