@@ -510,12 +510,30 @@ def set_selfbuilt_video(on):
     print("[投屏] 自研视频回退 =", _selfbuilt_video)
 
 
+# ★ 2026-10-24（用户要求）：手机当前走哪条**链路**，与"模式"正交。
+#   True  = 原始投屏链路（手机采集画面 → /upload，PC 端不该起 scrcpy）
+#   False = scrcpy 链路（画面由 PC 端 scrcpy 提供，手机只传音频）
+_capture_video = False
+
+
+def set_capture_video(on):
+    global _capture_video
+    _capture_video = bool(on)
+    print("[投屏] 手机链路 =", "原始投屏(手机采集)" if _capture_video else "scrcpy(电脑采集)")
+
+
+def is_capture_video():
+    return _capture_video
+
+
 def _discard_video():
     """要不要**丢弃**手机发来的画面帧。
 
-    True  → scrcpy 在跑，画面由 scrcpy 负责，帧直接 204（省 CPU/带宽）
-    False → 回退模式，正常接收并解码，/stream 才有画面
+    True  → 画面由 scrcpy 负责，帧直接 204（省 CPU/带宽）
+    False → 正常工作：原始投屏链路 / 回退模式，都要真正接收并解码，/stream 才有画面
     """
+    if _capture_video:
+        return False                 # 原始投屏：手机在传画面，必须收
     return SCRCPY_ONLY and not _selfbuilt_video
 
 _live_jpeg = None         # 最新一帧的原始 JPEG 字节（整帧路径）
@@ -524,6 +542,22 @@ _live_h = 0
 _live_bytes = 0
 _live_ts = 0.0
 _live_clients = 0
+# ★ 2026-10-24：/stream 会话存活表（会话 id → 最近一次写入时刻）。
+#   为什么不用"进入 +1 / 退出 -1"：客户端被 kill / 断网时生成器的 finally 不执行，
+#   计数只增不减（实测开关几次窗口就永久卡在 4，之后所有新连接被拒）。
+_live_sessions = {}
+_live_session_seq = 0
+#: 超过这么久没写过任何数据 → 判定死连接，从计数里剔除
+LIVE_SESSION_TTL = 8.0
+
+
+def _live_client_count():
+    """当前真实存活的观看端数量（按最近写入时间判定，自动清理死连接）。"""
+    now = time.monotonic()
+    dead = [k for k, ts in list(_live_sessions.items()) if now - ts > LIVE_SESSION_TTL]
+    for k in dead:
+        _live_sessions.pop(k, None)
+    return len(_live_sessions)
 _live_recv_count = 0
 _live_count_snapshot = 0
 _live_seq = 0               # 每写一帧 +1（单调序号，/stream 的事件驱动靠它判断"来过新帧"）
@@ -1249,6 +1283,11 @@ def api_stop():
     # 手机点了「停止投屏给电脑」→ 电脑端那块「手机屏幕」预览窗口也应该跟着关掉，
     # 不要留一个停在最后一帧的窗口在那儿（用户明确要求）。
     # 关窗后桌面投屏页的每秒轮询会发现窗口没了并复位自己的按钮状态。
+    # 2026-10-24：会话结束，链路状态复位（下次由手机重新上报）
+    try:
+        set_capture_video(False)
+    except Exception:
+        pass
     # 2026-10-24（用户要求）：手机停止投屏 → 电脑端 scrcpy 窗口也要停
     _close_scrcpy_window()
     try:
@@ -1256,6 +1295,18 @@ def api_stop():
     except Exception:
         pass
     return jsonify({"stopped": was})
+
+
+@app.route("/capture", methods=["POST"])
+def api_capture():
+    """手机上报当前**链路**（2026-10-24，用户要求两条链路正交）。
+
+      on=1 → 原始投屏（手机采集画面上传，PC 端不要起 scrcpy）
+      on=0 → scrcpy 链路（画面由 PC 端 scrcpy 提供，手机只传音频）
+    """
+    on = request.args.get("on", "1") in ("1", "true", "yes", "on")
+    set_capture_video(on)
+    return jsonify({"ok": True, "capture_video": _capture_video})
 
 
 @app.route("/fallback", methods=["POST"])
@@ -1280,6 +1331,10 @@ def api_mode():
     mode = str(request.args.get("mode", "0"))
     global _mirror_mode
     _mirror_mode = mode
+    # 可选：同时上报链路（video=1 原始投屏 / 0 scrcpy）
+    _v = request.args.get("video")
+    if _v in ("0", "1"):
+        set_capture_video(_v == "1")
     if mode in ("1", "audio_only"):
         _set_live_placeholder()
     # 不管哪种模式都算"投屏已开始"：仅音频模式没有画面帧，
@@ -2304,7 +2359,7 @@ def api_status():
             "h": _live_h,
             "fps": _live_fps,
             "bytes": _live_bytes,
-            "clients": _live_clients,
+            "clients": _live_client_count(),
             "ctrl": _ctrl_ready,
             "age": (round(time.monotonic() - _live_ts, 1) if _live_ts else None),
         }
@@ -2322,6 +2377,9 @@ def api_status():
             # 最近一次上报的投屏模式（0=音视频 1=仅音频 2=仅画面），
             # 「手机屏幕」窗口据此决定是否启用键盘转发
             "mirror_mode": _mirror_mode,
+        # 2026-10-24：手机走哪条链路（true=原始投屏/手机采集，false=scrcpy）
+        # live_window 据此决定要不要起 scrcpy、以及显示 view 还是等 scrcpy 画面
+        "capture_video": _capture_video,
             # "有手机正在推流"（画面或音频任一到达即为真）。仅音频模式没有帧，
             # 桌面页以前只看 active_client，导致仅音频既不弹窗也显示"投屏手机 无"。
             "session": _active_client is not None,
@@ -2369,12 +2427,14 @@ def stream():
     def gen():
         global _live_clients
 
-        with _live_lock:
-            if _live_clients >= MAX_LIVE_CLIENTS:
-                print(f"[实时] 已有 {_live_clients} 个观看端，拒绝新连接")
-                return
-            _live_clients += 1
-            print(f"[实时] 观看端接入，当前 {_live_clients} 个")
+        global _live_session_seq
+        if _live_client_count() >= MAX_LIVE_CLIENTS:
+            print(f"[实时] 已有 {_live_client_count()} 个观看端，拒绝新连接")
+            return
+        _live_session_seq += 1
+        _sid = _live_session_seq
+        _live_sessions[_sid] = time.monotonic()
+        print(f"[实时] 观看端接入，当前 {_live_client_count()} 个")
 
         try:
             last = None
@@ -2478,9 +2538,8 @@ def stream():
                         break
                     time.sleep(_LIVE_POLL_SEC)
         finally:
-            with _live_lock:
-                _live_clients -= 1
-                print(f"[实时] 观看端断开，剩余 {_live_clients} 个")
+            _live_sessions.pop(_sid, None)
+            print(f"[实时] 观看端断开，剩余 {_live_client_count()} 个")
 
     # ⚠️⚠️ `direct_passthrough = True` 是 /stream 能跑满 60fps 的关键
     #      （2026-10-18 实测：不加它 28fps，加了 56fps）
