@@ -1936,20 +1936,16 @@ class LiveWindow(QWidget):
     _scrcpy_following = False
 
     def _follow_attach(self, hwnd):
-        """把 scrcpy 窗口变成"本窗口的、点得穿的、无边框覆盖层"。
+        """只把 scrcpy 设成本窗口的 **owned window**（保证它压在壳之上、不进任务栏）。
 
-        · GWLP_HWNDPARENT(-8) = 本窗口 → **owned window 永远在 owner 之上**，
-          这是替代"每 5ms 抢 Z 序"的正解；顺便不进任务栏、跟随本窗口显隐。
-        · WS_EX_TRANSPARENT → 鼠标穿透到本窗口（我们自己的 tap/swipe 转发才收得到）
-        · WS_EX_NOACTIVATE  → 点它不抢焦点，键盘始终留在本窗口
-        · WS_EX_TOOLWINDOW  → 不进 Alt+Tab
-        ⚠️ 只改样式、**不 SetParent**（10-22 实测：SetParent 会让 SDL/GL 表面停止绘制→纯黑）。
+        ⚠️ 2026-10-24（用户拍板方案 A）：**不再设 WS_EX_TRANSPARENT / NOACTIVATE**。
+        原因：那会把所有鼠标键盘事件挡回本窗口，走"归一化坐标 + HTTP 转发"那套老链路，
+        每点一下绕一圈 127.0.0.1，且 scrcpy 模式下 view 没有画面、坐标还算错 →
+        实测就是"看着是 scrcpy 的画面，操作却几乎没法用"。现在输入全交给 scrcpy 原生处理。
+        ⚠️ 仍然**不 SetParent**（10-22 实测：SetParent 会让 SDL/GL 停止绘制 → 纯黑）。
         """
         import ctypes
         u = ctypes.windll.user32
-        GWL_EXSTYLE = -20
-        WS_EX_TRANSPARENT = 0x00000020
-        WS_EX_NOACTIVATE = 0x08000000
         WS_EX_TOOLWINDOW = 0x00000080
         try:
             u.SetWindowLongPtrW.restype = ctypes.c_void_p
@@ -1961,17 +1957,26 @@ class LiveWindow(QWidget):
             except Exception:
                 pass
         try:
-            ex = u.GetWindowLongW(int(hwnd), GWL_EXSTYLE)
-            u.SetWindowLongW(int(hwnd), GWL_EXSTYLE,
-                             ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            ex = u.GetWindowLongW(int(hwnd), -20)
+            u.SetWindowLongW(int(hwnd), -20, ex | WS_EX_TOOLWINDOW)
         except Exception:
             pass
 
-    def _follow_scrcpy(self):
-        """每 5ms 把 scrcpy 无边框窗口摆到本窗口客户区的画布区上。
+    def _scrcpy_rect(self, hwnd):
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(r)):
+            return None
+        return (r.left, r.top, r.right - r.left, r.bottom - r.top)
 
-        位置/尺寸由这里负责；Z 序交给 owner 关系（见 _follow_attach），
-        另外每秒补一次 owner（SDL 偶尔会把 GWLP_HWNDPARENT 冲掉）。
+    def _follow_scrcpy(self):
+        """**壳跟随 scrcpy**（用户 2026-10-24 明确：PyQt5 窗口大小随 scrcpy 变化）。
+
+        scrcpy 是主窗口：用户拖它、缩放它，本窗口按它的位置和尺寸重算自己，
+        保证画布区与 scrcpy 窗口**完全重合**。
+        Z 序交给 owner 关系（见 _follow_attach）；这里只在尺寸/位置**变了**才动窗口，
+        不再每 5ms 无脑 SetWindowPos（那会让 SDL 窗口反复处理 WM_WINDOWPOSCHANGED → 卡）。
         """
         proc = getattr(self, "_scrcpy_proc", None)
         if proc is None:
@@ -2005,33 +2010,49 @@ class LiveWindow(QWidget):
             if not getattr(self, "_follow_ready", False):
                 self._follow_attach(hwnd)
                 self._follow_ready = True
-                _log("[投屏B] scrcpy 窗口已接管：无边框跟随本窗口")
-            SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
-            if (not self.isVisible()) or self.isMinimized():
-                u.ShowWindow(int(hwnd), SW_HIDE)
+                _log("[投屏B] scrcpy 窗口已接管：壳跟随 scrcpy 尺寸")
+            rc = self._scrcpy_rect(hwnd)
+            if not rc:
                 return
-            p = self.mapToGlobal(self.rect().topLeft())
-            w = max(int(self.width()), 1)
-            cut = 0
-            for _n in ("top_bar_row", "bottom_bar"):
-                _wd = getattr(self, _n, None)
-                try:
-                    if _wd is not None and _wd.isVisible():
-                        cut += int(_wd.height())
-                except Exception:
-                    pass
-            h = max(int(self.height()) - cut, 1)
-            SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0010, 0x0040
-            u.ShowWindow(int(hwnd), SW_SHOWNOACTIVATE)
-            u.SetWindowPos(int(hwnd), None, int(p.x()), int(p.y()), w, h,
-                           SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            sx, sy, sw, sh = rc
+            if sw < 40 or sh < 40:
+                return
+            # scrcpy 被最小化 → 本窗口跟着藏
+            if bool(u.IsIconic(int(hwnd))):
+                if self.isVisible():
+                    self.setVisible(False)
+                return
+            if not self.isVisible():
+                self.setVisible(True)
+            # 画布区（= scrcpy 窗口）与窗口客户区原点的偏移
+            view_tl = self.view.mapToGlobal(self.view.rect().topLeft())
+            win_tl = self.mapToGlobal(self.rect().topLeft())
+            dx = int(view_tl.x() - win_tl.x())
+            dy = int(view_tl.y() - win_tl.y())
+            # 客户区尺寸 = scrcpy 尺寸 + 偏移（保证画布区正好等于 scrcpy）
+            want_cw = sw + 2 * dx
+            want_ch = sh + dy + max(int(self.height()) - int(self.view.height()) - dy, 0)
+            # 客户区左上应该落在 (sx - dx, sy - dy)
+            want_cx = sx - dx
+            want_cy = sy - dy
+            # 换成外层矩形（Qt 处理边框换算；只在变化时调）
+            fg = self.frameGeometry()
+            geo = self.geometry()
+            fx = geo.x() - fg.x()
+            fy = geo.y() - fg.y()
+            key = (want_cx, want_cy, want_cw, want_ch)
+            if key == getattr(self, "_follow_last", None):
+                return
+            self._follow_last = key
+            self.setGeometry(int(want_cx) - int(fx), int(want_cy) - int(fy),
+                             int(want_cw), int(want_ch))
+            # 每秒补一次 owner（SDL 偶尔会把 GWLP_HWNDPARENT 冲掉）
             _now = time.monotonic()
             if _now - getattr(self, "_owner_rearm_ts", 0.0) > 1.0:
                 self._owner_rearm_ts = _now
                 try:
-                    u.SetWindowLongPtrW.restype = ctypes.c_void_p
-                    u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-                    u.SetWindowLongPtrW(int(hwnd), -8, ctypes.c_void_p(int(self.winId())))
+                    u.SetWindowLongPtrW(ctypes.c_void_p(int(hwnd)), -8,
+                                        ctypes.c_void_p(int(self.winId())))
                 except Exception:
                     pass
         except Exception as e:
@@ -2040,7 +2061,22 @@ class LiveWindow(QWidget):
                 _log("[投屏B] 跟随失败: %r" % (e,))
 
     def _stop_scrcpy(self):
-        """关掉投屏B：先解除父子关系再结束 scrcpy 进程。"""
+        """关掉投屏B：结束 scrcpy 进程，并**通知手机停止投屏**（用户 2026-10-24 要求双向）。
+
+        注意：scrcpy 正常退出（用户关窗）也走这里，所以"电脑端停 → 手机停"自动成立。
+        """
+        if getattr(self, "_scrcpy_following", False) or getattr(self, "_selfbuilt", False):
+            try:
+                self._main_cmd("mirror_stop")
+                _log("[投屏B] 已通知手机停止投屏")
+            except Exception:
+                pass
+        self._scrcpy_following = False
+        try:
+            if getattr(self, "_follow_timer", None):
+                self._follow_timer.stop()
+        except Exception:
+            pass
         hwnd = getattr(self, "_scrcpy_hwnd", None)
         if hwnd:
             try:
@@ -2566,6 +2602,12 @@ class LiveWindow(QWidget):
 
     def tick(self):
         if not RUNNING:
+            return
+        # ★ 2026-10-24（用户反馈"音频传输很卡"）：
+        #   scrcpy 在跑时，本窗口的画面区被 scrcpy 完全覆盖，这里再每 8ms 解一帧
+        #   自研画面纯属白烧 CPU —— 而音频播放/采集线程和 UI 线程抢的就是这些 CPU。
+        #   所以 scrcpy 模式（且没回退）下直接跳过渲染与轮询，只保留跟随定时器。
+        if getattr(self, "_scrcpy_following", False) and not getattr(self, "_selfbuilt", False):
             return
         snap = snapshot()
 
