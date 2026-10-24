@@ -1713,6 +1713,16 @@ class ConnectionManager(QObject):
                      CHANNEL_CLOUDFLARE: "Cloudflare隧道"}
             if self.phone_connected:
                 self.log(f"手机已连接（{names.get(self.current_channel, self.current_channel)}）")
+                # ★ 2026-10-24（用户要求）：一检测到手机连上，立刻试着 adb connect ip:5555，
+                #   这样手机页「scrcpy 投屏」按钮才有 adb 可用（否则用户还得手动连一次）。
+                #   放后台线程：adb connect 可能要几秒，不能卡住握手。
+                try:
+                    _pip = (self.cached_phone_ip or "").strip()
+                    if _pip and not _pip.startswith("127."):
+                        threading.Thread(target=self._adb_autoconnect,
+                                         args=(_pip,), daemon=True).start()
+                except Exception:
+                    pass
             else:
                 self.log(f"手机已断开（原通道 {names.get(old_channel, old_channel)}）")
 
@@ -2158,6 +2168,22 @@ class ConnectionManager(QObject):
         self.log(f"[PC→手机] 发送传输控制: ctrl={ctrl}, file_id={file_id}")
 
     # ==================== 发送消息 ====================
+
+    def _adb_autoconnect(self, ip):
+        """后台把 adb 连到手机（2026-10-24）。连上了 adb_available() 才会变 True。"""
+        try:
+            from toolpaths import ADB as _adb
+            import subprocess as _sp
+            out = _sp.run([_adb, "devices"], capture_output=True, text=True, timeout=5).stdout
+            if ":%d" % 5555 in (out or ""):
+                return                      # 已经连着，别重复
+            r = _sp.run([_adb, "connect", "%s:5555" % ip],
+                        capture_output=True, text=True, timeout=10)
+            self.log("[adb] 自动连接 %s:5555 → %s" % (ip, (r.stdout or "").strip() or "无输出"))
+            # 连上后立刻刷新缓存，让下一次 pc_status 的 adb_ok 就变 True
+            self._adb_ok_ts = 0.0
+        except Exception as e:
+            self.log("[adb] 自动连接失败: %s" % e)
 
     def adb_available(self):
         """本机 adb 上有没有在线设备（5 秒缓存，pc_status 每秒都会调）。

@@ -529,6 +529,18 @@ class ScreenMirrorPage(QWidget):
                 self.svc_stat_label.setText("等待画面…")
                 return
 
+            # ★ 2026-10-24：同步手机当前模式到下拉（只显示，不再下发，避免回环）
+            #   以前电脑端一直显示"仅音频"，就是因为这个下拉从来没被 /status 校准过。
+            try:
+                _mm = str(d.get("mirror_mode", ""))
+                if _mm in ("0", "1", "2"):
+                    _idx = int(_mm)
+                    if hasattr(self, "mode_combo") and self.mode_combo.currentIndex() != _idx:
+                        self.mode_combo.blockSignals(True)
+                        self.mode_combo.setCurrentIndex(_idx)
+                        self.mode_combo.blockSignals(False)
+            except Exception:
+                pass
             client = d.get("active_client") or "无"
             live = d.get("live") or {}
             audio = d.get("audio") or {}

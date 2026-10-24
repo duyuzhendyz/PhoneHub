@@ -366,6 +366,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     private var mirrorUiBtn: android.widget.Button? = null
     /** 右侧「scrcpy 投屏」按钮（2026-10-24 双按钮方案） */
     private var mirrorScrcpyBtn: android.widget.Button? = null
+    /** 投屏方式下拉（原始投屏中可切换；scrcpy 投屏时禁用） */
+    private var mirModeSpinner: android.widget.Spinner? = null
     /** 电脑端是否具备 adb（由 pc_status 下发；false 时禁用 scrcpy 按钮） */
     @Volatile private var pcAdbOk: Boolean = false
     /** 刷新两个投屏按钮的文案/可用状态 */
@@ -554,6 +556,20 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
      * 以投屏服务自身的状态为准。界面里的 mirrorRunning 可能不准
      * （Activity 重建、电脑端下发启动等都可能绕过它）。
      */
+    /**
+     * 不停止"投屏"的前提下换链路：停服务 → 900ms 后按新设置重新起。
+     *
+     * 为什么要重启而不是热切：scrcpy ↔ 原始 的差别是**要不要 VirtualDisplay/编码器**，
+     * 热切需要额外建/拆虚拟屏，容易漏（之前"切了没生效"就是这么来的）。重启最稳。
+     */
+    private fun restartMirrorInPlace(reason: String) {
+        val ip = mirrorPendingIp
+        val port = mirrorPendingPort
+        setMirrorStatus("正在$reason…")
+        stopMirrorFlow()
+        mainUiHandler.postDelayed({ startMirrorFlow(ip, port) }, 900)
+    }
+
     private fun isMirrorRunningActual(): Boolean {
         val svc = PhoneHubMirrorService.instance
         return if (svc != null) svc.isMirrorRunning() else mirrorRunning
@@ -5230,43 +5246,83 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         v.findViewById<Button>(R.id.mirBtnClearCache)?.applyFlatStyle()
         v.findViewById<Button>(R.id.btnFullscreen)?.applyDarkTheme()
         v.findViewById<Button>(R.id.btnStopPcStream)?.applyFlatStyle()
-        // ★ 2026-10-24（用户要求）：两个并排投屏按钮
-        //   左「原始投屏」  = 自研链路（手机采集画面 → /upload），不需要 adb
-        //   右「scrcpy 投屏」= 画面走电脑端 scrcpy（adb），手机只传内录音频
-        //                      没有 adb 时**禁用**
+        // ★★ 2026-10-24（用户要求）两个并排投屏按钮 = **选链路的开关**，不是两个"停止"。
+        //   当前链路由 capture_video 区分：
+        //     true  = 原始投屏（手机采集画面 → H.264/JPEG → PC /upload）
+        //     false = scrcpy 投屏（画面走电脑端 scrcpy，手机只传内录音频，模式强制仅音频）
+        //   状态机（这轮重点修的就是它，之前两个按钮在"已投屏"时都变成停止，逻辑混乱）：
+        //     未投屏      → 左=启动原始 / 右=启动 scrcpy（无 adb 禁用）
+        //     原始投屏中  → 左=停止     / 右=**切到 scrcpy**（不中断服务，切链路重启）
+        //     scrcpy 中   → 左=**切到原始** / 右=停止
         mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
         mirrorScrcpyBtn = v.findViewById(R.id.mirBtnScrcpy)
         mirrorScrcpyBtn?.applyDarkTheme()
-        val refreshMirrorBtns = {
+        val refreshMirrorBtns: () -> Unit = {
             val running = isMirrorRunningActual()
-            mirrorUiBtn?.text = if (running) "停止投屏" else "原始投屏"
-            mirrorScrcpyBtn?.text = if (running) "停止投屏" else "scrcpy 投屏"
-            // 没 adb 就禁用 scrcpy 按钮（PC 端通过 pc_status 下发 adbOk）
-            mirrorScrcpyBtn?.isEnabled = running || pcAdbOk
+            val capturing = PhoneHubMirrorService.isCaptureVideo(this)   // 当前是否"原始投屏"链路
+            mirrorUiBtn?.text = when {
+                !running -> "原始投屏"
+                capturing -> "停止投屏"
+                else -> "切到原始"
+            }
+            val adbOk = pcAdbOk
+            mirrorScrcpyBtn?.isEnabled = running && !capturing || adbOk
             mirrorScrcpyBtn?.alpha = if (mirrorScrcpyBtn?.isEnabled == true) 1f else 0.4f
-            mirrorScrcpyBtn?.text = if (running) "停止投屏"
-                else (if (pcAdbOk) "scrcpy 投屏" else "scrcpy（无adb）")
+            mirrorScrcpyBtn?.text = when {
+                !running -> if (adbOk) "scrcpy 投屏" else "scrcpy（无adb）"
+                !capturing -> "停止投屏"
+                else -> if (adbOk) "切到scrcpy" else "scrcpy（无adb）"
+            }
+            // scrcpy 投屏时手机不采集画面 → 模式下拉没意义，禁用（避免用户以为切了没生效）
+            mirModeSpinner?.isEnabled = !running || capturing
+            try { mirrorUiBtn?.applyDarkTheme(primary = !running || capturing) } catch (_: Exception) {}
+            Unit
         }
         refreshMirrorBtns()
         mirrorUiBtn?.setOnClickListener {
-            if (isMirrorRunningActual()) {
-                stopMirrorFlow()
-            } else {
-                // 原始投屏：要采集画面
-                PhoneHubMirrorService.setCaptureVideo(this, true)
-                startMirrorFlow(null, null)
+            val running = isMirrorRunningActual()
+            val capturing = PhoneHubMirrorService.isCaptureVideo(this)
+            when {
+                running && capturing -> stopMirrorFlow()          // 停止
+                running && !capturing -> {                        // scrcpy → 原始
+                    PhoneHubMirrorService.setCaptureVideo(this, true)
+                    restartMirrorInPlace("切到原始投屏")
+                }
+                else -> {                                         // 未投屏 → 启动原始
+                    PhoneHubMirrorService.setCaptureVideo(this, true)
+                    // 按用户选的"模式"启动（音视频/仅音频/仅画面）
+                    mirModeSpinner?.let {
+                        PhoneHubMirrorService.setMirrorMode(this, it.selectedItemPosition)
+                    }
+                    startMirrorFlow(null, null)
+                }
             }
             refreshMirrorBtns()
         }
         mirrorScrcpyBtn?.setOnClickListener {
-            if (isMirrorRunningActual()) {
-                stopMirrorFlow()
-            } else if (!pcAdbOk) {
-                Toast.makeText(this, "电脑没有 adb 连接，scrcpy 投屏不可用", Toast.LENGTH_SHORT).show()
-            } else {
-                // scrcpy 投屏：画面交给电脑端 scrcpy，手机只传声音
-                PhoneHubMirrorService.setCaptureVideo(this, false)
-                startMirrorFlow(null, null)
+            val running = isMirrorRunningActual()
+            val capturing = PhoneHubMirrorService.isCaptureVideo(this)
+            when {
+                running && !capturing -> stopMirrorFlow()         // 停止
+                !pcAdbOk && !(running && capturing) -> {
+                    Toast.makeText(this, "电脑没有 adb 连接，scrcpy 投屏不可用",
+                        Toast.LENGTH_SHORT).show()
+                }
+                running && capturing -> {                         // 原始 → scrcpy
+                    // 用户要求：正在原始投屏时开 scrcpy，要**立刻把原始投屏切成仅音频**
+                    PhoneHubMirrorService.setCaptureVideo(this, false)
+                    PhoneHubMirrorService.setMirrorMode(
+                        this, PhoneHubMirrorService.MODE_AUDIO_ONLY)
+                    mirModeSpinner?.setSelection(PhoneHubMirrorService.MODE_AUDIO_ONLY)
+                    restartMirrorInPlace("切到 scrcpy 投屏（原始链路转仅音频）")
+                }
+                else -> {                                         // 未投屏 → 启动 scrcpy
+                    PhoneHubMirrorService.setCaptureVideo(this, false)
+                    PhoneHubMirrorService.setMirrorMode(
+                        this, PhoneHubMirrorService.MODE_AUDIO_ONLY)
+                    mirModeSpinner?.setSelection(PhoneHubMirrorService.MODE_AUDIO_ONLY)
+                    startMirrorFlow(null, null)
+                }
             }
             refreshMirrorBtns()
         }
@@ -8757,6 +8813,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         val quality = v.findViewById<android.widget.Spinner>(R.id.mirQuality)
         val audio = v.findViewById<android.widget.Spinner>(R.id.mirAudio)
         val mode = v.findViewById<android.widget.Spinner>(R.id.mirMode)
+        mirModeSpinner = mode
 
         // ⚠️ 选项直接取自 PhoneHubMirrorService.QUALITY_LABELS（与画质数组同序等长）。
         //   以前这里硬编码了 ["流畅 · 400宽", ...]，而实际数组早就改成了 720 起 ——
@@ -8800,7 +8857,14 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (position == PhoneHubMirrorService.getMirrorMode(this@MainActivity)) return
                 PhoneHubMirrorService.setMirrorMode(this@MainActivity, position)
-                applyMirrorSettingsIfRunning()      // 切模式（如仅音频）→ 重新投屏
+                // ⚠️ 2026-10-24：切模式必须**重启服务**。
+                //   以前这里是 applyMirrorSettingsIfRunning()（只重建编码/上传线程），
+                //   从"仅音频"切到"音视频"时**根本没有 VirtualDisplay**，于是电脑端
+                //   一直显示"仅音频"、画面永远不来 —— 这就是用户报的现象。
+                if (isMirrorRunningActual()) {
+                    restartMirrorInPlace("切换投屏方式")
+                    mirrorButtonsRefresh?.invoke()
+                }
             }
 
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
