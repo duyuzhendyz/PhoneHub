@@ -1349,80 +1349,96 @@ class LiveWindow(QWidget):
             self._start_scrcpy()
 
     def _start_scrcpy(self):
+        """UI 线程：只做**不阻塞**的判断，然后交给后台线程去探测 adb。"""
         if getattr(self, "_scrcpy_proc", None) is not None:
             return
-        # 2026-10-23：按「投屏方式」决定要不要跑 scrcpy。
-        #   0 音视频 / 2 仅画面 → 跑（画面走 adb，scrcpy 负责）
-        #   1 仅音频          → 不跑，本窗口只当竖条用，声音照旧走自研链路
-        # _mirror_mode 由 /status 每秒同步（见 _on_status）。
+        # 投屏方式：0 音视频 / 2 仅画面 → 跑 scrcpy；1 仅音频 → 不跑（只传声音）
         if str(getattr(self, "_mirror_mode", "0")) == "1":
             try:
                 self.toast_msg.emit("仅音频模式：不启动 scrcpy", 2.5)
             except Exception:
                 pass
+            self._show_now("仅音频模式（不跑 scrcpy）")
+            return
+        if not self._scrcpy_exe():
+            try:
+                self.toast_msg.emit("没找到 scrcpy.exe（工程内 desktop/scrcpy/ 也没有）", 5.0)
+            except Exception:
+                pass
+            self._show_now("没找到 scrcpy.exe")
+            return
+        # ⚠️ 探测 adb 可能要十几秒（没有设备时尤其慢），**绝不能放在 UI 线程**，
+        #    否则窗口不显示、8 秒兜底定时器也一起被卡住（2026-10-24 实测）。
+        threading.Thread(target=self._probe_and_spawn, daemon=True,
+                         name="scrcpy-probe").start()
+
+    def _probe_and_spawn(self):
+        """后台线程：找设备（必要时 adb connect），然后回 UI 线程真正拉起 scrcpy。"""
+        serial = None
+        try:
+            serial = self._pick_serial()
+        except Exception as e:
+            _log("[投屏B] 探测 adb 设备失败: %r" % (e,))
+        if not serial:
+            QTimer.singleShot(0, lambda: self._on_scrcpy_no_device())
+            return
+        QTimer.singleShot(0, lambda: self._spawn_scrcpy(serial))
+
+    def _on_scrcpy_no_device(self):
+        try:
+            self.toast_msg.emit("adb 上没有在线设备，无法投屏B", 4.0)
+        except Exception:
+            pass
+        self._show_now("adb 上没有在线设备")
+
+    def _spawn_scrcpy(self, serial):
+        """UI 线程：真正启动 scrcpy，并开始竖条跟随。"""
+        if getattr(self, "_scrcpy_proc", None) is not None:
             return
         exe = self._scrcpy_exe()
         if not exe:
-            self.toast_msg.emit("没找到 scrcpy.exe（PATH 和 F:\\Program Files\\scrcpy* 都没找到）", 4.0)
+            self._show_now("没找到 scrcpy.exe")
             return
-        serial = self._pick_serial()
-        if not serial:
-            self.toast_msg.emit("adb 上没有在线设备，无法投屏B", 4.0)
-            return
-        # ★ 2026-10-22 用户明确要求：**就用这条命令，别改，直接那样显示**。
-        #   不加 --window-borderless，不放到屏幕外，不嵌入、不跟窗 ——
-        #   scrcpy 自己的窗口画质/流畅度就是最好的，任何"包装"都只会变差。
         args = [
             exe, "-s", serial,
             "-m", "1080",                       # 最大边长 1080
             "--video-codec=h265",               # 用户指定 H.265
             "--no-audio",                       # Android 10 上 scrcpy 给不了音频
             # ★ 2026-10-23（解决高负载下延迟无上限）：
-            #   scrcpy 本身是"来不及就丢帧"，但**编码器和 TCP 发送缓冲**不会丢 ——
+            #   scrcpy 来不及渲染会丢帧，但**编码器和 TCP 发送缓冲不会丢** ——
             #   码率一高，WiFi 上行堵住，延迟就只增不减堆到 10 秒以上。
-            #   给码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
+            #   码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
             "--max-fps=60",
             "-b", "8M",
             # ★★ 2026-10-23：键盘**一律交给本程序自己转发**，scrcpy 不接管。
-            #   · --keyboard=sdk 会让 Android 认为接了物理键盘 → 手机软键盘 +
-            #     键盘切换器里的那条一起消失（用户实测反馈）。
-            #   · 本窗口本来就有「实体键盘转发」（见 keyPressEvent + _KB_KEYMAP）：
-            #     按键 → _main_cmd("key") → 58627 → 手机 performKeyInput，
-            #     这条路不会让 Android 以为有物理键盘，软键盘/切换器都正常。
-            #   所以 scrcpy 这边必须 disabled，否则它先把按键吃掉，我们的转发收不到。
+            #   --keyboard=sdk 会让 Android 认为接了物理键盘 → 手机软键盘 +
+            #   键盘切换器里那条一起消失（用户实测反馈）。
+            #   本窗口有「实体键盘转发」（keyPressEvent + _KB_KEYMAP）：
+            #     按键 → _main_cmd("key") → 58627 → 手机 performKeyInput。
             "--keyboard=disabled",
-            # ★ 2026-10-23（用户澄清后重定）：scrcpy 用**原生带标题栏窗口**。
-            #   用户原意是「删掉那个带「投屏B」按钮的 PyQt5 手机屏幕程序，只留 scrcpy + 竖条」。
-            #   我上一版把 PyQt5 窗口当外壳叠在 scrcpy 上 → 两个窗口抢 Z 序。
-            #   现在 scrcpy 什么包装都不加，自己管自己（用户自己拖/关）；
-            #   PyQt5 只留左侧竖条，贴在 scrcpy 窗口**外面**，不重叠，不可能抢层级。
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
         try:
-            # nowin 已全局给 Popen 打过 CREATE_NO_WINDOW，这里不用额外处理
             self._scrcpy_proc = subprocess.Popen(args)
-            self._scrcpy_start_ts = time.monotonic()   # 用来区分"秒退"和"正常退出"（见 _dock_to_scrcpy）
+            self._scrcpy_start_ts = time.monotonic()
             self._scrcpy_fail_notified = False
         except Exception as e:
             self._scrcpy_proc = None
-            self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
+            try:
+                self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
+            except Exception:
+                pass
+            self._show_now("scrcpy 进程启动失败：%s" % e)
             return
-        self.scrcpy_btn.setText("■ 关闭投屏B")
         try:
+            self.scrcpy_btn.setText("■ 关闭投屏B")
             self.swipe_btn.setVisible(False)   # 两点滑动属于自研画面链路，scrcpy 下没有
         except Exception:
             pass
-        # ★ 2026-10-23（用户澄清后重定）：不再跟随、不再叠层。
-        #   PyQt5 窗口在 scrcpy 出现后压成左侧竖条（见 _dock_to_scrcpy）。
-        self._scrcpy_following = False
-        # ★ 2026-10-23：画面由 scrcpy 负责，手机端只需要把**声音**传过来。
-        # 下发 mirror_start（故意不带 mirror_ip/mirror_port）→ 手机端
-        # startMirrorFlow(null, null) 会按当前连接方式自己推导电脑地址，
-        # 再以「仅音频」模式启动 PhoneHubMirrorService（不采集、不上传任何画面）。
-        # 失败不影响投屏B，只会在窗口里少声音，所以这里不检查返回值。
+        # 画面由 scrcpy 负责，手机端只需要把**声音**传过来
         self._main_cmd("mirror_start")
-        # 竖条：贴在 scrcpy 窗口左侧外面，跟随位置/显隐（原 _dock_to_scrcpy）
+        # 竖条：贴在 scrcpy 窗口左侧外面，跟随位置/显隐
         self._scrcpy_docked = False
         if not hasattr(self, "_dock_timer"):
             self._dock_timer = QTimer(self)
@@ -1430,19 +1446,40 @@ class LiveWindow(QWidget):
         self._dock_timer.start(5)
         self._dock_to_scrcpy()
 
-    # ── scrcpy 跟随逻辑已于 2026-10-23 撤回 ──
-    # 用户澄清：要**删掉**带「投屏B」按钮的 PyQt5 手机屏幕窗口，只留 scrcpy + 竖条。
-    # 之前"让 scrcpy 跟着 PyQt5 窗口"的理解是反的，而且会造成两窗口抢 Z 序。
-    # 现在：scrcpy 原生窗口自己管自己；PyQt5 只做左侧竖条，贴在它外面。
-    #: 是否处于"scrcpy 竖条"模式（供 _poll_status 判断要不要开键盘转发）
-    _scrcpy_following = False
-
     #: 贴条模式下本窗口的高度
     DOCK_H = 132
     #: 贴条宽度（2026-10-23 用户嫌 118 还太宽 → 78）
     STICK_W = 78
     #: 竖条里按钮的边长（正方形）
     STICK_BTN = 60
+
+    def _show_now(self, reason):
+        """立刻显示窗口（scrcpy 起不来时用），并记录原因。
+
+        2026-10-23 实测：只靠 8 秒兜底 `_show_fallback_if_no_scrcpy` 有时窗口不出现
+        （原生枚举不到任何 HWND）。所以在**所有早退路径**都显式调用，保证用户一定看到东西。
+        """
+        self._hide_until_scrcpy = False
+        try:
+            _log("[启动] 显示窗口：%s" % reason)
+        except Exception:
+            pass
+        try:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        except Exception:
+            pass
+        # ⚠️ 实测：上面这句 Qt show() 在这条路径下不一定真把窗口显示出来
+        #   （原生枚举半天拿不到 HWND，或拿到但 IsWindowVisible=False）。
+        #   显式调 Win32 ShowWindow 兜底 —— 和 _dock_to_scrcpy 里 SWP_SHOWWINDOW 同效。
+        try:
+            import ctypes
+            SW_SHOWNORMAL = 1
+            ctypes.windll.user32.ShowWindow(int(self.winId()), SW_SHOWNORMAL)
+            ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
+        except Exception:
+            pass
 
     def _show_fallback_if_no_scrcpy(self):
         """8 秒还没等到 scrcpy 窗口 → 把普通窗口显示出来，别让用户干瞪眼。"""
@@ -2345,9 +2382,19 @@ class LiveWindow(QWidget):
         #     · 键盘转发 / 鼠标 tap-swipe / 竖条按钮 都在它里面
         #   但对用户来说它**只有一个形态**：贴在 scrcpy 左侧的竖条。
         #   所以这里先不显示，等 scrcpy 窗口真的出现、_dock_to_scrcpy 压成竖条后再 show()。
-        self._hide_until_scrcpy = True
+        # ⚠️ 2026-10-24：不再"先藏起来等 scrcpy"。实测藏起来之后 Qt show() 不可靠，
+        #   窗口十几秒都不出现（用户在等一个空白屏幕）。改成立刻显示：
+        #   先看到窗口（带"无信号"），scrcpy 起来后再被压成左侧竖条。
+        self._hide_until_scrcpy = False
+        try:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            import ctypes
+            ctypes.windll.user32.ShowWindow(int(self.winId()), 1)   # SW_SHOWNORMAL
+        except Exception:
+            pass
         QTimer.singleShot(150, self._start_scrcpy)
-        QTimer.singleShot(8000, self._show_fallback_if_no_scrcpy)
         QApplication.instance().exec_()
 
     def tick(self):
