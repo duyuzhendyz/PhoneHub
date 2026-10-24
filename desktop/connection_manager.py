@@ -763,6 +763,15 @@ class ConnectionManager(QObject):
             self.ui_command.emit(action)
             return jsonify({'ok': True, 'action': action})
 
+        @self.app.route('/api/now_playing', methods=['GET'])
+        def api_now_playing():
+            """供「手机屏幕」窗口的媒体面板取当前播放信息（2026-10-24）。
+
+            与 /api/debug/now_playing 的区别：**不脱敏封面**（debug 那个会把 thumbnail
+            换成 "<base64 N 字节>" 占位），面板要拿真 base64 才能画虚化背景。
+            """
+            return jsonify(getattr(self, 'last_now_playing', None) or {})
+
         @self.app.route('/api/debug/now_playing', methods=['GET'])
         def debug_now_playing():
             """诊断用：看电脑端**当前持有的**手机「正在播放」数据。

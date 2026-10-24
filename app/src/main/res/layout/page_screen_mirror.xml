@@ -7,8 +7,16 @@
        └ 右「scrcpy 投屏」：画面走电脑端 scrcpy（adb），手机只传内录音频
             优点：效果极佳；缺点：必须先 adb 连上 —— 所以**没有 adb 时禁用**
 
+     ⚠️ 2026-10-24 语义澄清（用户纠正）：「链路」与「模式」是**两个正交维度**
+       · 链路 = 画面由谁提供（capture_video：true=手机采集 / false=PC 端 scrcpy）
+       · 模式 = 上面的「模式」下拉（0 音视频 / 1 仅音频 / 2 仅画面）
+       scrcpy 只是"代替手机采集画面"的工具，**不是"仅音频"**，所以：
+         - 两个链路按钮**颜色完全一致**（Kotlin 里 applyDarkTheme 普通角色，不用 primary）
+         - 禁用态靠 Kotlin 的 ColorStateList 变灰（底色压暗 + 文字中灰），不靠 alpha
+         - 「模式」下拉在 scrcpy 链路下照样可用（不要在本文件或 Kotlin 里禁用）
+
      ⚠️ id 说明：mirBtnStart / mirBtnScrcpy 都是 @+id 形式（public.xml 里没有固定表），
-        新增 id 不需要 clean 构建。 -->
+        新增 id 不需要 clean 构建。两个按钮的属性必须保持一致，否则观感会不一样。 -->
 <LinearLayout android:orientation="vertical" android:background="?android:attr/colorBackground" android:padding="12.0dip" android:layout_width="fill_parent" android:layout_height="fill_parent"
   xmlns:android="http://schemas.android.com/apk/res/android"
   xmlns:app="http://schemas.android.com/apk/res-auto">
@@ -51,7 +59,9 @@
     <TextView android:textSize="13.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirStatus" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="1.0dip" android:text="未开始" />
     <TextView android:textSize="11.0sp" android:textColor="?attr/colorOnSurfaceVariant" android:id="@+id/mirFps" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="6.0dip" android:text="" />
 
-    <!-- ★ 两个并排的投屏按钮（2026-10-24 用户要求） -->
+    <!-- ★ 两个并排的投屏按钮（2026-10-24 用户要求）
+         ⚠️ 两者的 style / 尺寸 / 字号必须**完全一致**（颜色由 Kotlin 的
+         styleMirrorLinkButton 统一覆盖，两个按钮同色；禁用态变灰也由它负责）。 -->
     <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="4.0dip">
         <Button android:textSize="14.0sp" style="@style/Widget.PhoneHub.Button.Compact" android:id="@+id/mirBtnStart" android:layout_width="0.0dip" android:layout_height="46.0dip" android:layout_weight="1.0" android:layout_marginEnd="4.0dip" android:text="原始投屏" />
         <Button android:textSize="14.0sp" style="@style/Widget.PhoneHub.Button.Compact" android:id="@+id/mirBtnScrcpy" android:layout_width="0.0dip" android:layout_height="46.0dip" android:layout_weight="1.0" android:layout_marginStart="4.0dip" android:text="scrcpy 投屏" />

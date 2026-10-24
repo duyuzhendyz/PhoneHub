@@ -1086,29 +1086,47 @@ class PhoneHubMirrorService : Service() {
             mirrorStartMs = SystemClock.elapsedRealtime()
             sendResult("正在启动投屏...")
 
-            if (PhoneHubMirrorService.isCaptureVideo(this)) {
+            // 2026-10-24：画面要不要采集 = 链路(capture_video) 且 模式(mirror_mode != 仅音频)。
+            //   仅音频模式下即使选了「原始投屏」链路也不采集画面（任务要求：由本服务保证）。
+            val wantVideo = wantsVideoCapture()
+            if (wantVideo) {
                 if (!setupDisplay()) {
                     sendResult("投屏异常: 创建虚拟屏失败")
                     finishLoop()
                     return
                 }
             } else {
-                // 只传声音：不建虚拟屏、不编码，MediaProjection 只给 AudioPlaybackCapture 用。
+                // 不采集画面：不建虚拟屏、不起编码器。
+                // 两种可能：① scrcpy 链路（画面由电脑端 scrcpy 提供）② 模式=仅音频。
                 capW = 0
                 capH = 0
                 usingH264 = false
-                Log.i(TAG, "画面交给电脑端 scrcpy：手机端跳过画面采集（只传内录音频）")
+                Log.i(TAG, if (PhoneHubMirrorService.isCaptureVideo(this))
+                    "仅音频模式：手机不采集画面（只传内录音频）"
+                else "画面交给电脑端 scrcpy：手机端跳过画面采集（只传内录音频）")
             }
 
             acquireKeepAwake()             // 退后台/灭屏防卡顿：CPU + Wi-Fi 双锁
             startRotationWatch()           // 横竖屏切换时自动重建虚拟屏
 
             startUploaders()
-            if (PhoneHubMirrorService.isCaptureVideo(this)) {
+            if (wantVideo) {
                 startEncoder()             // 优化 #4：编码独立线程（采集不再被编码阻塞）
             }
             startAudioCapture(mp)          // 内部录音：复用同一个 MediaProjection，无需二次授权
-            sendResult("投屏中 · ${capW}x$capH（采集/发送已解耦）")
+            sendResult(
+                if (wantVideo) "投屏中 · ${capW}x$capH（采集/发送已解耦）"
+                else if (PhoneHubMirrorService.isCaptureVideo(this))
+                    "投屏中 · 仅音频（手机不采集画面）"
+                else "投屏中 · 仅音频（画面由电脑端 scrcpy 提供）"
+            )
+
+            // 2026-10-24（Lead 要求）：启动成功后必须**把链路也告诉电脑端**。
+            //   以前只上报 mode，PC 不知道手机是在采集画面（原始链路）还是只传音频
+            //   （scrcpy 链路），于是会出现「手机点的是原始投屏，PC 却去起了 scrcpy」。
+            //   这里和运行中切设置走同一个上报入口（/mode?mode=&video=），video 只由
+            //   capture_video 决定，与 mode 正交、不写死。
+            notifyPcMode(PhoneHubMirrorService.getMirrorMode(this))
 
             mainHandler.postDelayed({
                 // 只在"调试信息开"时提示：这是排查用的话术，平时不该冒出来。
@@ -2193,6 +2211,14 @@ class PhoneHubMirrorService : Service() {
     fun requestRebuildDisplay() {
         mainHandler.post {
             if (!isRunning) return@post
+            // ⚠️ 2026-10-24：不采集画面时（scrcpy 链路 / 仅音频）**绝不能**重建虚拟屏。
+            //    这个函数除了改清晰度，还会被**旋转监听**触发（每秒轮询兜底），
+            //    以前只判 isRunning，结果 scrcpy 链路上转一下手机就会 teardown+setup，
+            //    凭空建出虚拟屏开始上传画面 —— 用户选的 scrcpy 链路被悄悄改回原始投屏。
+            if (!wantsVideoCapture()) {
+                Log.i(TAG, "当前不采集画面（scrcpy 链路 / 仅音频），跳过重建虚拟屏")
+                return@post
+            }
             // ⚠️ 串行化（2026-10-19）：重建要几百毫秒（teardown + setup + 编码器 configure），
             //   期间如果又排进来一次（旋转抖动 / 连续改设置），两次 teardown/setup 会交错，
             //   表现为「窗口乱闪、帧率忽高忽低」。这里直接丢弃重叠请求 ——
@@ -2375,35 +2401,78 @@ class PhoneHubMirrorService : Service() {
     fun isMirrorRunning(): Boolean = isRunning
 
     /**
-     * 运行中按新设置"重新开始投屏"：重读 清晰度/音质/模式，重建虚拟屏、重启音频采集。
-     * 不销毁服务、复用 MediaProjection 授权，但效果等同重新开始，
-     * 电脑端会按新的参数重新接收（仅音频时还会把残留画面换成占位图）。
+     * 本次是否**真的**要采集画面（2026-10-24，两条正交开关）。
+     *
+     *   · `capture_video`（**链路**）：true = 原始投屏（手机采集画面 → /upload），
+     *     false = scrcpy 投屏（画面由电脑端 scrcpy 提供，手机只传内录音频）。
+     *   · `mirror_mode`（**模式**）：0 音视频 / 1 仅音频 / 2 仅画面。
+     *
+     * 「仅音频」模式下画面本来就不该要 —— 此时链路怎么选都视作**不采集**。
+     * 所有"要不要建虚拟屏/起编码器"的地方都必须走这里，别再单独读 isCaptureVideo：
+     * 否则 scrcpy 链路下只要转一下屏幕（旋转监听会请求重建虚拟屏），
+     * 就会凭空建出虚拟屏开始上传画面，等于把用户选的链路悄悄改回原始投屏。
+     */
+    private fun wantsVideoCapture(): Boolean =
+        PhoneHubMirrorService.isCaptureVideo(this) && mirrorMode != MODE_AUDIO_ONLY
+
+    /**
+     * 运行中应用新设置（ACTION_APPLY_SETTINGS）：重读 清晰度、音质、模式、**链路**，
+     * **按需**建或拆虚拟屏、重启音频采集。
+     *
+     * 2026-10-24 改造（用户要求「切链路不许重启服务」）：
+     *   以前界面上切链路（原始 ↔ scrcpy）走的是「停服务 → 等 900ms → 起服务」整轮重启，
+     *   表现为断流重连、电脑端窗口重开、状态行闪一遍。
+     *   其实两条链路的差别只有**要不要虚拟屏 + 硬件编码器**，而重建动作天然是单向的：
+     *     · scrcpy → 原始：旧虚拟屏本来就不存在，直接新建 → 不存在"闪断"；
+     *     · 原始 → scrcpy：直接拆掉虚拟屏/编码器，没有需要新建的东西；
+     *     · 同一链路内改清晰度/方向/模式：保留原来的"拆旧建新"。
+     *   音频链路（复用同一个 MediaProjection）全程只断几十毫秒，电脑端无需重连。
      */
     private fun applySettingsAndRebuild() {
         if (!isRunning) return
         mainHandler.post {
             if (!isRunning) return@post
-            sendResult("正在按新设置重新投屏…")
+            sendResult("正在应用新设置…")
             // 重新读取全部设置
             currentJpegQuality = PhoneHubMirrorService.getCurrentJpegQuality(this)
             currentMaxFrameSize = PhoneHubMirrorService.getCurrentMaxFrameSize(this)
             currentAudioSampleRate = PhoneHubMirrorService.getCurrentAudioSampleRate(this)
             currentAudioChunkMs = PhoneHubMirrorService.getCurrentAudioChunkMs(this)
             mirrorMode = PhoneHubMirrorService.getMirrorMode(this)
-        showDebugInfo = PhoneHubMirrorService.getDebugInfo(this)   // 调试信息开关（默认关）
+            showDebugInfo = PhoneHubMirrorService.getDebugInfo(this)   // 调试信息开关（默认关）
 
-            // 重启音频采集（音质在启动时读取，必须重启才生效）
+            val wantVideo = wantsVideoCapture()
+            val hasDisplay = virtualDisplay != null
+            Log.i(
+                TAG,
+                "[应用设置] capture_video=${PhoneHubMirrorService.isCaptureVideo(this)}" +
+                    " mode=$mirrorMode → 采集画面=$wantVideo（当前${if (hasDisplay) "有" else "无"}虚拟屏）"
+            )
+
+            // ① 重启音频采集（音质/块大小在启动时读取，必须重启才生效；几十毫秒）
             stopAudioCapture()
-            // 重建虚拟屏（清晰度/分辨率/屏幕方向可能都变了）
-            teardownDisplay()
-            if (!setupDisplay()) {
-                sendResult("重建虚拟屏失败，停止投屏")
-                // P1-4：用 stopMirror 而非 finishLoop——前面已发过帧，
-                // PC 端必须收到 /stop 否则一直显示"等待画面"。
-                stopMirror()
-                return@post
+
+            // ② 画面：按新链路/模式**按需**建或拆虚拟屏
+            if (wantVideo) {
+                // 同一链路内改清晰度/方向 → 拆旧建新；从 scrcpy 热切过来时无需拆
+                if (hasDisplay) teardownDisplay()
+                if (!setupDisplay()) {
+                    sendResult("重建虚拟屏失败，停止投屏")
+                    // P1-4：用 stopMirror 而非 finishLoop——前面已发过帧，
+                    // PC 端必须收到 /stop 否则一直显示"等待画面"。
+                    stopMirror()
+                    return@post
+                }
+            } else {
+                // 切到 scrcpy 链路 / 仅音频：拆掉虚拟屏 + 硬件编码器，立刻停止产帧。
+                // 没有旧帧要"等新画面接上"，所以直接拆即可（比先建后拆更省）。
+                if (hasDisplay) teardownDisplay()
+                capW = 0
+                capH = 0
+                Log.i(TAG, "不采集画面（scrcpy 链路 / 仅音频），虚拟屏与编码器已收掉")
             }
-            // 重启音频（仅画面模式也保持与原来一致：照常启动，只是不发送）
+
+            // ③ 重启音频（仅画面模式也保持与原来一致：照常启动，只是不发送）
             try {
                 mediaProjection?.let { startAudioCapture(it) }
             } catch (e: Throwable) {
@@ -2414,20 +2483,40 @@ class PhoneHubMirrorService : Service() {
             //    决定起 1 个（H.264 保序）还是 3 个（JPEG 并行）线程。若不重建，
             //    从 JPEG 切到 H.264 时会残留 3 个并发线程 → 帧序被打乱 → 撕裂复现。
             stopUploaders()
-            startEncoder()
+            if (wantVideo) startEncoder()
             startUploaders()
-            // 通知电脑端当前模式（仅音频 → 它会把残留画面换成占位图）
+            // ④ 通知电脑端当前**模式 + 链路**（video 由 capture_video 决定，与 mode 正交）：
+            //    仅音频 → PC 把残留画面换成占位图；切链路 → PC 据此决定要不要起 scrcpy。
             notifyPcMode(mirrorMode)
-            sendResult("已按新设置重新投屏 · ${capW}x$capH")
+            sendResult(
+                when {
+                    wantVideo -> "已按新设置重新投屏 · ${capW}x$capH"
+                    mirrorMode == MODE_AUDIO_ONLY -> "已按新设置重新投屏 · 仅音频（手机不采集画面）"
+                    else -> "已按新设置重新投屏 · 仅音频（画面由电脑端 scrcpy 提供）"
+                }
+            )
         }
     }
 
-    /** 通知每台电脑当前投屏模式（0=音视频 1=仅音频 2=仅画面） */
+    /**
+     * 通知每台电脑当前的 **模式 + 链路**（2026-10-24 起两个参数一起上报）。
+     *
+     *   `mode`  = 0 音视频 / 1 仅音频 / 2 仅画面（=要不要声音/画面）
+     *   `video` = 1 原始投屏链路（手机采集画面并上传，PC **不该**起 scrcpy）
+     *             0 scrcpy 链路（画面由 PC 端 scrcpy 提供，手机只传内录音频）
+     *
+     * ⚠️ 两个维度**正交**，不要混、不要把 video 写死：
+     *    mode=1（仅音频）时手机不采集画面，但 video 仍要如实上报（原始链路照样是 1），
+     *    PC 侧按 mode 决定要不要画面。只报 mode 的话 PC 不知道手机在不在推画面，
+     *    就会出现「手机点的是原始投屏、PC 却去起了 scrcpy」。
+     */
     private fun notifyPcMode(mode: Int) {
+        val video = if (PhoneHubMirrorService.isCaptureVideo(this)) 1 else 0
+        Log.i(TAG, "[上报 PC] mode=$mode video=$video（1=原始链路 0=scrcpy 链路）")
         Thread {
             for (s in senders) {
                 try {
-                    val conn = URL("${s.base}/mode?mode=$mode")
+                    val conn = URL("${s.base}/mode?mode=$mode&video=$video")
                         .openConnection() as HttpURLConnection
                     conn.requestMethod = "POST"
                     conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")

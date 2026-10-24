@@ -160,6 +160,9 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             for (vv in pageCache.values) AppBackground.applyTo(vv)
             refreshAccentWidgets(rootFrame)
             for (vv in pageCache.values) refreshAccentWidgets(vv)
+            // 上面的通用刷新会把按钮配色重置成单值（投屏页两个链路按钮的**禁用态灰**会丢），
+            // 所以这里按当前配色再套一次（2026-10-24）。
+            mirrorButtonsRefresh?.invoke()
             buildBottomBar()
         } catch (e: Exception) {
         }
@@ -366,7 +369,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     private var mirrorUiBtn: android.widget.Button? = null
     /** 右侧「scrcpy 投屏」按钮（2026-10-24 双按钮方案） */
     private var mirrorScrcpyBtn: android.widget.Button? = null
-    /** 投屏方式下拉（原始投屏中可切换；scrcpy 投屏时禁用） */
+    /** 投屏「模式」下拉（0 音视频 / 1 仅音频 / 2 仅画面）。
+     *  ⚠️ 2026-10-24：与「链路」（capture_video）**正交**，任何链路下都可切换，不再禁用。 */
     private var mirModeSpinner: android.widget.Spinner? = null
     /** 电脑端是否具备 adb（由 pc_status 下发；false 时禁用 scrcpy 按钮） */
     @Volatile private var pcAdbOk: Boolean = false
@@ -553,23 +557,41 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     }
 
     /**
+     * 运行中切换投屏链路（原始 ↔ scrcpy）：**只写设置 + 发 ACTION_APPLY_SETTINGS，服务不重启**。
+     *
+     * 2026-10-24（用户要求「切链路别等 900ms」）：
+     *   旧实现是 stopMirrorFlow() + 900ms + startMirrorFlow() 整轮重启 ——
+     *   断流重连、电脑端窗口重开、状态行闪一遍，用户体感"切一下要等两秒"。
+     *   现在两条链路的差别只有**要不要虚拟屏 + 硬件编码器**，服务里的
+     *   applySettingsAndRebuild() 会按新 capture_video 按需建/拆（见那里的注释），
+     *   音频/MediaProjection 全程不断。链路值由调用方先 setCaptureVideo 写进 prefs。
+     */
+    private fun switchMirrorLink(captureVideo: Boolean, reason: String) {
+        val running = PhoneHubMirrorService.instance?.isMirrorRunning() == true
+        if (!running) {
+            // 没在投屏：只把链路记下来，下次点启动按钮时自然按新链路起
+            LogUtil.scrI("[投屏] 未在投屏，仅记录链路 capture_video=$captureVideo（$reason）")
+            return
+        }
+        LogUtil.scrI("[投屏] 热切换链路（不重启服务）→ capture_video=$captureVideo · $reason")
+        val svc = Intent(this, PhoneHubMirrorService::class.java).apply {
+            action = PhoneHubMirrorService.ACTION_APPLY_SETTINGS
+        }
+        try {
+            startService(svc)
+            setMirrorStatus(if (captureVideo) "正在切换为原始投屏…" else "正在切换为 scrcpy 投屏…")
+        } catch (e: Exception) {
+            LogUtil.scrE("[投屏] 热切换链路失败", e)
+            setMirrorStatus("切换投屏链路失败: ${e.message}")
+        }
+        // 立刻按新链路刷新两个按钮的文案/可用状态（capture_video 已落 prefs，读得到）
+        mirrorButtonsRefresh?.invoke()
+    }
+
+    /**
      * 以投屏服务自身的状态为准。界面里的 mirrorRunning 可能不准
      * （Activity 重建、电脑端下发启动等都可能绕过它）。
      */
-    /**
-     * 不停止"投屏"的前提下换链路：停服务 → 900ms 后按新设置重新起。
-     *
-     * 为什么要重启而不是热切：scrcpy ↔ 原始 的差别是**要不要 VirtualDisplay/编码器**，
-     * 热切需要额外建/拆虚拟屏，容易漏（之前"切了没生效"就是这么来的）。重启最稳。
-     */
-    private fun restartMirrorInPlace(reason: String) {
-        val ip = mirrorPendingIp
-        val port = mirrorPendingPort
-        setMirrorStatus("正在$reason…")
-        stopMirrorFlow()
-        mainUiHandler.postDelayed({ startMirrorFlow(ip, port) }, 900)
-    }
-
     private fun isMirrorRunningActual(): Boolean {
         val svc = PhoneHubMirrorService.instance
         return if (svc != null) svc.isMirrorRunning() else mirrorRunning
@@ -5211,6 +5233,48 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
 
     // ============================== 投屏 ==============================
 
+    /**
+     * 投屏页两个「链路」按钮（原始投屏 / scrcpy 投屏）的统一配色（2026-10-24 用户要求）。
+     *
+     * ① **两个按钮颜色必须完全一致**：都用普通的 applyDarkTheme()（secondary 角色）。
+     *    以前给左按钮 `primary = true`（强调色）、右按钮普通色，看起来像"主操作 vs 次要操作"，
+     *    但它们其实只是"选哪条链路"，是平级关系。
+     * ② **禁用态必须一眼看出不可点**：以前只把 alpha 压到 0.4，深色底上几乎看不出区别。
+     *    这里改成 ColorStateList —— 由控件自己的 `isEnabled` 驱动两套颜色：
+     *      · 可用：底色 = colorSurfaceContainerHigh、文字 = colorOnSurface（与普通按钮一致）
+     *      · 禁用：底色压暗、文字转中灰（饱和度明显降低）+ 描边变淡
+     *    状态由 ColorStateList 自动切换，所以后面只管改 isEnabled，不用每次重刷颜色。
+     */
+    private fun styleMirrorLinkButton(btn: Button) {
+        // 两个按钮同色：都走普通（secondary）角色，谁也不做强调色
+        btn.applyDarkTheme()
+        val normalBg = resolveAttrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh)
+        val normalFg = resolveAttrColor(com.google.android.material.R.attr.colorOnSurface)
+        // 禁用态颜色：深灰底 + 中灰字（明确"不可点"），而不是只靠 alpha 变淡
+        val disabledBg = darkenColor(normalBg, 0.62f)
+        val disabledFg = 0xFF6E7379.toInt()
+        val states = arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf())
+        btn.backgroundTintList =
+            android.content.res.ColorStateList(states, intArrayOf(disabledBg, normalBg))
+        btn.setTextColor(android.content.res.ColorStateList(states, intArrayOf(disabledFg, normalFg)))
+        if (btn is com.google.android.material.button.MaterialButton) {
+            val outline = resolveAttrColor(com.google.android.material.R.attr.colorOutlineVariant)
+            btn.strokeColor = android.content.res.ColorStateList(
+                states, intArrayOf(darkenColor(outline, 0.5f), outline)
+            )
+        }
+    }
+
+    /** 按比例压暗一个颜色（用于生成禁用态底色，避免额外引入 ColorUtils 依赖）。 */
+    private fun darkenColor(color: Int, factor: Float): Int {
+        val f = factor.coerceIn(0f, 1f)
+        return android.graphics.Color.rgb(
+            (android.graphics.Color.red(color) * f).toInt().coerceIn(0, 255),
+            (android.graphics.Color.green(color) * f).toInt().coerceIn(0, 255),
+            (android.graphics.Color.blue(color) * f).toInt().coerceIn(0, 255)
+        )
+    }
+
     private fun getMirrorView(): View {
         val v = LayoutInflater.from(this).inflate(R.layout.page_screen_mirror, null)
 
@@ -5240,24 +5304,30 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         // 投屏页按钮配色统一走这里（角色 tag + 运行时刷新），
         // 否则它们会保持 MaterialButton 自绘样式，跟其它页面完全不是一个颜色。
         // ⚠️ 这里会**覆盖 XML 里的 style**，所以视觉分层以本段为准：
-        //    实心 = 唯一主操作「启动投屏」；其余全用文字按钮（无底色）。
-        v.findViewById<Button>(R.id.mirBtnStart)?.applyDarkTheme(primary = true)
+        //    实心 = 两个「链路」按钮（同色）；其余全用文字按钮（无底色）。
+        // ★★ 2026-10-24（用户要求）两个并排投屏按钮 = **选链路的开关**，不是两个"停止"。
+        //   当前链路由 capture_video 区分（与「模式」下拉**正交**）：
+        //     true  = 原始投屏（手机采集画面 → H.264/JPEG → PC /upload）
+        //     false = scrcpy 投屏（画面走电脑端 scrcpy，手机只传内录音频）
+        //   状态机：
+        //     未投屏      → 左=启动原始 / 右=启动 scrcpy（无 adb 禁用）
+        //     原始投屏中  → 左=停止     / 右=**切到 scrcpy**（热切换，服务不重启）
+        //     scrcpy 中   → 左=**切到原始** / 右=停止
+        mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
+        mirrorScrcpyBtn = v.findViewById(R.id.mirBtnScrcpy)
+        // 两个链路按钮**同色**；禁用态由 styleMirrorLinkButton 里的 ColorStateList 负责
+        // （下面 refreshMirrorBtns 首次执行时就会套上）
+        // 低频/辅助按钮仍是文字按钮（无底色），避免一页里全是实心色块
         v.findViewById<Button>(R.id.mirBtnAccessibility)?.applyFlatStyle()
         v.findViewById<Button>(R.id.mirBtnClearCache)?.applyFlatStyle()
         v.findViewById<Button>(R.id.btnFullscreen)?.applyDarkTheme()
         v.findViewById<Button>(R.id.btnStopPcStream)?.applyFlatStyle()
-        // ★★ 2026-10-24（用户要求）两个并排投屏按钮 = **选链路的开关**，不是两个"停止"。
-        //   当前链路由 capture_video 区分：
-        //     true  = 原始投屏（手机采集画面 → H.264/JPEG → PC /upload）
-        //     false = scrcpy 投屏（画面走电脑端 scrcpy，手机只传内录音频，模式强制仅音频）
-        //   状态机（这轮重点修的就是它，之前两个按钮在"已投屏"时都变成停止，逻辑混乱）：
-        //     未投屏      → 左=启动原始 / 右=启动 scrcpy（无 adb 禁用）
-        //     原始投屏中  → 左=停止     / 右=**切到 scrcpy**（不中断服务，切链路重启）
-        //     scrcpy 中   → 左=**切到原始** / 右=停止
-        mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
-        mirrorScrcpyBtn = v.findViewById(R.id.mirBtnScrcpy)
-        mirrorScrcpyBtn?.applyDarkTheme()
         val refreshMirrorBtns: () -> Unit = {
+            // 两个链路按钮**每次刷新都重套一次配色**（同色 + 禁用态变灰）：
+            // 换背景/强调色时代码会走 refreshPhoneHubButtonTheme() 把按钮的
+            // ColorStateList 重置成单值，禁用态的灰色就没了，这里顺手补回来。
+            mirrorUiBtn?.let { styleMirrorLinkButton(it) }
+            mirrorScrcpyBtn?.let { styleMirrorLinkButton(it) }
             val running = isMirrorRunningActual()
             val capturing = PhoneHubMirrorService.isCaptureVideo(this)   // 当前是否"原始投屏"链路
             mirrorUiBtn?.text = when {
@@ -5267,15 +5337,19 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             }
             val adbOk = pcAdbOk
             mirrorScrcpyBtn?.isEnabled = running && !capturing || adbOk
-            mirrorScrcpyBtn?.alpha = if (mirrorScrcpyBtn?.isEnabled == true) 1f else 0.4f
             mirrorScrcpyBtn?.text = when {
                 !running -> if (adbOk) "scrcpy 投屏" else "scrcpy（无adb）"
                 !capturing -> "停止投屏"
                 else -> if (adbOk) "切到scrcpy" else "scrcpy（无adb）"
             }
-            // scrcpy 投屏时手机不采集画面 → 模式下拉没意义，禁用（避免用户以为切了没生效）
-            mirModeSpinner?.isEnabled = !running || capturing
-            try { mirrorUiBtn?.applyDarkTheme(primary = !running || capturing) } catch (_: Exception) {}
+            // ★ 2026-10-24（用户纠正）：「模式」下拉**不再因为 scrcpy 链路禁用**。
+            //   链路（capture_video）决定画面由谁提供，模式（0/1/2）决定要不要声音/画面，
+            //   两者正交。用户原话："scrcpy 只是个代替原来查看操作手机画面的工具"，
+            //   所以 scrcpy 链路下照样能选音视频/仅音频/仅画面。
+            //   显式置 true：老版本可能把下拉禁用过，退出再进要恢复可用。
+            mirModeSpinner?.isEnabled = true
+            // 按钮颜色恒定（不再按状态在 primary/secondary 之间来回切），
+            // 只有**禁用态**变灰 —— 由上面的 ColorStateList 自动切换，这里无需重刷。
             Unit
         }
         refreshMirrorBtns()
@@ -5284,9 +5358,9 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             val capturing = PhoneHubMirrorService.isCaptureVideo(this)
             when {
                 running && capturing -> stopMirrorFlow()          // 停止
-                running && !capturing -> {                        // scrcpy → 原始
+                running && !capturing -> {                        // scrcpy → 原始（热切换，不重启服务）
                     PhoneHubMirrorService.setCaptureVideo(this, true)
-                    restartMirrorInPlace("切到原始投屏")
+                    switchMirrorLink(true, "切到原始投屏")
                 }
                 else -> {                                         // 未投屏 → 启动原始
                     PhoneHubMirrorService.setCaptureVideo(this, true)
@@ -5308,19 +5382,17 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                     Toast.makeText(this, "电脑没有 adb 连接，scrcpy 投屏不可用",
                         Toast.LENGTH_SHORT).show()
                 }
-                running && capturing -> {                         // 原始 → scrcpy
-                    // 用户要求：正在原始投屏时开 scrcpy，要**立刻把原始投屏切成仅音频**
+                running && capturing -> {                         // 原始 → scrcpy（热切换，不重启服务）
+                    // ★ 2026-10-24（用户纠正）：切链路**不许动「模式」**。
+                    //   以前这里强制 setMirrorMode(仅音频) 并把下拉拨过去，
+                    //   导致"仅 scrcpy 方式为什么没法切换投屏模式"。
+                    //   现在只切链路，模式沿用用户在下拉里选的值（prefs 里已经是它）。
                     PhoneHubMirrorService.setCaptureVideo(this, false)
-                    PhoneHubMirrorService.setMirrorMode(
-                        this, PhoneHubMirrorService.MODE_AUDIO_ONLY)
-                    mirModeSpinner?.setSelection(PhoneHubMirrorService.MODE_AUDIO_ONLY)
-                    restartMirrorInPlace("切到 scrcpy 投屏（原始链路转仅音频）")
+                    switchMirrorLink(false, "切到 scrcpy 投屏")
                 }
                 else -> {                                         // 未投屏 → 启动 scrcpy
                     PhoneHubMirrorService.setCaptureVideo(this, false)
-                    PhoneHubMirrorService.setMirrorMode(
-                        this, PhoneHubMirrorService.MODE_AUDIO_ONLY)
-                    mirModeSpinner?.setSelection(PhoneHubMirrorService.MODE_AUDIO_ONLY)
+                    // 同样不改模式：沿用下拉里用户选的值（启动时按 prefs 生效）
                     startMirrorFlow(null, null)
                 }
             }
@@ -7607,6 +7679,9 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             // 拖动时太重）。切换强调色原本就是这个函数该做的事。
             refreshAccentWidgets(rootFrame)
             for (vv in pageCache.values) refreshAccentWidgets(vv)
+            // 上面的通用刷新会把按钮配色重置成单值（投屏页两个链路按钮的**禁用态灰**会丢），
+            // 所以这里按当前配色再套一次（2026-10-24）。
+            mirrorButtonsRefresh?.invoke()
             buildBottomBar()
         }
         paintTonePreview()
@@ -7977,14 +8052,12 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                     }
                     "restart" -> {
                         // 2026-10-24：画面采集开关变了（例如电脑端 adb 连不上、
-                        // 要回退到自研投屏），必须重启服务才会重建 VirtualDisplay。
-                        if (mirrorRunning) {
-                            val sip = mirrorPendingIp
-                            val sport = mirrorPendingPort
-                            stopMirrorFlow()
-                            android.os.Handler(android.os.Looper.getMainLooper())
-                                .postDelayed({ startMirrorFlow(sip, sport) }, 900)
-                        }
+                        // 要回退到自研投屏）。现在是**热应用**：只发 ACTION_APPLY_SETTINGS，
+                        // 由服务按新的 capture_video 按需建/拆虚拟屏 —— 不再
+                        // "停服务 + 900ms + 起服务"，避免断流重连、电脑端窗口重开。
+                        // （prefs 里的 capture_video 由 ConnectionManager 收到命令时已写好）
+                        applyMirrorSettingsIfRunning()
+                        mirrorButtonsRefresh?.invoke()
                     }
                 }
             }
@@ -8857,12 +8930,15 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (position == PhoneHubMirrorService.getMirrorMode(this@MainActivity)) return
                 PhoneHubMirrorService.setMirrorMode(this@MainActivity, position)
-                // ⚠️ 2026-10-24：切模式必须**重启服务**。
-                //   以前这里是 applyMirrorSettingsIfRunning()（只重建编码/上传线程），
-                //   从"仅音频"切到"音视频"时**根本没有 VirtualDisplay**，于是电脑端
-                //   一直显示"仅音频"、画面永远不来 —— 这就是用户报的现象。
+                // 2026-10-24：切模式**不再重启服务**，走热应用（ACTION_APPLY_SETTINGS）。
+                //   服务里的 applySettingsAndRebuild() 会按
+                //   wantVideo = capture_video && mode != 仅音频
+                //   **按需**建/拆虚拟屏：从"仅音频"切回"音视频"时会新建虚拟屏（原来担心
+                //   "没有 VirtualDisplay、画面永远不来"的问题在那边已经解决），
+                //   所以不需要再停服务+900ms+起服务（用户要求切链路/模式都不许停顿）。
+                //   模式与链路正交：scrcpy 链路下改模式同样生效（要不要声音/画面）。
                 if (isMirrorRunningActual()) {
-                    restartMirrorInPlace("切换投屏方式")
+                    applyMirrorSettingsIfRunning()
                     mirrorButtonsRefresh?.invoke()
                 }
             }

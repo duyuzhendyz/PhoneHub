@@ -113,6 +113,14 @@ def _log(msg):
         pass
 
 
+def _safe_cmd(win, cmd):
+    """媒体面板按钮 → 下发给手机（失败静默，别把 UI 崩了）。"""
+    try:
+        win._main_cmd(cmd)
+    except Exception:
+        pass
+
+
 def _secret_token():
     """与主服务/5423 同一份令牌。
 
@@ -1084,9 +1092,28 @@ class LiveWindow(QWidget):
         # 画面区（吃掉所有剩余空间）
         self.view = MirrorView(self)
         root.addWidget(self.view, 1)
+        if getattr(self, "media_panel", None) is not None:
+            root.addWidget(self.media_panel, 1)
 
         # 「投屏B」的宿主容器：scrcpy 自己的窗口会被 SetParent 到它里面
         # （2026-10-22 用户要求：投屏B 的画面要显示在**原来这个窗口**里）
+        # ★ 2026-10-24（用户要求）：**仅音频**时这里显示媒体控制界面
+        #   （封面虚化背景 + 封面 + 上一曲/暂停/下一曲 图标按钮），
+        #   取代原来那张"仅音频模式·无画面"占位图。
+        self.media_panel = None
+        try:
+            from media_panel import MediaPanel as _MP
+            self.media_panel = _MP(self)
+            self.media_panel.setVisible(False)
+            self.media_panel.prevClicked.connect(
+                lambda: _safe_cmd(self, "media_prev"))
+            self.media_panel.playPauseClicked.connect(
+                lambda: _safe_cmd(self, "media_play_pause"))
+            self.media_panel.nextClicked.connect(
+                lambda: _safe_cmd(self, "media_next"))
+        except Exception as _e:
+            _log("[媒体面板] 创建失败: %r" % (_e,))
+
         self.scrcpy_host = QWidget(self)
         self.scrcpy_host.setStyleSheet("background:#000;")
         self.scrcpy_host.setVisible(False)
@@ -1190,6 +1217,19 @@ class LiveWindow(QWidget):
         self.rec_state = False
         self._last_status_poll = 0.0
         self._last_theme_poll = 0.0
+        # ★ 2026-10-24（问题A）：手机当前走哪条**链路** —— 服务端 /status 的 capture_video。
+        #   True  = 原始投屏（手机采集画面 → POST /upload → /stream → 本窗口 view 显示）
+        #   False = scrcpy 链路（画面由电脑端 scrcpy 提供，手机只传内录音频）
+        #   None  = 还没问到服务端（启动瞬间），**按未知处理**，等后台探测再定。
+        self._capture_video = None
+        # 连续两次轮询都报「原始链路」才动作：手机上报瞬间的抖动不该让 scrcpy 反复起停
+        self._cv_true_hits = 0
+        # 是否已经切到「原始投屏链路」形态（画面区可见、scrcpy 没跑）
+        self._orig_chain = False
+        # ── 双向跟随（问题B）的基准值：两侧窗口上一次的**外层矩形** ──
+        self._sync_last_shell = None      # 本窗口 GetWindowRect (x, y, w, h)
+        self._sync_last_scrcpy = None     # scrcpy 窗口 GetWindowRect
+        self._last_sync_src = None        # "shell"=本窗口驱动 / "scrcpy"=scrcpy 驱动（防回环）
 
         self.setContextMenuPolicy(Qt.NoContextMenu)
         self._place_right()
@@ -1333,6 +1373,8 @@ class LiveWindow(QWidget):
     def toggle_scrcpy(self):
         """按钮：开/关投屏B。"""
         if getattr(self, "_scrcpy_proc", None) is not None:
+            # 用户主动关 → 记住，别让 _poll_status 的"链路切到 scrcpy 自动拉起"把它又拉起来
+            self._scrcpy_user_closed = True
             self._stop_scrcpy()
         else:
             self._start_scrcpy()
@@ -1342,6 +1384,8 @@ class LiveWindow(QWidget):
     #     定时器不会触发，表现为"探测完了却什么都不发生"（实测 30 秒无回退）。
     _probe_ok = pyqtSignal(str)
     _probe_fail = pyqtSignal()
+    # ★ 问题A：后台探测发现手机走**原始投屏链路** → 不起 scrcpy，直接把画面区显示出来
+    _probe_original = pyqtSignal()
 
     def _start_scrcpy(self):
         """UI 线程：只做**不阻塞**的判断，然后交给后台线程去探测 adb。"""
@@ -1354,6 +1398,14 @@ class LiveWindow(QWidget):
             except Exception:
                 pass
             self._show_now("仅音频模式（不跑 scrcpy）")
+            return
+        # ★ 问题A（2026-10-24 用户）：**只有 scrcpy 链路才起 scrcpy**。
+        #   手机点的是「原始投屏」时（服务端 capture_video=True），画面由手机采集上传，
+        #   走 /upload → /stream → 本窗口 view；这里再拉 scrcpy 就是双份画面
+        #   （用户看到的正是"手机点了原始投屏，PC 却起了 scrcpy"）。
+        if getattr(self, "_capture_video", None) is True:
+            self._enter_original_chain("手机是原始投屏链路，不起 scrcpy",
+                                      toast="手机是原始投屏链路：不启动 scrcpy，本窗口显示画面")
             return
         if not self._scrcpy_exe():
             try:
@@ -1369,6 +1421,12 @@ class LiveWindow(QWidget):
 
     def _probe_and_spawn(self):
         """后台线程：找设备（必要时 adb connect），然后回 UI 线程真正拉起 scrcpy。"""
+        # ★ 问题A：先**现问一次**服务端手机走哪条链路。
+        #   启动瞬间 _poll_status 还没跑过（_capture_video 是 None），只看内存值会误起 scrcpy。
+        #   （HTTP 请求可以阻塞，这里本来就是后台线程。）
+        if self._fetch_capture_video() is True:
+            self._probe_original.emit()
+            return
         serial = None
         try:
             serial = self._pick_serial()
@@ -1378,6 +1436,24 @@ class LiveWindow(QWidget):
             self._probe_fail.emit()
             return
         self._probe_ok.emit(str(serial))
+
+    def _fetch_capture_video(self):
+        """问服务端 /status：手机当前链路。True=原始投屏 / False=scrcpy / None=问不到。
+
+        ⚠️ 这是**阻塞** HTTP（timeout=2），只能在后台线程里调，别在 UI 线程里用。
+        """
+        try:
+            d = requests.get(BASE + "/status", timeout=2, headers=AUTH_HDR).json()
+        except Exception:
+            return None
+        v = d.get("capture_video")
+        return None if v is None else bool(v)
+
+    def _on_probe_original(self):
+        """UI 线程：后台探测发现手机走原始投屏链路 → 不起 scrcpy，显示画面区收 /stream。"""
+        self._capture_video = True
+        self._enter_original_chain("后台探测到手机走原始投屏链路",
+                                   toast="手机是原始投屏链路：不启动 scrcpy，本窗口显示画面")
 
     def _on_scrcpy_no_device(self):
         try:
@@ -1447,6 +1523,12 @@ class LiveWindow(QWidget):
         self._scrcpy_docked = False
         self._scrcpy_following = True
         self._follow_ready = False
+        # 起 scrcpy 就说明现在不是「原始投屏链路」形态；双向跟随的基准也清零重来
+        self._orig_chain = False
+        self._cv_true_hits = 0
+        self._sync_last_shell = None
+        self._sync_last_scrcpy = None
+        self._last_sync_src = None
         if not hasattr(self, "_follow_timer"):
             self._follow_timer = QTimer(self)
             self._follow_timer.timeout.connect(self._follow_scrcpy)
@@ -1540,6 +1622,51 @@ class LiveWindow(QWidget):
         try:
             self.show()
             self.toast_msg.emit("scrcpy 没起来（看 ~/PhoneHub/data/live_window.log）", 6.0)
+        except Exception:
+            pass
+
+    def _enter_original_chain(self, reason, toast=None):
+        """切到「原始投屏链路」形态：**不起 scrcpy**，本窗口画面区直接收 /stream。
+
+        ⚠️ 与 `_fallback_selfbuilt` 的分工（别搞混，也别合并）：
+          · `_fallback_selfbuilt` = adb/scrcpy **连不上**时的兜底：要 POST /fallback?on=1
+            让服务端恢复收帧，还要 `mirror_video on=1` 让手机重新开始采集；
+          · 本函数 = 用户**主动**选的原始链路（服务端 capture_video=True）：手机本来就在
+            采集上传，`_discard_video()` 会自动收帧，所以这里只需要「收掉 scrcpy + 显示画面区」。
+
+        收 scrcpy 必须用 `quiet=True`：默认路径会 `_main_cmd("mirror_stop")` 通知手机
+        停止投屏 —— 而手机正是要在这条链路上继续投屏，那样会把用户的投屏直接掐掉。
+        """
+        was_running = getattr(self, "_scrcpy_proc", None) is not None
+        if was_running:
+            self._stop_scrcpy(quiet=True)
+        self._orig_chain = True
+        # 已经处理过这一轮，别让 tick() 的防抖计数再触发一次同样的动作
+        self._cv_true_hits = max(getattr(self, "_cv_true_hits", 0), 2)
+        try:
+            _log("[链路] 原始投屏链路：%s" % reason)
+        except Exception:
+            pass
+        # 画面区 = view（scrcpy 模式会把它藏掉、把 scrcpy_host 顶上），这里还原回来
+        try:
+            self.scrcpy_host.setVisible(False)
+            self.view.setVisible(True)
+            self.top_bar_row.setVisible(True)
+            self.bottom_bar.setVisible(True)
+            self.swipe_btn.setVisible(True)      # 两点滑动属于自研画面链路
+            self.scrcpy_btn.setText("投屏B · scrcpy H.265")
+        except Exception:
+            pass
+        if toast or was_running:
+            try:
+                self.toast_msg.emit(
+                    toast or "手机切到原始投屏链路：已停止 scrcpy", 4.0)
+            except Exception:
+                pass
+        # 窗口被 scrcpy 模式藏起来过 → 现在必须露面（否则用户只看到 scrcpy 没了、窗口也没了）
+        try:
+            if not self.isVisible():
+                self._show_now("原始投屏链路：%s" % reason)
         except Exception:
             pass
 
@@ -1962,20 +2089,128 @@ class LiveWindow(QWidget):
         except Exception:
             pass
 
-    def _scrcpy_rect(self, hwnd):
+    def _win_rect(self, hwnd):
+        """取任意窗口的**外层**矩形 (x, y, w, h)；失败返回 None。
+
+        ⚠️ 必须用 Win32 `GetWindowRect` 而不是 Qt 的 geometry/frameGeometry：
+        这里要拿去和 scrcpy 的 GetWindowRect 逐像素比较，两边的坐标系必须同源
+        （Qt 的 geometry 是**客户区**，还带着 DPI 换算，混用会永远差一个标题栏高度）。
+        """
         import ctypes
         from ctypes import wintypes
         r = wintypes.RECT()
         if not ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(r)):
             return None
-        return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        return (int(r.left), int(r.top),
+                int(r.right - r.left), int(r.bottom - r.top))
+
+    def _scrcpy_rect(self, hwnd):
+        """scrcpy 窗口的外层矩形（就是 _win_rect，保留这个名字方便读）。"""
+        return self._win_rect(hwnd)
+
+    def _canvas_offsets(self):
+        """画布区（view）相对本窗口**客户区**原点的偏移 + 下方剩余高度。
+
+        返回 (dx, dy, dbottom)：
+          · 画布左上 = 客户区左上 + (dx, dy)      （dy = 顶部状态条高度）
+          · 客户区高 = dy + 画布高 + dbottom      （dbottom = 底部按钮区高度）
+        即「画布区 = 本窗口客户区 − top_bar_row − bottom_bar」（任务要求的口径）。
+        """
+        view_tl = self.view.mapToGlobal(self.view.rect().topLeft())
+        win_tl = self.mapToGlobal(self.rect().topLeft())     # 客户区左上角
+        dx = int(view_tl.x() - win_tl.x())
+        dy = int(view_tl.y() - win_tl.y())
+        dbottom = max(int(self.height()) - dy - int(self.view.height()), 0)
+        return dx, dy, dbottom
+
+    def _sync_shell_to_scrcpy(self, rc_scrcpy):
+        """**scrcpy 驱动**：本窗口按 scrcpy 的位置/尺寸重算自己（画布区与它完全重合）。"""
+        sx, sy, sw, sh = rc_scrcpy
+        dx, dy, dbottom = self._canvas_offsets()
+        # 客户区尺寸 = 画布尺寸 + 两侧/上下余量
+        want_cw = sw + 2 * dx
+        want_ch = dy + sh + dbottom
+        # 客户区左上要落在 (sx - dx, sy - dy)
+        want_cx = sx - dx
+        want_cy = sy - dy
+        # 客户区坐标 → 外层矩形坐标（边框换算交给 Qt，别自己猜标题栏高度）
+        fg = self.frameGeometry()
+        geo = self.geometry()
+        fx = geo.x() - fg.x()
+        fy = geo.y() - fg.y()
+        self.setGeometry(int(want_cx) - int(fx), int(want_cy) - int(fy),
+                         max(int(want_cw), 1), max(int(want_ch), 1))
+
+    def _sync_scrcpy_to_shell(self, u, hwnd):
+        """**本窗口驱动**：把 scrcpy 窗口摆到本窗口画布区的屏幕矩形上。"""
+        view_tl = self.view.mapToGlobal(self.view.rect().topLeft())
+        x, y = int(view_tl.x()), int(view_tl.y())
+        w, h = int(self.view.width()), int(self.view.height())
+        if w < 40 or h < 40:          # 还没完成布局，别拿假尺寸去摆人家
+            return
+        # ⚠️ 用 SetWindowPos 直接设**外层矩形**：Qt 的 setGeometry 换算会差一个边框，
+        #    和 GetWindowRect 比就永远"对不齐"（之前踩过）。
+        SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+        u.SetWindowPos(int(hwnd), None, x, y, w, h,
+                       SWP_NOZORDER | SWP_NOACTIVATE)
+
+    def _rearm_owner(self, hwnd):
+        """每秒补一次 owner（SDL 偶尔会把 GWLP_HWNDPARENT 冲掉）。"""
+        _now = time.monotonic()
+        if _now - getattr(self, "_owner_rearm_ts", 0.0) <= 1.0:
+            return
+        self._owner_rearm_ts = _now
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            u.SetWindowLongPtrW.restype = ctypes.c_void_p
+            u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                            ctypes.c_void_p]
+            u.SetWindowLongPtrW(ctypes.c_void_p(int(hwnd)), -8,
+                                ctypes.c_void_p(int(self.winId())))
+        except Exception:
+            pass
+
+    def _decide_sync_src(self, rc_sh, rc_sw):
+        """这一拍该由哪一边驱动？返回 "shell" / "scrcpy" / None（两边都没动 → None）。
+
+        判定规则（`_follow_scrcpy` 的核心，单独抽出来是为了能离屏自验）：
+          · 只有本窗口矩形变了 → "shell"   （用户拖/缩放了 PyQt5 窗口 → scrcpy 跟）
+          · 只有 scrcpy 矩形变了 → "scrcpy"（用户拖/缩放了 scrcpy → 本窗口跟）
+          · 两边都变 → 按上一次的驱动方判（防回环）；首次/未知默认 "scrcpy"（老行为）
+          · 两边都没变 → None，什么都不做
+        """
+        prev_sh = getattr(self, "_sync_last_shell", None)
+        prev_sw = getattr(self, "_sync_last_scrcpy", None)
+        sh_changed = prev_sh is not None and tuple(rc_sh) != tuple(prev_sh)
+        sw_changed = prev_sw is not None and tuple(rc_sw) != tuple(prev_sw)
+        drv = getattr(self, "_last_sync_src", None)
+        if sh_changed and not sw_changed:
+            return "shell"
+        if sw_changed and not sh_changed:
+            return "scrcpy"
+        if sh_changed and sw_changed:
+            return drv if drv in ("shell", "scrcpy") else "scrcpy"
+        if drv is None:
+            return "scrcpy"        # 第一拍 / 刚接管：老行为，壳跟 scrcpy
+        return None
 
     def _follow_scrcpy(self):
-        """**壳跟随 scrcpy**（用户 2026-10-24 明确：PyQt5 窗口大小随 scrcpy 变化）。
+        """**双向跟随**：本窗口 ⇄ scrcpy 窗口（用户 2026-10-24 再定案）。
 
-        scrcpy 是主窗口：用户拖它、缩放它，本窗口按它的位置和尺寸重算自己，
-        保证画布区与 scrcpy 窗口**完全重合**。
-        Z 序交给 owner 关系（见 _follow_attach）；这里只在尺寸/位置**变了**才动窗口，
+        用户原话："scrcpy窗口无法随着pyqt5窗口的移动而移动"。所以两个方向都要跟：
+          · 用户拖动 / 缩放**本窗口** → scrcpy 窗口挪到本窗口画布区上；
+          · 用户拖动 / 缩放 **scrcpy 窗口** → 本窗口按它的位置和尺寸重算自己。
+
+        怎么判断"哪一边是用户改的"：每 tick 用 Win32 GetWindowRect 读两边**外层矩形**，
+        和"上一次记下的值"比较 —— 变了的那边就是被动的（用户拖的，或上次同步的结果）。
+        用 `_last_sync_src` 记住上一次是谁驱动，两边同时变时按它判（防回环）。
+
+        防回环的关键**不是**只靠那个标记：每次用 SetWindowPos / setGeometry 改完窗口后，
+        立刻把两边的**实际矩形**重新记成基准（见函数末尾）。这样下一拍不会把
+        "我自己刚做的改动"误判成"用户又拖了另一边"，否则两边会来回互相顶、窗口狂抖。
+
+        Z 序交给 owner 关系（见 _follow_attach）；矩形没变就什么都不做，
         不再每 5ms 无脑 SetWindowPos（那会让 SDL 窗口反复处理 WM_WINDOWPOSCHANGED → 卡）。
         """
         proc = getattr(self, "_scrcpy_proc", None)
@@ -2010,62 +2245,61 @@ class LiveWindow(QWidget):
             if not getattr(self, "_follow_ready", False):
                 self._follow_attach(hwnd)
                 self._follow_ready = True
-                _log("[投屏B] scrcpy 窗口已接管：壳跟随 scrcpy 尺寸")
-            rc = self._scrcpy_rect(hwnd)
-            if not rc:
-                return
-            sx, sy, sw, sh = rc
-            if sw < 40 or sh < 40:
-                return
-            # scrcpy 被最小化 → 本窗口跟着藏
+                # 刚接管：基准清零 → 第一拍按老行为「壳跟 scrcpy」对齐一次
+                self._sync_last_shell = None
+                self._sync_last_scrcpy = None
+                _log("[投屏B] scrcpy 窗口已接管：本窗口与 scrcpy **双向**跟随")
+            # scrcpy 被最小化 → 本窗口跟着藏（恢复可见后自动补对齐）
             if bool(u.IsIconic(int(hwnd))):
                 if self.isVisible():
                     self.setVisible(False)
                 return
+            rc_sw = self._scrcpy_rect(hwnd)
+            if not rc_sw:
+                return
+            if rc_sw[2] < 40 or rc_sw[3] < 40:
+                return
             if not self.isVisible():
                 self.setVisible(True)
-            # 画布区（= scrcpy 窗口）与窗口客户区原点的偏移
-            view_tl = self.view.mapToGlobal(self.view.rect().topLeft())
-            win_tl = self.mapToGlobal(self.rect().topLeft())
-            dx = int(view_tl.x() - win_tl.x())
-            dy = int(view_tl.y() - win_tl.y())
-            # 客户区尺寸 = scrcpy 尺寸 + 偏移（保证画布区正好等于 scrcpy）
-            want_cw = sw + 2 * dx
-            want_ch = sh + dy + max(int(self.height()) - int(self.view.height()) - dy, 0)
-            # 客户区左上应该落在 (sx - dx, sy - dy)
-            want_cx = sx - dx
-            want_cy = sy - dy
-            # 换成外层矩形（Qt 处理边框换算；只在变化时调）
-            fg = self.frameGeometry()
-            geo = self.geometry()
-            fx = geo.x() - fg.x()
-            fy = geo.y() - fg.y()
-            key = (want_cx, want_cy, want_cw, want_ch)
-            if key == getattr(self, "_follow_last", None):
+            self_hwnd = int(self.winId())
+            # 本窗口被最小化时别参与：最小化后 GetWindowRect 是 (-32000,-32000) 的假值
+            if bool(u.IsIconic(self_hwnd)):
                 return
-            self._follow_last = key
-            self.setGeometry(int(want_cx) - int(fx), int(want_cy) - int(fy),
-                             int(want_cw), int(want_ch))
-            # 每秒补一次 owner（SDL 偶尔会把 GWLP_HWNDPARENT 冲掉）
-            _now = time.monotonic()
-            if _now - getattr(self, "_owner_rearm_ts", 0.0) > 1.0:
-                self._owner_rearm_ts = _now
-                try:
-                    u.SetWindowLongPtrW(ctypes.c_void_p(int(hwnd)), -8,
-                                        ctypes.c_void_p(int(self.winId())))
-                except Exception:
-                    pass
+            rc_sh = self._win_rect(self_hwnd)
+            if not rc_sh:
+                return
+
+            drv = self._decide_sync_src(rc_sh, rc_sw)
+            if drv is None:
+                # 两边都没动 → 只补 owner，收工
+                self._rearm_owner(hwnd)
+                return
+
+            if drv == "shell":
+                self._sync_scrcpy_to_shell(u, hwnd)
+            else:
+                self._sync_shell_to_scrcpy(rc_sw)
+            self._last_sync_src = drv
+            # ⚠️ 防回环的收尾：把刚刚程序改出来的**实际矩形**记成新基准。
+            self._sync_last_shell = self._win_rect(self_hwnd)
+            self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
+            self._rearm_owner(hwnd)
         except Exception as e:
             if not getattr(self, "_follow_err_logged", False):
                 self._follow_err_logged = True
                 _log("[投屏B] 跟随失败: %r" % (e,))
 
-    def _stop_scrcpy(self):
+    def _stop_scrcpy(self, quiet=False):
         """关掉投屏B：结束 scrcpy 进程，并**通知手机停止投屏**（用户 2026-10-24 要求双向）。
 
         注意：scrcpy 正常退出（用户关窗）也走这里，所以"电脑端停 → 手机停"自动成立。
+
+        quiet=True：**不通知手机**停投屏，只把 scrcpy 收掉。
+                   用于「手机改走原始投屏链路，画面改由手机采集」——
+                   那条链路下手机必须继续投屏，发 mirror_stop 会把它掐掉。
         """
-        if getattr(self, "_scrcpy_following", False) or getattr(self, "_selfbuilt", False):
+        if not quiet and (getattr(self, "_scrcpy_following", False)
+                          or getattr(self, "_selfbuilt", False)):
             try:
                 self._main_cmd("mirror_stop")
                 _log("[投屏B] 已通知手机停止投屏")
@@ -2108,6 +2342,10 @@ class LiveWindow(QWidget):
             self.scrcpy_btn.setText("投屏B · scrcpy H.265")
         except Exception:
             pass
+        # 双向跟随的基准清零：下次起 scrcpy 重新对齐（见 _follow_scrcpy）
+        self._sync_last_shell = None
+        self._sync_last_scrcpy = None
+        self._last_sync_src = None
 
     def _c(self, key, default=None):
         try:
@@ -2177,12 +2415,78 @@ class LiveWindow(QWidget):
             return
         self._kb_enabled = bool(on)
 
+    def _apply_media_panel(self, on):
+        """仅音频时切到媒体控制面板（2026-10-24 用户要求）。"""
+        p = getattr(self, "media_panel", None)
+        if p is None:
+            return
+        if on == getattr(self, "_media_panel_on", None):
+            return
+        self._media_panel_on = on
+        try:
+            p.setVisible(bool(on))
+            self.view.setVisible(not on)
+            self.scrcpy_host.setVisible(not on)
+        except Exception:
+            pass
+        if on:
+            self._refresh_media_now_playing()
+
+    def _refresh_media_now_playing(self):
+        """从主程序 58627 取当前播放（含完整封面 base64）喂给面板。"""
+        p = getattr(self, "media_panel", None)
+        if p is None:
+            return
+        try:
+            r = requests.get(MAIN_BASE + "/api/now_playing", timeout=2, headers=AUTH_HDR)
+            info = r.json() if r.status_code == 200 else {}
+        except Exception:
+            info = {}
+        try:
+            p.set_now_playing(info or {}, )
+        except Exception:
+            pass
+
     def _poll_status(self):
         try:
             d = requests.get(BASE + "/status", timeout=3, headers=AUTH_HDR).json()
             self.ctrl_ready = bool((d.get("live") or {}).get("ctrl"))
             self.rec_state = bool(d.get("recording"))
             self._mirror_mode = str(d.get("mirror_mode", "0"))
+            # 仅音频(mode=1) → 显示媒体控制面板，隐藏两块画面区
+            try:
+                self._apply_media_panel(self._mirror_mode == "1")
+                if self._mirror_mode == "1":
+                    self._refresh_media_now_playing()  # 每秒刷一次曲目/封面
+            except Exception:
+                pass
+            # ★ 2026-10-24（用户要求）：链路切到 scrcpy 时，scrcpy 必须跟着起来 ——
+            #   否则"原始投屏中开 scrcpy"会切过去了但没有画面来源。
+            #   防误启：用户主动关掉 scrcpy 时 _scrcpy_user_closed=True，此处不再拉起；
+            #   链路一旦回到原始（capture_video=True）就复位该标记。
+            try:
+                cv = getattr(self, "_capture_video", None)
+                if cv is True:
+                    self._scrcpy_user_closed = False
+                elif cv is False and getattr(self, "_scrcpy_proc", None) is None \
+                        and not getattr(self, "_selfbuilt", False) \
+                        and not getattr(self, "_scrcpy_user_closed", False) \
+                        and self._mirror_mode in ("0", "2"):
+                    _log("[投屏B] 链路切到 scrcpy，自动拉起")
+                    self._start_scrcpy()
+            except Exception:
+                pass
+            # ★ 问题A（2026-10-24）：手机当前**链路**（true=原始投屏 / false=scrcpy）。
+            #   这里只记录（本函数跑在后台线程，**不能**碰控件）；
+            #   真正的动作在 UI 线程 tick() → _check_chain_switch()。
+            #   用「连续 2 次轮询都是 True」做防抖 —— 注意计数**在这里**按轮询累加，
+            #   不能在 tick() 里按 8ms 累加（那样一个采样就够 2 次，等于没防抖）。
+            _cv = d.get("capture_video")
+            self._capture_video = None if _cv is None else bool(_cv)
+            if self._capture_video is True:
+                self._cv_true_hits = getattr(self, "_cv_true_hits", 0) + 1
+            else:
+                self._cv_true_hits = 0
             session = bool(d.get("session"))
             # 键盘转发启用条件（用户要求）：投屏进行中 且 模式为 音视频(0)/仅画面(2)。
             # 仅音频(1)没有画面、通常没有输入场景，不启用。
@@ -2195,6 +2499,38 @@ class LiveWindow(QWidget):
             self._set_kb_enabled(kb_on)
         except Exception:
             pass
+
+    def _check_chain_switch(self):
+        """按服务端 `/status` 的 capture_video 决定用哪条链路（**问题A 的核心**）。
+
+        在 UI 线程（tick）里调。放在 tick() 最前面很关键：scrcpy 跟随模式下
+        tick() 后面的渲染会被整段跳过，但"手机改成了原始投屏"这件事必须照样能处理。
+
+        · True（原始投屏）：连续 2 次轮询都这么说才动作（约 2 秒，防手机上报抖动）
+          → 静默收掉 scrcpy（不通知手机停投屏）+ 把 view 显示出来收 /stream。
+        · False（scrcpy 链路）：复位形态标记，scrcpy 由启动流程 / 按钮重新拉起。
+        """
+        cv = getattr(self, "_capture_video", None)
+        if cv is True:
+            # 连续 2 次 /status 轮询（≈2 秒）都报「原始链路」才动作，防手机上报抖动
+            if getattr(self, "_cv_true_hits", 0) < 2:
+                return
+            if getattr(self, "_scrcpy_proc", None) is not None:
+                self._enter_original_chain("手机切到原始投屏链路（服务端 capture_video=True）")
+            elif not getattr(self, "_orig_chain", False):
+                self._enter_original_chain("手机走原始投屏链路（服务端 capture_video=True）")
+            else:
+                # 已经在这个形态：只需要保证画面区真的露着（被最小化/隐藏后恢复）
+                try:
+                    if not self.view.isVisible():
+                        self.view.setVisible(True)
+                except Exception:
+                    pass
+            return
+        self._cv_true_hits = 0
+        if getattr(self, "_orig_chain", False):
+            # 手机切回 scrcpy 链路：复位标记，让 _start_scrcpy / 按钮能正常拉 scrcpy
+            self._orig_chain = False
 
     # ── 坐标换算 ──
     def _norm(self, x, y):
@@ -2587,6 +2923,8 @@ class LiveWindow(QWidget):
         try:
             self._probe_ok.connect(self._spawn_scrcpy)
             self._probe_fail.connect(self._on_scrcpy_no_device)
+            # ★ 问题A：探测到手机走原始投屏链路 → 不起 scrcpy，直接显示画面区
+            self._probe_original.connect(self._on_probe_original)
         except Exception:
             pass
         try:
@@ -2603,6 +2941,10 @@ class LiveWindow(QWidget):
     def tick(self):
         if not RUNNING:
             return
+        # ★ 问题A（2026-10-24）：链路检查必须放在**最前面** ——
+        #   下面的「scrcpy 跟随模式跳过渲染」会整段 return，
+        #   而"手机改走原始投屏 → 收掉 scrcpy 显示画面区"正是发生在这个状态下。
+        self._check_chain_switch()
         # ★ 2026-10-24（用户反馈"音频传输很卡"）：
         #   scrcpy 在跑时，本窗口的画面区被 scrcpy 完全覆盖，这里再每 8ms 解一帧
         #   自研画面纯属白烧 CPU —— 而音频播放/采集线程和 UI 线程抢的就是这些 CPU。
