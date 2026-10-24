@@ -364,6 +364,15 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     private var mirrorPendingPort = 5423
     private var mirrorUiStatus: TextView? = null
     private var mirrorUiBtn: android.widget.Button? = null
+    /** 右侧「scrcpy 投屏」按钮（2026-10-24 双按钮方案） */
+    private var mirrorScrcpyBtn: android.widget.Button? = null
+    /** 电脑端是否具备 adb（由 pc_status 下发；false 时禁用 scrcpy 按钮） */
+    @Volatile private var pcAdbOk: Boolean = false
+    /** 刷新两个投屏按钮的文案/可用状态 */
+    private var mirrorButtonsRefresh: (() -> Unit)? = null
+    /** adb 状态轮询器（2026-10-24） */
+    private var mirrorAdbPoller: Runnable? = null
+    private val mainUiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var mirrorUiFps: TextView? = null
 
     // 电脑画面的双指缩放/平移（相对"自适应铺满"基准的额外缩放与位移）
@@ -5221,26 +5230,60 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         v.findViewById<Button>(R.id.mirBtnClearCache)?.applyFlatStyle()
         v.findViewById<Button>(R.id.btnFullscreen)?.applyDarkTheme()
         v.findViewById<Button>(R.id.btnStopPcStream)?.applyFlatStyle()
-        // 一个按钮当开关用（原来是"开始投屏/停止投屏"两个并排按钮）
+        // ★ 2026-10-24（用户要求）：两个并排投屏按钮
+        //   左「原始投屏」  = 自研链路（手机采集画面 → /upload），不需要 adb
+        //   右「scrcpy 投屏」= 画面走电脑端 scrcpy（adb），手机只传内录音频
+        //                      没有 adb 时**禁用**
         mirrorUiBtn = v.findViewById(R.id.mirBtnStart)
-        // 进页面先按实际状态校准一次文案（投屏可能还在跑，或刚从电脑端发起）
-        // 2026-10-23 极简化：本页只剩两个按钮，文案也随之改成「连接 / 断开」
-        // （画面由电脑端 scrcpy 提供，手机端只负责把声音传过去）
-        mirrorUiBtn?.text = if (isMirrorRunningActual()) "停止投屏" else "开启投屏"
+        mirrorScrcpyBtn = v.findViewById(R.id.mirBtnScrcpy)
+        mirrorScrcpyBtn?.applyDarkTheme()
+        val refreshMirrorBtns = {
+            val running = isMirrorRunningActual()
+            mirrorUiBtn?.text = if (running) "停止投屏" else "原始投屏"
+            mirrorScrcpyBtn?.text = if (running) "停止投屏" else "scrcpy 投屏"
+            // 没 adb 就禁用 scrcpy 按钮（PC 端通过 pc_status 下发 adbOk）
+            mirrorScrcpyBtn?.isEnabled = running || pcAdbOk
+            mirrorScrcpyBtn?.alpha = if (mirrorScrcpyBtn?.isEnabled == true) 1f else 0.4f
+            mirrorScrcpyBtn?.text = if (running) "停止投屏"
+                else (if (pcAdbOk) "scrcpy 投屏" else "scrcpy（无adb）")
+        }
+        refreshMirrorBtns()
         mirrorUiBtn?.setOnClickListener {
-            // 点了立刻变文案（授权/启停要几秒才有结果，不乐观更新会让人以为没点上）；
-            // 随后 setMirrorStatus 会按服务的真实状态再校准一次，失败时自动翻回去。
             if (isMirrorRunningActual()) {
-                mirrorUiBtn?.text = "开启投屏"
                 stopMirrorFlow()
             } else {
-                mirrorUiBtn?.text = "停止投屏"
-                // 地址传 null → startMirrorFlow 内部按**当前连接方式**自动推导
-                // （WiFi=局域网IP / 隧道=隧道根 / ADB=缓存的局域网IP）。
-                // 原来这里读的是手填的 IP/端口输入框，2026-10-06 按需求删掉了。
+                // 原始投屏：要采集画面
+                PhoneHubMirrorService.setCaptureVideo(this, true)
                 startMirrorFlow(null, null)
             }
+            refreshMirrorBtns()
         }
+        mirrorScrcpyBtn?.setOnClickListener {
+            if (isMirrorRunningActual()) {
+                stopMirrorFlow()
+            } else if (!pcAdbOk) {
+                Toast.makeText(this, "电脑没有 adb 连接，scrcpy 投屏不可用", Toast.LENGTH_SHORT).show()
+            } else {
+                // scrcpy 投屏：画面交给电脑端 scrcpy，手机只传声音
+                PhoneHubMirrorService.setCaptureVideo(this, false)
+                startMirrorFlow(null, null)
+            }
+            refreshMirrorBtns()
+        }
+        mirrorButtonsRefresh = refreshMirrorBtns
+        // 每 2 秒从 pc_status 拉一次 adb 状态 → 刷新 scrcpy 按钮可用性
+        val adbPoller = object : Runnable {
+            override fun run() {
+                val ok = try { ConnectionManager.isPcAdbOk() } catch (_: Exception) { pcAdbOk }
+                if (ok != pcAdbOk) {
+                    pcAdbOk = ok
+                    mirrorButtonsRefresh?.invoke()
+                }
+                mainUiHandler.postDelayed(this, 2000)
+            }
+        }
+        mirrorAdbPoller = adbPoller
+        mainUiHandler.postDelayed(adbPoller, 2000)
         v.findViewById<Button>(R.id.mirBtnClearCache)?.setOnClickListener {
             PhoneHubMirrorService.clearHeldProjection()
             Toast.makeText(this, "已清除授权缓存，下次投屏需要重新授权", Toast.LENGTH_SHORT).show()

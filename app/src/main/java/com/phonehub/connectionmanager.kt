@@ -624,6 +624,12 @@ object ConnectionManager {
         }
     }
 
+    /** 电脑端是否有 adb（pc_status 下发，2026-10-24） */
+    @Volatile
+    private var pcAdbOkState: Boolean = false
+
+    fun isPcAdbOk(): Boolean = pcAdbOkState
+
     fun init(ctx: Context) {
         context = ctx.applicationContext
         loadPawConfig()
@@ -1222,6 +1228,11 @@ object ConnectionManager {
 
         when (action) {
             "pc_status" -> {
+                // 2026-10-24：电脑端是否具备 adb（决定手机页「scrcpy 投屏」按钮能否点）
+                try {
+                    data["adb_ok"]?.jsonPrimitive?.booleanOrNull?.let { pcAdbOkState = it }
+                } catch (_: Exception) {
+                }
                 // 电脑端状态：CPU / 内存 / 累计上传 / 累计下载。
                 // 手机端主页「电脑状态」四宫格消费 _pcStatus 这个流。
                 val cpu = data["cpu"]?.jsonPrimitive?.floatOrNull ?: 0f

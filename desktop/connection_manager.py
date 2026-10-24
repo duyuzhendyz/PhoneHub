@@ -2159,6 +2159,31 @@ class ConnectionManager(QObject):
 
     # ==================== 发送消息 ====================
 
+    def adb_available(self):
+        """本机 adb 上有没有在线设备（5 秒缓存，pc_status 每秒都会调）。
+
+        2026-10-24：手机页「scrcpy 投屏」按钮靠它置灰 —— scrcpy 必须先有 adb。
+        """
+        import time as _t
+        now = _t.monotonic()
+        if now - getattr(self, "_adb_ok_ts", 0.0) < 5.0:
+            return getattr(self, "_adb_ok", False)
+        ok = False
+        try:
+            from toolpaths import ADB as _adb
+            import subprocess as _sp
+            out = _sp.run([_adb, "devices"], capture_output=True, text=True, timeout=5).stdout
+            for line in (out or "").splitlines()[1:]:
+                line = line.strip()
+                if line.endswith("\tdevice") or line.endswith(" device"):
+                    ok = True
+                    break
+        except Exception:
+            ok = False
+        self._adb_ok = ok
+        self._adb_ok_ts = now
+        return ok
+
     def _send_to_phone(self, msg):
         """统一发送方法：根据当前通道选择发送方式"""
         action = msg.get('data', {}).get('action', '未知')
@@ -2213,7 +2238,10 @@ class ConnectionManager(QObject):
         net = psutil.net_io_counters()
         msg = {"token": self.secret_token, "activate": "send", "source": "pc",
                "data": {"action": "pc_status", "cpu": cpu, "memory": mem.percent,
-                        "disk": disk.percent, "net_sent": net.bytes_sent, "net_recv": net.bytes_recv}}
+                        "disk": disk.percent, "net_sent": net.bytes_sent,
+                        "net_recv": net.bytes_recv,
+                        # 2026-10-24：手机页「scrcpy 投屏」按钮靠它决定能不能点
+                        "adb_ok": self.adb_available()}}
         self._send_to_phone(msg)
 
     def _flush_pc_file_queue(self):
