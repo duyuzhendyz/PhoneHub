@@ -1337,6 +1337,12 @@ class LiveWindow(QWidget):
         else:
             self._start_scrcpy()
 
+    #: 后台线程探测 adb 结束后，把结果投递给 UI 线程（2026-10-24）
+    #  ⚠️ 不能在 Python 线程里直接 QTimer.singleShot —— 那个线程没有 Qt 事件循环，
+    #     定时器不会触发，表现为"探测完了却什么都不发生"（实测 30 秒无回退）。
+    _probe_ok = pyqtSignal(str)
+    _probe_fail = pyqtSignal()
+
     def _start_scrcpy(self):
         """UI 线程：只做**不阻塞**的判断，然后交给后台线程去探测 adb。"""
         if getattr(self, "_scrcpy_proc", None) is not None:
@@ -1369,16 +1375,16 @@ class LiveWindow(QWidget):
         except Exception as e:
             _log("[投屏B] 探测 adb 设备失败: %r" % (e,))
         if not serial:
-            QTimer.singleShot(0, lambda: self._on_scrcpy_no_device())
+            self._probe_fail.emit()
             return
-        QTimer.singleShot(0, lambda: self._spawn_scrcpy(serial))
+        self._probe_ok.emit(str(serial))
 
     def _on_scrcpy_no_device(self):
         try:
-            self.toast_msg.emit("adb 上没有在线设备，无法投屏B", 4.0)
+            self.toast_msg.emit("adb 上没有在线设备，回退到自研投屏", 5.0)
         except Exception:
             pass
-        self._show_now("adb 上没有在线设备")
+        self._fallback_selfbuilt("adb 上没有在线设备")
 
     def _spawn_scrcpy(self, serial):
         """UI 线程：真正启动 scrcpy，并开始竖条跟随。"""
@@ -1418,8 +1424,15 @@ class LiveWindow(QWidget):
                 self.toast_msg.emit("启动 scrcpy 失败: %s" % e, 4.0)
             except Exception:
                 pass
-            self._show_now("scrcpy 进程启动失败：%s" % e)
+            self._fallback_selfbuilt("scrcpy 进程启动失败：%s" % e)
             return
+        # 正常起来了 → 确认服务端处于"丢弃画面帧"的 scrcpy 模式
+        self._selfbuilt = False
+        try:
+            requests.post(BASE + "/fallback", params={"on": 0},
+                          timeout=3, headers=AUTH_HDR)
+        except Exception:
+            pass
         try:
             self.scrcpy_btn.setText("■ 关闭投屏B")
             self.swipe_btn.setVisible(False)   # 两点滑动属于自研画面链路，scrcpy 下没有
@@ -1469,6 +1482,50 @@ class LiveWindow(QWidget):
             ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
         except Exception:
             pass
+
+    def _fallback_selfbuilt(self, reason):
+        """adb/scrcpy 实在连不上 → 回退到**最开始那套自研投屏**（用户 2026-10-24 要求）。
+
+        链路：手机 App 采集画面 → 硬编 H.264 / JPEG → POST 5423 `/upload`
+              → 服务端解码写 `_live_jpeg` → `/stream` → 本窗口画面区。
+
+        三步缺一不可：
+          ① 服务端要停止丢弃画面帧（POST /fallback?on=1）
+          ② 手机要恢复画面采集（mirror_video on=1，新版 APK 才支持）
+          ③ 本窗口把画面区重新显示出来（scrcpy 模式是把它藏掉的）
+        """
+        if getattr(self, "_selfbuilt", False):
+            return
+        self._selfbuilt = True
+        try:
+            _log("[投屏B] 回退到自研投屏：%s" % reason)
+        except Exception:
+            pass
+        try:
+            self.toast_msg.emit("adb 连不上，已回退到自研投屏", 6.0)
+        except Exception:
+            pass
+        # ① 服务端恢复收画面帧
+        try:
+            requests.post(BASE + "/fallback", params={"on": 1},
+                          timeout=3, headers=AUTH_HDR)
+        except Exception:
+            pass
+        # ② 手机恢复画面采集 + 确保投屏在跑
+        try:
+            self._main_cmd("mirror_video", {"on": 1})
+            self._main_cmd("mirror_start")
+        except Exception:
+            pass
+        # ③ 把画面区显示出来（scrcpy 模式会把它藏掉）
+        try:
+            self.scrcpy_host.setVisible(False)
+            self.view.setVisible(True)
+            self.top_bar_row.setVisible(True)
+            self.bottom_bar.setVisible(True)
+        except Exception:
+            pass
+        self._show_now("自研投屏回退：%s" % reason)
 
     def _show_fallback_if_no_scrcpy(self):
         """8 秒还没等到 scrcpy 窗口 → 把普通窗口显示出来，别让用户干瞪眼。"""
@@ -2375,6 +2432,12 @@ class LiveWindow(QWidget):
         #   窗口十几秒都不出现（用户在等一个空白屏幕）。改成立刻显示：
         #   先看到窗口（带"无信号"），scrcpy 起来后再被压成左侧竖条。
         self._hide_until_scrcpy = False
+        # 后台线程的探测结果靠信号回到 UI 线程（见 _probe_ok / _probe_fail）
+        try:
+            self._probe_ok.connect(self._spawn_scrcpy)
+            self._probe_fail.connect(self._on_scrcpy_no_device)
+        except Exception:
+            pass
         try:
             self.show()
             self.raise_()

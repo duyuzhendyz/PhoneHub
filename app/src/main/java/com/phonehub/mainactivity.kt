@@ -7876,6 +7876,17 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                     "stop" -> {
                         if (mirrorRunning) stopMirrorFlow()
                     }
+                    "restart" -> {
+                        // 2026-10-24：画面采集开关变了（例如电脑端 adb 连不上、
+                        // 要回退到自研投屏），必须重启服务才会重建 VirtualDisplay。
+                        if (mirrorRunning) {
+                            val sip = mirrorPendingIp
+                            val sport = mirrorPendingPort
+                            stopMirrorFlow()
+                            android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed({ startMirrorFlow(sip, sport) }, 900)
+                        }
+                    }
                 }
             }
         }

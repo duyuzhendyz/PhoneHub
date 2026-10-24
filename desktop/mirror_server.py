@@ -496,6 +496,27 @@ _live_lock = threading.Lock()
 #           不写 _live_jpeg、不合成瓦片；音频链路（/audio*、/record*）完全不受影响。
 #   False → 恢复旧行为（自研 MJPEG/H.264 投屏），仅排障时用。
 SCRCPY_ONLY = True
+# ★ 2026-10-24（用户要求的两级回退）：默认画面走 scrcpy（丢弃手机画面帧）；
+#   但当 live_window 探测到 **adb/scrcpy 实在连不上** 时，会 POST /fallback?on=1，
+#   把这里切成 True —— 服务端恢复接收手机画面（H.264/JPEG → 解码 → _live_jpeg），
+#   也就是**最开始那套自研投屏**。手机端同时被要求恢复画面采集（mirror_video）。
+_selfbuilt_video = False
+
+
+def set_selfbuilt_video(on):
+    """切"自研视频回退"开关（True = 收手机画面帧，走老链路）。"""
+    global _selfbuilt_video
+    _selfbuilt_video = bool(on)
+    print("[投屏] 自研视频回退 =", _selfbuilt_video)
+
+
+def _discard_video():
+    """要不要**丢弃**手机发来的画面帧。
+
+    True  → scrcpy 在跑，画面由 scrcpy 负责，帧直接 204（省 CPU/带宽）
+    False → 回退模式，正常接收并解码，/stream 才有画面
+    """
+    return SCRCPY_ONLY and not _selfbuilt_video
 
 _live_jpeg = None         # 最新一帧的原始 JPEG 字节（整帧路径）
 _live_w = 0
@@ -1235,6 +1256,18 @@ def api_stop():
     return jsonify({"stopped": was})
 
 
+@app.route("/fallback", methods=["POST"])
+def api_fallback():
+    """切换"自研视频回退"开关（2026-10-24）。
+
+    live_window 在 adb/scrcpy 连不上时调用 /fallback?on=1，
+    把画面链路切回最开始那套自研投屏；恢复 scrcpy 时再 /fallback?on=0。
+    """
+    on = request.args.get("on", "1") in ("1", "true", "yes", "on")
+    set_selfbuilt_video(on)
+    return jsonify({"ok": True, "selfbuilt": _selfbuilt_video})
+
+
 @app.route("/mode", methods=["POST"])
 def api_mode():
     """手机运行中切换投屏模式时调用（0=音视频 1=仅音频 2=仅画面）。
@@ -1573,7 +1606,7 @@ def _scrcpy_record_stop():
 @app.route("/record/start", methods=["POST"])
 def record_start():
     """PC 预览窗口的「开始录制」：开始一段新录制（视频按到达帧写，音频同时开新段）"""
-    if SCRCPY_ONLY:
+    if _discard_video():
         # 2026-10-23：画面走 scrcpy，录的是**那扇窗口**（见文件上方 _scrcpy_record_start）
         fn = _scrcpy_record_start()
         if not fn:
@@ -1597,7 +1630,7 @@ def record_start():
 @app.route("/record/stop", methods=["POST"])
 def record_stop():
     """PC 预览窗口的「停止录制」：收尾当前录制（独立 mp3 + 音轨合并进 mp4）"""
-    if SCRCPY_ONLY:
+    if _discard_video():
         fn, dur = _scrcpy_record_stop()
         with _audio_lock:
             _finish_audio_locked()
@@ -2087,7 +2120,7 @@ def upload_frame():
     # ⛔ 2026-10-23：画面交给 scrcpy，这里直接丢弃（见文件顶部 SCRCPY_ONLY）。
     # 手机端已改成「仅音频」模式，正常不会再有画面帧上来；这一层是给
     # 老版本 App / 手滑改回音视频模式兜底的 —— 别让服务端白跑 ffmpeg 解码。
-    if SCRCPY_ONLY:
+    if _discard_video():
         # ⚠️ 这里**不能**用 ip 变量：ip = request.remote_addr 是本函数后面才赋值的，
         #    在它之前引用会变成 UnboundLocalError（2026-10-23 实测，被真实运行时抓到）。
         _note_client(request.remote_addr)
@@ -2471,7 +2504,7 @@ def frame_jpg():
     ⚠️ 方案 A 后瓦片路径下这里返回的是**最后一次整帧**（瓦片包无法当单张图用）；
     要么是首帧，要么是最近一次退回整帧的那张。窗口不用它，仅自检/排障。
     """
-    if SCRCPY_ONLY:
+    if _discard_video():
         return Response(status=204)
     with _live_lock:
         jpg = _live_jpeg

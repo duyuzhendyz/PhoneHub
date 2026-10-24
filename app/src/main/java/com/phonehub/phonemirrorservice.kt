@@ -322,7 +322,27 @@ class PhoneHubMirrorService : Service() {
          *
          * 改回 true 才能恢复自研视频链路（仅排障用）。
          */
-        const val CAPTURE_VIDEO = false
+        /**
+         * ⚠️ 2026-10-24 改成**运行时可切**（原来是编译期常量 false）。
+         *
+         * 两级投屏策略（用户要求）：
+         *   1. 默认可画面走电脑端 scrcpy（adb），手机**不采集画面**，只传内录音频；
+         *   2. adb/scrcpy 实在连不上时，电脑端发 `mirror_video on=1`，
+         *      手机切回**最开始那套自研投屏**（VirtualDisplay → 硬编/JPEG → /upload）。
+         *
+         * 存 prefs 而不是内存变量：服务可能被系统重启，重启后要沿用上次的模式。
+         */
+        private const val KEY_CAPTURE_VIDEO = "capture_video"
+
+        fun isCaptureVideo(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getBoolean(KEY_CAPTURE_VIDEO, false)
+        }
+
+        fun setCaptureVideo(context: Context, on: Boolean) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_CAPTURE_VIDEO, on).apply()
+        }
 
         @Volatile
         var mirrorMode: Int = MODE_BOTH
@@ -1066,7 +1086,7 @@ class PhoneHubMirrorService : Service() {
             mirrorStartMs = SystemClock.elapsedRealtime()
             sendResult("正在启动投屏...")
 
-            if (CAPTURE_VIDEO) {
+            if (PhoneHubMirrorService.isCaptureVideo(this)) {
                 if (!setupDisplay()) {
                     sendResult("投屏异常: 创建虚拟屏失败")
                     finishLoop()
@@ -1084,7 +1104,7 @@ class PhoneHubMirrorService : Service() {
             startRotationWatch()           // 横竖屏切换时自动重建虚拟屏
 
             startUploaders()
-            if (CAPTURE_VIDEO) {
+            if (PhoneHubMirrorService.isCaptureVideo(this)) {
                 startEncoder()             // 优化 #4：编码独立线程（采集不再被编码阻塞）
             }
             startAudioCapture(mp)          // 内部录音：复用同一个 MediaProjection，无需二次授权

@@ -1429,6 +1429,23 @@ object ConnectionManager {
                     data["audio"]?.jsonPrimitive?.intOrNull
                 ))
             }
+            "mirror_set_video" -> {
+                // 2026-10-24（两级回退）：adb/scrcpy 连不上时，电脑端发这个让手机
+                // **恢复画面采集**，退回最开始那套自研投屏（VirtualDisplay → 硬编/JPEG → /upload）。
+                // 只写 prefs；如果服务在跑，再发 restart 让它重建虚拟屏。
+                val on = (data["on"]?.jsonPrimitive?.intOrNull ?: 0) == 1
+                try {
+                    context?.let { PhoneHubMirrorService.setCaptureVideo(it, on) }
+                    android.util.Log.i("PhoneHubMirror", "[投屏] 画面采集(自研回退) = " + on)
+                } catch (_: Exception) {
+                }
+                // 不管服务是否在跑都发 restart：MainActivity 那边会按真实状态决定
+                // "重启服务"还是"直接开始"，这样切换画面采集一定能生效。
+                try {
+                    _mirrorCommand.tryEmit(MirrorCommand("restart"))
+                } catch (_: Exception) {
+                }
+            }
             "mirror_stop" -> {
                 _mirrorCommand.tryEmit(MirrorCommand("stop"))
             }
@@ -1934,6 +1951,23 @@ object ConnectionManager {
                     data["mode"]?.jsonPrimitive?.intOrNull,
                     data["audio"]?.jsonPrimitive?.intOrNull
                 ))
+            }
+            "mirror_set_video" -> {
+                // 2026-10-24（两级回退）：adb/scrcpy 连不上时，电脑端发这个让手机
+                // **恢复画面采集**，退回最开始那套自研投屏（VirtualDisplay → 硬编/JPEG → /upload）。
+                // 只写 prefs；如果服务在跑，再发 restart 让它重建虚拟屏。
+                val on = (data["on"]?.jsonPrimitive?.intOrNull ?: 0) == 1
+                try {
+                    context?.let { PhoneHubMirrorService.setCaptureVideo(it, on) }
+                    android.util.Log.i("PhoneHubMirror", "[投屏] 画面采集(自研回退) = " + on)
+                } catch (_: Exception) {
+                }
+                // 不管服务是否在跑都发 restart：MainActivity 那边会按真实状态决定
+                // "重启服务"还是"直接开始"，这样切换画面采集一定能生效。
+                try {
+                    _mirrorCommand.tryEmit(MirrorCommand("restart"))
+                } catch (_: Exception) {
+                }
             }
             "mirror_stop" -> {
                 // S5: 电脑端请求停止手机投屏
