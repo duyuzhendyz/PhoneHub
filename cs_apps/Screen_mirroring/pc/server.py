@@ -1262,6 +1262,8 @@ def api_stop():
     # 手机点了「停止投屏给电脑」→ 电脑端那块「手机屏幕」预览窗口也应该跟着关掉，
     # 不要留一个停在最后一帧的窗口在那儿（用户明确要求）。
     # 关窗后桌面投屏页的每秒轮询会发现窗口没了并复位自己的按钮状态。
+    # 2026-10-24（用户要求）：手机停止投屏 → 电脑端 scrcpy 窗口也要停
+    _close_scrcpy_window()
     try:
         kill_live_window()
     except Exception:
@@ -2699,6 +2701,26 @@ def is_live_window_open():
     """「手机屏幕」窗口进程是否还活着（用于桌面页检测"关窗口自动停止投屏"）。"""
     global _live_window_proc
     return _live_window_proc is not None and _live_window_proc.poll() is None
+
+
+def _close_scrcpy_window():
+    """给 scrcpy 窗口发 WM_CLOSE，让它自己正常退出（比 taskkill 干净）。
+
+    2026-10-24（用户要求）：手机端点「停止投屏」时，电脑端那扇 scrcpy 窗口也必须关掉，
+    否则会留一个停住的画面窗口在那儿。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.FindWindowW.restype = wintypes.HWND
+        hwnd = u.FindWindowW(None, SCRCPY_WINDOW_TITLE)
+        if hwnd:
+            WM_CLOSE = 0x0010
+            u.PostMessageW(int(hwnd), WM_CLOSE, 0, 0)
+            print("[投屏] 已请求关闭 scrcpy 窗口")
+    except Exception as e:
+        print("[投屏] 关闭 scrcpy 窗口失败:", e)
 
 
 def kill_live_window():

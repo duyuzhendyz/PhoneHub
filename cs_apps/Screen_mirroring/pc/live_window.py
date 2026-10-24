@@ -1422,6 +1422,8 @@ class LiveWindow(QWidget):
             #   本窗口有「实体键盘转发」（keyPressEvent + _KB_KEYMAP）：
             #     按键 → _main_cmd("key") → 58627 → 手机 performKeyInput。
             "--keyboard=disabled",
+            # ★ 2026-10-24（用户再定案）：scrcpy 显示窗口**去掉标题栏**，跟随本窗口
+            "--window-borderless",
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
@@ -1451,13 +1453,16 @@ class LiveWindow(QWidget):
             pass
         # 画面由 scrcpy 负责，手机端只需要把**声音**传过来
         self._main_cmd("mirror_start")
-        # 竖条：贴在 scrcpy 窗口左侧外面，跟随位置/显隐
+        # ★ 2026-10-24（用户再定案）：**不再做竖条**。
+        #   scrcpy 无边框窗口跟随本窗口画布区（Z 序靠 owner 关系，不抢）。
         self._scrcpy_docked = False
-        if not hasattr(self, "_dock_timer"):
-            self._dock_timer = QTimer(self)
-            self._dock_timer.timeout.connect(self._dock_to_scrcpy)
-        self._dock_timer.start(5)
-        self._dock_to_scrcpy()
+        self._scrcpy_following = True
+        self._follow_ready = False
+        if not hasattr(self, "_follow_timer"):
+            self._follow_timer = QTimer(self)
+            self._follow_timer.timeout.connect(self._follow_scrcpy)
+        self._follow_timer.start(5)
+        self._follow_scrcpy()
 
     #: 贴条模式下本窗口的高度
     DOCK_H = 132
@@ -1934,6 +1939,116 @@ class LiveWindow(QWidget):
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
         except Exception:
             pass
+
+    # ── scrcpy 无边框窗口跟随本窗口（2026-10-24 用户再定案，去掉竖条方案）──────
+    #: scrcpy 窗口是否已做过 owner / 扩展样式设置
+    _follow_ready = False
+    #: 是否处于"scrcpy 跟随"模式（供 _poll_status 判断要不要开键盘转发）
+    _scrcpy_following = False
+
+    def _follow_attach(self, hwnd):
+        """把 scrcpy 窗口变成"本窗口的、点得穿的、无边框覆盖层"。
+
+        · GWLP_HWNDPARENT(-8) = 本窗口 → **owned window 永远在 owner 之上**，
+          这是替代"每 5ms 抢 Z 序"的正解；顺便不进任务栏、跟随本窗口显隐。
+        · WS_EX_TRANSPARENT → 鼠标穿透到本窗口（我们自己的 tap/swipe 转发才收得到）
+        · WS_EX_NOACTIVATE  → 点它不抢焦点，键盘始终留在本窗口
+        · WS_EX_TOOLWINDOW  → 不进 Alt+Tab
+        ⚠️ 只改样式、**不 SetParent**（10-22 实测：SetParent 会让 SDL/GL 表面停止绘制→纯黑）。
+        """
+        import ctypes
+        u = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_NOACTIVATE = 0x08000000
+        WS_EX_TOOLWINDOW = 0x00000080
+        try:
+            u.SetWindowLongPtrW.restype = ctypes.c_void_p
+            u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            u.SetWindowLongPtrW(int(hwnd), -8, ctypes.c_void_p(int(self.winId())))
+        except Exception:
+            try:
+                u.SetWindowLongW(int(hwnd), -8, int(self.winId()))
+            except Exception:
+                pass
+        try:
+            ex = u.GetWindowLongW(int(hwnd), GWL_EXSTYLE)
+            u.SetWindowLongW(int(hwnd), GWL_EXSTYLE,
+                             ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        except Exception:
+            pass
+
+    def _follow_scrcpy(self):
+        """每 5ms 把 scrcpy 无边框窗口摆到本窗口客户区的画布区上。
+
+        位置/尺寸由这里负责；Z 序交给 owner 关系（见 _follow_attach），
+        另外每秒补一次 owner（SDL 偶尔会把 GWLP_HWNDPARENT 冲掉）。
+        """
+        proc = getattr(self, "_scrcpy_proc", None)
+        if proc is None:
+            return
+        if proc.poll() is not None:
+            _ran = 0.0
+            try:
+                _ran = time.monotonic() - getattr(self, "_scrcpy_start_ts", 0.0)
+            except Exception:
+                pass
+            if _ran < 3.0:
+                if not getattr(self, "_scrcpy_fail_notified", False):
+                    self._scrcpy_fail_notified = True
+                    try:
+                        self.toast_msg.emit(
+                            "scrcpy 启动失败（退出码 %s），正在回退" % proc.poll(), 5.0)
+                    except Exception:
+                        pass
+                    self._fallback_selfbuilt("scrcpy 启动失败")
+                return
+            self._stop_scrcpy()
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            u.FindWindowW.restype = wintypes.HWND
+            hwnd = u.FindWindowW(None, self.SCRCPY_TITLE)
+            if not hwnd:
+                return
+            if not getattr(self, "_follow_ready", False):
+                self._follow_attach(hwnd)
+                self._follow_ready = True
+                _log("[投屏B] scrcpy 窗口已接管：无边框跟随本窗口")
+            SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+            if (not self.isVisible()) or self.isMinimized():
+                u.ShowWindow(int(hwnd), SW_HIDE)
+                return
+            p = self.mapToGlobal(self.rect().topLeft())
+            w = max(int(self.width()), 1)
+            cut = 0
+            for _n in ("top_bar_row", "bottom_bar"):
+                _wd = getattr(self, _n, None)
+                try:
+                    if _wd is not None and _wd.isVisible():
+                        cut += int(_wd.height())
+                except Exception:
+                    pass
+            h = max(int(self.height()) - cut, 1)
+            SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0010, 0x0040
+            u.ShowWindow(int(hwnd), SW_SHOWNOACTIVATE)
+            u.SetWindowPos(int(hwnd), None, int(p.x()), int(p.y()), w, h,
+                           SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            _now = time.monotonic()
+            if _now - getattr(self, "_owner_rearm_ts", 0.0) > 1.0:
+                self._owner_rearm_ts = _now
+                try:
+                    u.SetWindowLongPtrW.restype = ctypes.c_void_p
+                    u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+                    u.SetWindowLongPtrW(int(hwnd), -8, ctypes.c_void_p(int(self.winId())))
+                except Exception:
+                    pass
+        except Exception as e:
+            if not getattr(self, "_follow_err_logged", False):
+                self._follow_err_logged = True
+                _log("[投屏B] 跟随失败: %r" % (e,))
 
     def _stop_scrcpy(self):
         """关掉投屏B：先解除父子关系再结束 scrcpy 进程。"""
