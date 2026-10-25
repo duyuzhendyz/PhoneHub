@@ -987,7 +987,9 @@ class MirrorView(QLabel):
         self.setWordWrap(True)
         self.setText("等待手机画面\n\n请在手机上点「② 开始投屏录制」")
         self.setObjectName("liveHint")
-        self.setMinimumSize(240, 360)
+        # 2026-10-25：最小高度 360 比「chrome + 横屏画布」还高，
+        # 会让 Qt 把上下两栏挤成 0 高（用户看到的'栏没了'）。降到 120。
+        self.setMinimumSize(240, 120)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._pix = None
         self._down = None           # (x, y, t) 鼠标按下状态，用于判定点击 vs 拖动
@@ -1067,7 +1069,9 @@ class LiveWindow(QWidget):
         # 不会继承主程序的 QApplication 图标，必须自己设一次
         apply_app_icon(self)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
-        self.setMinimumSize(240, 360)
+        # 2026-10-25：最小高度 = 上下两栏 + 一张矮画布（180 = 媒体面板最小高）。
+        # 原来写死 360，横屏时画布只要 ~222 高，360 的底会把两栏压掉。
+        self.setMinimumSize(240, self.CHROME_H + 180)
         self.resize(420, 920)
         self._topmost = False
         self._fullscreen = False
@@ -1535,10 +1539,10 @@ class LiveWindow(QWidget):
             pass
         # 画面由 scrcpy 负责，手机端只需要把**声音**传过来
         self._main_cmd("mirror_start")
-        # 2026-10-25（用户要求）：scrcpy 模式窗口高度要**正好等于 scrcpy**，
-        # 所以先收 chrome，让客户区就是画面区。
+        # 2026-10-25（用户二次纠正）：上下两栏**永远保留**，
+        # scrcpy 只占中间画布区（_sync_scrcpy_to_shell 按 view 矩形摆）。
         try:
-            self._set_chrome_visible(False)
+            self._ensure_chrome_visible()
         except Exception:
             pass
         # ★ 2026-10-24（用户再定案）：**不再做竖条**。
@@ -2448,35 +2452,37 @@ class LiveWindow(QWidget):
         except Exception:
             return False
 
-    def _set_chrome_visible(self, on):
-        """顶部状态条 / 底部按钮栏的显隐。
+    def _ensure_chrome_visible(self):
+        """确保顶部状态条 / 底部按钮栏**可见**，并按新的画布高度重算窗口。
 
-        2026-10-25（用户要求）：**画面类形态都要占满窗口** ——
-        仅音频面板要铺满；scrcpy 模式下窗口高度要正好等于 scrcpy 窗口。
-        所以这两种形态一律把 chrome 收掉，别再额外占几十像素。
+        2026-10-25 用户第二次纠正（原话）：「我要的占满是占满除了顶部和底部栏的
+        其余中间位置，而不是现在这样顶部底部栏都没了」——
+        所以 chrome **永远保留**：scrcpy / 原始画面 / 仅音频的媒体面板
+        都只占**中间画布区**，上下两栏一直在。
+        原先那套"画面类形态一律把 chrome 收掉"的做法作废。
         """
         changed = False
         for n in ("top_bar_row", "bottom_bar"):
             w = getattr(self, n, None)
             try:
                 if w is not None:
-                    if w.isVisible() != bool(on):
+                    if not w.isVisible():
                         changed = True
-                    w.setVisible(bool(on))
+                    w.setVisible(True)
             except Exception:
                 pass
         if not changed:
             return
         # P1-5（审核实测）：setVisible 之后**布局还没激活**，此刻读 _canvas_offsets()
-        #   拿到的仍是"chrome 还占着 87px"的旧几何 —— scrcpy 第一次 sync 会多算 87px，
-        #   而且之后矩形不再变就**永不自纠**（用户看到的"窗口明显过高"）。
+        #   拿到的仍是"chrome 还没占位"的旧几何 —— scrcpy 第一次 sync 会少算 87px，
+        #   而且之后矩形不再变就**永不自纠**（画面直接顶到窗口上下边）。
         try:
             lay = self.layout()
             if lay is not None:
                 lay.activate()
         except Exception:
             pass
-        # chrome 变化 = 画布可用高度变化 87px → 必须重新按画面比例定窗口，
+        # chrome 占位变化 = 画布可用高度变化 87px → 必须重新按画面比例定窗口，
         # 否则画面四周会多出黑边（"占不满 / 下方黑块"）。
         try:
             if self.frame_size[0]:
@@ -2503,7 +2509,7 @@ class LiveWindow(QWidget):
                 self.scrcpy_host.setVisible(False)
                 p.setVisible(True)
                 self._media_panel_on = True
-                self._set_chrome_visible(False)
+                self._ensure_chrome_visible()
                 try:
                     self._refresh_media_now_playing()
                 except Exception:
@@ -2519,11 +2525,11 @@ class LiveWindow(QWidget):
                 # 一整块 #000（黑块）+ 坐标源陈旧 → 窗口过高/摆错。
                 self.scrcpy_host.setVisible(False)
                 self.view.setVisible(True)
-                self._set_chrome_visible(False)
+                self._ensure_chrome_visible()
             else:
                 self.scrcpy_host.setVisible(False)
                 self.view.setVisible(True)
-                self._set_chrome_visible(False)
+                self._ensure_chrome_visible()
         except Exception:
             pass
     def _apply_media_panel(self, on):
@@ -2541,8 +2547,8 @@ class LiveWindow(QWidget):
             self.view.setVisible(not on)
             self.scrcpy_host.setVisible(not on)
             if on:
-                # 仅音频：收掉 chrome，让面板铺满
-                self._set_chrome_visible(False)
+                # 仅音频：面板只占中间画布区，上下两栏照旧留着
+                self._ensure_chrome_visible()
                 # 用户要求：切了仅音频就不该再有画面 → 把 scrcpy 停掉
                 if getattr(self, "_scrcpy_proc", None) is not None:
                     try:
@@ -3320,8 +3326,8 @@ class LiveWindow(QWidget):
             target_w = max_w
             target_h = max(int(target_w * fh / float(fw)), 200)
         target_w = max(target_w, 240)
-        # P1-4（审核确认）：原写死 +46 是给 chrome 留的；现在画面形态会收起 chrome，
-        # 再 + 就多出一截黑边（实测 540x1170 → 44px）。按真实可见性加。
+        # P1-4（审核确认）：原写死 +46 跟真实 chrome 高度（87）不符，会多算/少算黑边。
+        # 现在按 _chrome_visible() 加真实值 —— 2026-10-25 二次纠正后 chrome 恒可见 → 恒 +87。
         target_h = target_h + (self.CHROME_H if self._chrome_visible() else 0)
 
         if first or not self.isVisible():
