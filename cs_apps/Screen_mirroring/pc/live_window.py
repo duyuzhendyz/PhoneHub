@@ -2619,23 +2619,52 @@ class LiveWindow(QWidget):
     _kbd_mode = "sdk"
 
     def focus_keyboard(self):
-        """把键盘焦点交给本窗口，之后直接打字即可（走原有 keyPressEvent 转发）。
+        """⌨ 键盘输入：弹输入框，把整段文字经手机端 PhoneHub 输入法 commitText 打进手机。
 
-        为什么不是交给 scrcpy：scrcpy 用 --keyboard=disabled 启动，键盘由我们自己转发
-        （_KB_KEYMAP → _main_cmd("key") → 手机 performKeyInput），这样手机的软键盘和
-        键盘切换器都不会被顶掉。
+        2026-10-25（#19 收口。用户原话：输入文字炸了，全部通过自研输入法实现，别管是不是 scrcpy 模式）：
+          · 老实现是「把焦点交回本窗口，靠 keyPressEvent 转发」——scrcpy 模式下焦点在 scrcpy
+            自己的窗口，本窗口收不到任何按键，于是"scrcpy 投屏时打不了字"；
+          · 而且 keyPressEvent 走 `_KB_KEYMAP`，只能发单键（英文/符号），中文根本发不出去；
+          · 现在统一成：输入框 → `/api/local_cmd {cmd:"key", extra:{"key":整段文本}}` →
+            手机 `handleKeyInputFromPc()` → `PhoneHubIME.commitText()`，
+            原始投屏 / scrcpy 两条链路都通，不依赖本窗口有没有焦点。
+          · 输入框带 `WindowStaysOnTopHint`：scrcpy 是我们的 owned window，会压在普通子窗口之上。
         """
         try:
-            self.raise_()
-            self.activateWindow()
-            self.setFocus(Qt.OtherFocusReason)
-            self._set_kb_enabled(True)
-            self.toast_msg.emit("键盘已就绪：直接打字会转发到手机", 4.0)
+            from PyQt5.QtWidgets import QInputDialog
+            dlg = QInputDialog(self, Qt.WindowStaysOnTopHint | Qt.Dialog)
+            dlg.setWindowTitle("输入文字到手机")
+            dlg.setLabelText("输入要打进手机的文字（整段发送，走 PhoneHub 输入法）：")
+            dlg.setInputMode(QInputDialog.TextInput)
+            dlg.resize(460, 160)
+            ok = dlg.exec_()
+            text = dlg.textValue() if ok else ""
+            if ok and text:
+                self._send_text_to_phone(text)
+            elif ok:
+                self.toast_msg.emit("没输入内容，未发送", 2.0)
         except Exception as e:
             try:
-                self.toast_msg.emit("切键盘失败: %s" % e, 3.0)
+                self.toast_msg.emit("输入框打开失败: %s" % e, 3.0)
             except Exception:
                 pass
+
+    def _send_text_to_phone(self, text):
+        """把整段文字交给桌面端主服务 → 手机 PhoneHub 输入法（后台线程，不卡 UI）。"""
+        def _work():
+            ok = False
+            try:
+                ok = self._main_cmd("key", {"key": text})
+            except Exception:
+                ok = False
+            try:
+                head = text[:20] + ("…" if len(text) > 20 else "")
+                self.toast_msg.emit(("已发送到手机：%s" % head) if ok
+                                    else "发送失败（桌面端未运行？）", 3.0)
+            except Exception:
+                pass
+        threading.Thread(target=_work, daemon=True).start()
+
 
     def focus_scrcpy(self):
         """把键盘焦点交给 scrcpy 窗口（键盘/中文输入法就能直接打进手机）。
@@ -3833,7 +3862,14 @@ class LiveWindow(QWidget):
         if p is None:
             _log("[媒体面板] 未创建，无法切换（on=%s）" % on)
             return
-        if on == getattr(self, "_media_panel_on", None):
+        # P2（scrcpy-bridge 审 media_panel）：早退**不能只看缓存**。
+        # `_media_panel_on` 由 `_show_chain_content()` 与这里两处维护；一旦将来加"面板自愈"
+        # （像 ui-window 给 chrome 加的那种）出现"缓存说显示、实际被藏"，只看缓存就会
+        # 永远早退 → 之后进仅音频**面板再也出不来**（与历史那个 P1 同症状）。
+        # 用 `isHidden()`（= 有没有被**显式** hide）而不是 `isVisible()`：后者在父窗口
+        # 未显示/最小化时恒为 False，会把正常状态误判成"不一致"，白白每 8ms 重跑一遍。
+        if (on == getattr(self, "_media_panel_on", None)
+                and (p.isHidden() is not bool(on))):
             return
         _log("[媒体面板] 切换 on=%s（mode=%s）" % (on, getattr(self, "_mirror_mode", "?")))
         self._media_panel_on = on
@@ -3863,6 +3899,23 @@ class LiveWindow(QWidget):
                     "scrcpy" if getattr(self, "_scrcpy_proc", None) is not None else "view")
                 self._force_canvas_relayout("离开仅音频 → 画面")
                 self._reset_scrcpy_follow_state()
+                # P2-2（scrcpy-bridge 审 media_panel）：**立刻把 scrcpy 拉回来**，
+                # 否则最多要黑 5~6 秒：进仅音频时我们把 scrcpy 收了（proc 变 None），
+                # 切回来时 `_show_chain_content` 只能显示 view —— 而 scrcpy 链路上手机
+                # 不传画面，于是用户看到一片"等待手机画面"；重新拉起又要等
+                # `_apply_status_ui()` ③ 的 5 秒防风暴冷却。
+                # 直接调 `_start_scrcpy()` 是安全的：scrcpy-bridge 侧有 `_scrcpy_probing`
+                # （探测中不重复起）与 `_scrcpy_stopping`（收尾期只挂一次 pending）两道闸门。
+                if (getattr(self, "_capture_video", None) is not True
+                        and getattr(self, "_scrcpy_proc", None) is None
+                        and not getattr(self, "_selfbuilt", False)
+                        and not getattr(self, "_scrcpy_user_closed", False)):
+                    self._scrcpy_autostart_ts = time.monotonic()
+                    try:
+                        _log("[投屏B] 离开仅音频：立即拉起 scrcpy（避免 5s 冷却期黑屏）")
+                        self._start_scrcpy()
+                    except Exception:
+                        pass
         except Exception:
             pass
         if on:
