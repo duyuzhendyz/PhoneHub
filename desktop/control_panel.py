@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 
 from PyQt5.QtCore import Qt, QSize, QTimer, QRectF, QEvent, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QImage, QPainter,
@@ -303,6 +304,11 @@ class QuickActions(QWidget):
         # 指令回执跟踪：req_id -> cmd（3 秒没回执判"无响应"）
         self._pending = {}
         self._req_seq = 0
+        # 已判"无响应"的 req_id -> 判定的时刻（monotonic）。
+        # 用途（2026-10-26 bg-panel P3/R4）：手机回执**迟到**时不要退化成普通的
+        # "✓ 成功" —— 用户刚看到"⚠ 无响应"，下一秒又变"✓ 成功"，会以为面板在乱跳。
+        # 迟到就如实标「（迟到 Ns）」，但结论仍按手机真实回执显示。
+        self._timed_out = {}
         self._update_cmd_status("就绪", None)
 
     # ---------- 指令下发 + 回执（#20 的核心）----------
@@ -339,12 +345,24 @@ class QuickActions(QWidget):
         cmd = self._pending.pop(rid, None)
         if cmd is None:
             return      # 已经回执过
+        # 记住"这条已经判过无响应"，迟到回执要走「迟到」文案（R4）
+        self._timed_out[rid] = time.monotonic()
+        # 防止极少数情况（手机一直不回）把字典撑大：超过 2 分钟的清掉
+        if len(self._timed_out) > 32:
+            now = time.monotonic()
+            for k in [k for (k, ts) in self._timed_out.items() if now - ts > 120.0]:
+                self._timed_out.pop(k, None)
         self._update_cmd_status(
             "⚠ %s 无响应（%d 秒内没收到手机回执）" % (CMD_LABELS.get(cmd, cmd),
                                                 CMD_TIMEOUT_MS // 1000), None)
 
     def on_cmd_result(self, result):
-        """手机端回执（cmd_result）：按 id 关联最近一次点击，显示成功/失败原因。"""
+        """手机端回执（cmd_result）：按 id 关联最近一次点击，显示成功/失败原因。
+
+        ⚠️ 2026-10-26（bg-panel P3/R4）：回执**迟到**（已判过无响应）时不退化成普通
+        "✓ 成功"，而是标「（迟到 Ns）」—— 否则状态行先红后绿，用户以为面板在乱跳。
+        迟到的回执仍然是**真实结论**，只是如实标注它来晚了。
+        """
         if not isinstance(result, dict):
             return
         rid = result.get("id")
@@ -353,12 +371,17 @@ class QuickActions(QWidget):
         msg = str(result.get("msg") or "")
         if rid in self._pending:
             self._pending.pop(rid, None)
+        # 迟到判定（同一个 rid 只可能命中一次；pop 掉，避免重复标"迟到"）
+        late = ""
+        t0 = self._timed_out.pop(rid, None) if rid is not None else None
+        if t0 is not None:
+            late = "（迟到 %.1fs）" % max(time.monotonic() - t0, 0.0)
         label = CMD_LABELS.get(cmd, cmd)
         if ok:
             extra = "" if msg in ("", "already:true") else "（%s）" % msg
-            self._update_cmd_status("✓ %s 成功%s" % (label, extra), True)
+            self._update_cmd_status("✓ %s 成功%s%s" % (label, extra, late), True)
         else:
-            self._update_cmd_status("✗ %s 失败：%s" % (label, msg or "未知原因"), False)
+            self._update_cmd_status("✗ %s 失败%s：%s" % (label, late, msg or "未知原因"), False)
 
     def _send_volume(self):
         self._send("set_volume", {"volume": self.vol_slider.value()})
