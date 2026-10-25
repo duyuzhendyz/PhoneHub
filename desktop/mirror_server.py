@@ -480,11 +480,18 @@ def _note_client(ip=None, explicit_start=False):
         #    否则窗口万一起不来，就会变成"每 5 秒拉起一次、拉起又立刻退"的抖动，
         #    日志里刷满「已自动打开手机屏幕窗口」，scrcpy 也跟着反复重启（2026-10-23 实测）。
         if explicit_start and not _session_stopped:
-            try:
-                if _live_window_proc is None or _live_window_proc.poll() is not None:
-                    _open_live_window()
-            except Exception:
-                pass
+            # ★ P1-2（审核确认）：注释里写"5 秒最多试一次"，代码里却没有限流 ——
+            #   手机每次切清晰度/音质/模式/链路都会打 /mode，窗口一旦起不来
+            #   （历史上多次）就会变成"每次 spawn 一个窗口进程 + 一遍 psutil 全进程扫描"
+            #   的 spawn 风暴，日志刷屏、scrcpy 跟着反复重启。
+            _now2 = time.monotonic()
+            if _now2 - getattr(_note_client, "_last_spawn_try", 0.0) >= 5.0:
+                try:
+                    if _live_window_proc is None or _live_window_proc.poll() is not None:
+                        _note_client._last_spawn_try = _now2
+                        _open_live_window()
+                except Exception:
+                    pass
         return
     _session_stopped = False
     _auto_opened_session = False        # 新会话：允许再自动弹一次
@@ -549,6 +556,55 @@ _live_sessions = {}
 _live_session_seq = 0
 #: 超过这么久没写过任何数据 → 判定死连接，从计数里剔除
 LIVE_SESSION_TTL = 8.0
+
+
+# ── 会话代次（P0-1，2026-10-25 审核确认）─────────────────────────
+# 手机端的 /stop 与 /mode 是**两个独立线程**发的、没有先后保证；而 /stop 里的
+# _finish_recording_locked() 是同步的 wav→mp3 转码（注释自己写 1~3 秒）。
+# 于是"快速停止→立刻再启动"会出现：新会话已经写好 capture_video=True，
+# 慢收尾醒来又把它冲成 False → 链路判断反了（手机在传画面、PC 却去起 scrcpy），
+# 还顺手 kill_live_window() 把新开的窗口杀掉。
+# 解决：每次"手机明确开始/停止"都给会话代次 +1，慢收尾据此判断自己是否已被取代。
+_session_epoch = 0
+_epoch_lock = threading.Lock()
+
+
+def _bump_epoch():
+    global _session_epoch
+    try:
+        with _epoch_lock:
+            _session_epoch += 1
+            return _session_epoch
+    except Exception:
+        return 0
+
+
+def _epoch_now():
+    try:
+        with _epoch_lock:
+            return _session_epoch
+    except Exception:
+        return 0
+
+
+_live_sessions_lock = threading.Lock()
+
+
+def _live_session_touch(sid):
+    """注册 / 每轮心跳都用它（P0-2：缺心跳会让活连接 8 秒后被误判死亡）。"""
+    try:
+        with _live_sessions_lock:
+            _live_sessions[sid] = time.monotonic()
+    except Exception:
+        pass
+
+
+def _live_session_drop(sid):
+    try:
+        with _live_sessions_lock:
+            _live_sessions.pop(sid, None)
+    except Exception:
+        pass
 
 
 def _live_client_count():
@@ -1272,28 +1328,42 @@ def api_stop():
     """
     global _active_client, _session_stopped
     _ensure_threads()
+    # ★ P0-1：先把"会话已结束"的状态与链路复位做掉（毫秒级），
+    #   再去做 1~3 秒的录音收尾 —— 否则收尾期间的新会话会被这里写反。
+    my_epoch = _bump_epoch()
+    _active_client = None
+    _session_stopped = True
+    try:
+        set_capture_video(False)
+    except Exception:
+        pass
+    try:
+        # scrcpy 链路下留着 True 会白烧 CPU 解码画面，
+        # 而且 /record/start 会走错分支录出空文件（审核 P1-3）。
+        set_selfbuilt_video(False)
+    except Exception:
+        pass
     with _lock:
         was = _recording
         _finish_recording_locked()
-    _active_client = None
-    _session_stopped = True
     # 会话结束：释放底图（一张 1080p 底图约 7.5MB，挂着纯浪费），
     # 下次会话必然从整帧重新建底图。
     _set_base_frame(None)
     # 手机点了「停止投屏给电脑」→ 电脑端那块「手机屏幕」预览窗口也应该跟着关掉，
     # 不要留一个停在最后一帧的窗口在那儿（用户明确要求）。
     # 关窗后桌面投屏页的每秒轮询会发现窗口没了并复位自己的按钮状态。
-    # 2026-10-24：会话结束，链路状态复位（下次由手机重新上报）
-    try:
-        set_capture_video(False)
-    except Exception:
-        pass
-    # 2026-10-24（用户要求）：手机停止投屏 → 电脑端 scrcpy 窗口也要停
-    _close_scrcpy_window()
-    try:
-        kill_live_window()
-    except Exception:
-        pass
+    # ★ P0-1：只有"我仍是最后一个会话"才允许关 scrcpy / 关窗口 ——
+    #   否则会杀掉收尾期间新会话刚拉起来的「手机屏幕」窗口（窗口闪一下就没了）。
+    if _epoch_now() == my_epoch:
+        # 2026-10-24（用户要求）：手机停止投屏 → 电脑端 scrcpy 窗口也要停
+        try:
+            _close_scrcpy_window()
+        except Exception:
+            pass
+        try:
+            kill_live_window()
+        except Exception:
+            pass
     return jsonify({"stopped": was})
 
 
@@ -1328,9 +1398,20 @@ def api_mode():
     切到"仅音频"时，手机不再发画面，这里把窗口里残留的旧帧换成"仅音频"占位图，
     不再让电脑端一直显示上一次停止时的画面。
     """
-    mode = str(request.args.get("mode", "0"))
+    # P2-1（审核）：取值归一化。下游 live_window 全是 `== "1"` / `in ("0","2")` 的
+    # 字符串比较，一个不认识的值会让"媒体面板 / 键盘转发 / 是否起 scrcpy"同时判错，
+    # 而且没有任何报错 —— 这里统一收口。
+    mode = str(request.args.get("mode", "0")).strip().lower()
+    if mode in ("audio_only", "audio"):
+        mode = "1"
+    elif mode in ("video_only", "video"):
+        mode = "2"
+    elif mode not in ("0", "1", "2"):
+        mode = "0"
     global _mirror_mode
     _mirror_mode = mode
+    # P0-1：手机明确的"开始一路数据" → 抢一次会话代次（慢收尾据此知道自己已被取代）
+    _bump_epoch()
     # 可选：同时上报链路（video=1 原始投屏 / 0 scrcpy）
     _v = request.args.get("video")
     if _v in ("0", "1"):
@@ -2431,9 +2512,10 @@ def stream():
         if _live_client_count() >= MAX_LIVE_CLIENTS:
             print(f"[实时] 已有 {_live_client_count()} 个观看端，拒绝新连接")
             return
-        _live_session_seq += 1
-        _sid = _live_session_seq
-        _live_sessions[_sid] = time.monotonic()
+        with _live_sessions_lock:
+            _live_session_seq += 1
+            _sid = _live_session_seq
+            _live_sessions[_sid] = time.monotonic()
         print(f"[实时] 观看端接入，当前 {_live_client_count()} 个")
 
         try:
@@ -2471,6 +2553,10 @@ def stream():
             # 帧的新鲜度由**上游生产者**（解码线程 _update_live）保证：
             #   它每解出一帧就覆盖 `_live_jpeg`，所以这里永远拿到最新的。
             while True:
+                # ★ P0-2：每轮刷一次心跳。TTL 清理靠的就是这个时间戳 ——
+                #   以前只在注册时写一次，于是任何连接 8 秒后都被当成死连接删掉，
+                #   live.clients 在**正常观看时恒为 0**（MAX_LIVE_CLIENTS 保护也跟着失效）。
+                _live_session_touch(_sid)
                 with _live_lock:
                     tiles = _live_tiles
                     jpg = _live_jpeg
@@ -2538,7 +2624,7 @@ def stream():
                         break
                     time.sleep(_LIVE_POLL_SEC)
         finally:
-            _live_sessions.pop(_sid, None)
+            _live_session_drop(_sid)
             print(f"[实时] 观看端断开，剩余 {_live_client_count()} 个")
 
     # ⚠️⚠️ `direct_passthrough = True` 是 /stream 能跑满 60fps 的关键

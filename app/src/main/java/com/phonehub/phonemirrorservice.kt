@@ -862,6 +862,16 @@ class PhoneHubMirrorService : Service() {
     private class AudioChunk(val seq: Long, val data: ByteArray)
 
     private val senders = mutableListOf<PcSender>()
+
+    /** 取 senders 的**快照**（2026-10-25 审核修 P2-H）。
+     *
+     * ⚠️ senders 是普通 mutableList：主线程会 clear()/add()，而 notifyPcMode / 音频发送 /
+     *   统计等**后台线程**一直在 `for (s in senderSnapshot())` 迭代。两者撞上就抛
+     *   ConcurrentModificationException —— Android 默认未捕获异常处理器**直接杀进程**，
+     *   表现就是"投屏中莫名闪退"，日志还看不出原因。
+     *   所有后台线程一律改用本函数拿快照；写入侧继续用 sendersSync 包着。
+     */
+    private fun senderSnapshot(): List<PcSender> = synchronized(senders) { ArrayList(senders) }
     private val uploaders = mutableListOf<Thread>()
 
     @Volatile
@@ -1048,8 +1058,12 @@ class PhoneHubMirrorService : Service() {
         // 就会**盖掉**手机端按当前连接方式自动推导出来的地址 ——
         // 表现为「明明连着 WiFi，画面却推去一个早就失效的旧 IP」。
         // 现在地址只有一个来源：连接通道推导 → startMirrorFlow → intent。
-        senders.clear()
-        senders.add(PcSender(pcIp, pcPort))
+        // 2026-10-25（P2-H）：写入加锁；后台线程一律用 senderSnapshot() 读快照，
+        // 否则 clear/add 与 for(s in senders) 并发会 CME → 未捕获异常直接杀进程。
+        synchronized(senders) {
+            senders.clear()
+            senders.add(PcSender(pcIp, pcPort))
+        }
         Log.i(TAG, "目标 PC: $senders")
         // senders 就位后刷新常驻通知文案（"正在向 N 台电脑发送画面帧: …"）
         SharedNotificationHelper.setMirror(this, mirrorStatusText())
@@ -1109,6 +1123,12 @@ class PhoneHubMirrorService : Service() {
             acquireKeepAwake()             // 退后台/灭屏防卡顿：CPU + Wi-Fi 双锁
             startRotationWatch()           // 横竖屏切换时自动重建虚拟屏
 
+            // ★ P1-1（2026-10-25 审核确认）：链路必须在**开始上传之前**告诉电脑端。
+            //   以前放在 startAudioCapture 之后（整整晚了两步），于是每个原始投屏会话的
+            //   前 0.5~2 秒，PC 端的 _capture_video 还是上次 /stop 留下的 False：
+            //   /upload 被 204 丢弃（画面丢帧）+ PC 按"scrcpy 链路"去起 scrcpy 窗口。
+            //   链路是"开始之前就该知道的事"，不该等上传线程跑起来再报。
+            notifyPcMode(PhoneHubMirrorService.getMirrorMode(this))
             startUploaders()
             if (wantVideo) {
                 startEncoder()             // 优化 #4：编码独立线程（采集不再被编码阻塞）
@@ -1121,12 +1141,6 @@ class PhoneHubMirrorService : Service() {
                 else "投屏中 · 仅音频（画面由电脑端 scrcpy 提供）"
             )
 
-            // 2026-10-24（Lead 要求）：启动成功后必须**把链路也告诉电脑端**。
-            //   以前只上报 mode，PC 不知道手机是在采集画面（原始链路）还是只传音频
-            //   （scrcpy 链路），于是会出现「手机点的是原始投屏，PC 却去起了 scrcpy」。
-            //   这里和运行中切设置走同一个上报入口（/mode?mode=&video=），video 只由
-            //   capture_video 决定，与 mode 正交、不写死。
-            notifyPcMode(PhoneHubMirrorService.getMirrorMode(this))
 
             mainHandler.postDelayed({
                 // 只在"调试信息开"时提示：这是排查用的话术，平时不该冒出来。
@@ -1782,7 +1796,7 @@ class PhoneHubMirrorService : Service() {
         seq: Long, capturedAt: Long, data: ByteArray, meta: TileMeta?,
         isH264: Boolean = false, isKey: Boolean = false
     ) {
-        for (s in senders) {
+        for (s in senderSnapshot()) {
             if (!s.alive) continue
             if (s.frameQ.size >= SEND_QUEUE_CAP) {
                 // ⚠️ H.264 丢一帧 P 帧 = 电脑端一直撕裂到下一个 I 帧（默认 1 秒）。
@@ -1884,7 +1898,7 @@ class PhoneHubMirrorService : Service() {
         // 修法：H.264 只起 **1 个**上传线程，帧严格按队列顺序出网，顺序天然守恒。
         val threadsPerPc = if (usingH264) 1 else UPLOAD_THREADS
         Log.i(TAG, "上传线程/台 PC = $threadsPerPc" + if (usingH264) "（H.264 单线程保序）" else "（JPEG 多线程并行）")
-        for (s in senders) {
+        for (s in senderSnapshot()) {
             for (i in 0 until threadsPerPc) {
                 val t = Thread({ uploadLoop(s) }, "mirror-upload-${s.ip}-$i")
                 t.isDaemon = true
@@ -2514,7 +2528,7 @@ class PhoneHubMirrorService : Service() {
         val video = if (PhoneHubMirrorService.isCaptureVideo(this)) 1 else 0
         Log.i(TAG, "[上报 PC] mode=$mode video=$video（1=原始链路 0=scrcpy 链路）")
         Thread {
-            for (s in senders) {
+            for (s in senderSnapshot()) {
                 try {
                     val conn = URL("${s.base}/mode?mode=$mode&video=$video")
                         .openConnection() as HttpURLConnection
@@ -2629,7 +2643,7 @@ class PhoneHubMirrorService : Service() {
     private fun stopUploaders() {
         stopEncoder()                   // 优化 #4：编码线程也要收掉（否则位图泄漏）
         uploadersRunning = false
-        for (s in senders) {
+        for (s in senderSnapshot()) {
             s.frameQ.clear()
             s.audioQ.clear()
         }
@@ -2772,7 +2786,7 @@ class PhoneHubMirrorService : Service() {
                     rec.startRecording()
                     audioRunning = true
                     Log.i(TAG, "内部录音已启动 ${currentAudioSampleRate}Hz 立体声 16bit (块 $effectiveChunk 字节)")
-                    for (s in senders) {
+                    for (s in senderSnapshot()) {
                         Thread({ audioSenderLoop(s) }, "audio-send-${s.ip}").start()
                     }
                     audioLoop(rec, effectiveChunk)
@@ -2807,7 +2821,7 @@ class PhoneHubMirrorService : Service() {
             // 分发到每台 PC 的音频队列（各自线程上传，单台卡顿不拖累其他）
             val chunk = AudioChunk(seq++, buf.copyOf(n))
             var queued = false
-            for (s in senders) {
+            for (s in senderSnapshot()) {
                 if (!s.alive) continue
                 if (s.audioQ.size >= AUDIO_QUEUE_CAP) s.audioQ.pollFirst()
                 if (s.audioQ.offerLast(chunk)) queued = true
@@ -2995,7 +3009,7 @@ class PhoneHubMirrorService : Service() {
 
     private fun postAudioStart(): Boolean {
         var anyOk = false
-        for (s in senders) {
+        for (s in senderSnapshot()) {
             val ok = try {
                 val conn = URL("${s.base}/audio_start?rate=$currentAudioSampleRate&ch=2&bits=16&mode=$mirrorMode")
                     .openConnection() as HttpURLConnection
@@ -3085,7 +3099,7 @@ class PhoneHubMirrorService : Service() {
 
     private fun notifyPcStop() {
         Thread {
-            for (s in senders) {
+            for (s in senderSnapshot()) {
                 try {
                     val conn = URL("${s.base}/stop").openConnection() as HttpURLConnection
                     conn.requestMethod = "POST"

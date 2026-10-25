@@ -2011,14 +2011,9 @@ class LiveWindow(QWidget):
                     self.setGeometry(bak)
             except Exception:
                 pass
-            try:
-                self.view.setVisible(True)
-            except Exception:
-                pass
-            try:
-                self.top_bar_row.setVisible(True)
-            except Exception:
-                pass
+            # 2026-10-25 自审：这里原来无条件把 view / top_bar 显示出来，
+            # 仅音频时会把媒体面板盖住（用户看到的"等待手机画面"就是这个）。
+            self._show_chain_content("view")
             try:
                 self.swipe_btn.setVisible(True)
             except Exception:
@@ -2249,10 +2244,23 @@ class LiveWindow(QWidget):
             if not getattr(self, "_follow_ready", False):
                 self._follow_attach(hwnd)
                 self._follow_ready = True
-                # 刚接管：基准清零 → 第一拍按老行为「壳跟 scrcpy」对齐一次
-                self._sync_last_shell = None
-                self._sync_last_scrcpy = None
-                _log("[投屏B] scrcpy 窗口已接管：本窗口与 scrcpy **双向**跟随")
+                # P1-6（审核确认）：首次接管**必须由本窗口定尺寸**。
+                #   以前是基准清零 → 第一拍「壳跟 scrcpy」，直接采用 scrcpy 的自然尺寸
+                #   （-m 1080 竖屏 ≈500x1080，比 1366x768 的可用高度还高）→ 用户看到
+                #   "scrcpy 窗口明显过高"；而且之后两边矩形都不变 → **永不自纠**。
+                try:
+                    if self.layout() is not None:
+                        self.layout().activate()
+                except Exception:
+                    pass
+                try:
+                    self._sync_scrcpy_to_shell(u, hwnd)
+                except Exception:
+                    pass
+                self._sync_last_shell = self._win_rect(int(self.winId()))
+                self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
+                self._last_sync_src = "shell"
+                _log("[投屏B] scrcpy 窗口已接管：首次由本窗口定尺寸，之后双向跟随")
             # scrcpy 被最小化 → 本窗口跟着藏（恢复可见后自动补对齐）
             if bool(u.IsIconic(int(hwnd))):
                 if self.isVisible():
@@ -2340,9 +2348,9 @@ class LiveWindow(QWidget):
                 except Exception:
                     pass
         try:
-            self.scrcpy_host.setVisible(False)
-            self.view.setVisible(True)
             self._undock_from_scrcpy()
+            # 由统一入口决定显示画面还是媒体面板（仅音频时必须是面板）
+            self._show_chain_content("view")
             self.scrcpy_btn.setText("投屏B · scrcpy H.265")
         except Exception:
             pass
@@ -2419,6 +2427,16 @@ class LiveWindow(QWidget):
             return
         self._kb_enabled = bool(on)
 
+    #: 顶部状态条 26 + 底部按钮栏 61 = 87（2026-10-25 实测）
+    CHROME_H = 87
+
+    def _chrome_visible(self):
+        """chrome 是否真的占着空间（P1-4：_fit_window_to 据此决定要不要加高度）。"""
+        try:
+            return bool(self.top_bar_row.isVisible() and self.bottom_bar.isVisible())
+        except Exception:
+            return False
+
     def _set_chrome_visible(self, on):
         """顶部状态条 / 底部按钮栏的显隐。
 
@@ -2426,13 +2444,34 @@ class LiveWindow(QWidget):
         仅音频面板要铺满；scrcpy 模式下窗口高度要正好等于 scrcpy 窗口。
         所以这两种形态一律把 chrome 收掉，别再额外占几十像素。
         """
+        changed = False
         for n in ("top_bar_row", "bottom_bar"):
             w = getattr(self, n, None)
             try:
                 if w is not None:
+                    if w.isVisible() != bool(on):
+                        changed = True
                     w.setVisible(bool(on))
             except Exception:
                 pass
+        if not changed:
+            return
+        # P1-5（审核实测）：setVisible 之后**布局还没激活**，此刻读 _canvas_offsets()
+        #   拿到的仍是"chrome 还占着 87px"的旧几何 —— scrcpy 第一次 sync 会多算 87px，
+        #   而且之后矩形不再变就**永不自纠**（用户看到的"窗口明显过高"）。
+        try:
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+        except Exception:
+            pass
+        # chrome 变化 = 画布可用高度变化 87px → 必须重新按画面比例定窗口，
+        # 否则画面四周会多出黑边（"占不满 / 下方黑块"）。
+        try:
+            if self.frame_size[0]:
+                self._fit_window_to(self.frame_size[0], self.frame_size[1], force=True)
+        except Exception:
+            pass
 
 
     def _show_chain_content(self, chain):
@@ -2463,8 +2502,12 @@ class LiveWindow(QWidget):
                 p.setVisible(False)
                 self._media_panel_on = False
             if chain == "scrcpy":
-                self.scrcpy_host.setVisible(True)
-                self.view.setVisible(False)
+                # P0-3（审核确认）：scrcpy 模式下本窗口内容**必须是 view** ——
+                # scrcpy 是无边框独立窗口，由 _sync_*_to_* 摆在 view 的画布区上，
+                # _canvas_offsets() 也以 view 为基准。显示 scrcpy_host 会露出
+                # 一整块 #000（黑块）+ 坐标源陈旧 → 窗口过高/摆错。
+                self.scrcpy_host.setVisible(False)
+                self.view.setVisible(True)
                 self._set_chrome_visible(False)
             else:
                 self.scrcpy_host.setVisible(False)
@@ -2601,10 +2644,9 @@ class LiveWindow(QWidget):
             elif not getattr(self, "_orig_chain", False):
                 self._enter_original_chain("手机走原始投屏链路（服务端 capture_video=True）")
             else:
-                # 已经在这个形态：只需要保证画面区真的露着（被最小化/隐藏后恢复）
+                # 已经在这个形态：保证内容区露着（仅音频时是媒体面板，不是 view）
                 try:
-                    if not self.view.isVisible():
-                        self.view.setVisible(True)
+                    self._show_chain_content("view")
                 except Exception:
                     pass
             return
@@ -3026,6 +3068,18 @@ class LiveWindow(QWidget):
         #   下面的「scrcpy 跟随模式跳过渲染」会整段 return，
         #   而"手机改走原始投屏 → 收掉 scrcpy 显示画面区"正是发生在这个状态下。
         self._check_chain_switch()
+        # ★ P0-2（审核确认）：轮询必须放在**所有** early return 之前 ——
+        #   scrcpy 跟随模式下下面会整段 return，而这时手机可能正在
+        #   「切到原始投屏」「切到仅音频」，不轮询的话 mode/capture_video 就冻结了，
+        #   用户点手机切了、电脑端毫无反应（现象1/问题A 的最大残留）。
+        _now_poll = time.time()
+        if _now_poll - self._last_status_poll > 1.0:
+            self._last_status_poll = _now_poll
+            threading.Thread(target=self._poll_status, daemon=True).start()
+            threading.Thread(target=self._poll_main_status, daemon=True).start()
+        if _now_poll - self._last_theme_poll > 2.0:
+            self._last_theme_poll = _now_poll
+            self._poll_theme()
         # ★ 2026-10-24（用户反馈"音频传输很卡"）：
         #   scrcpy 在跑时，本窗口的画面区被 scrcpy 完全覆盖，这里再每 8ms 解一帧
         #   自研画面纯属白烧 CPU —— 而音频播放/采集线程和 UI 线程抢的就是这些 CPU。
@@ -3062,15 +3116,6 @@ class LiveWindow(QWidget):
                 self.render_tiles(snap["tiles"])
             elif snap.get("jpeg") is not None:
                 self.render(snap["jpeg"])
-
-        now = time.time()
-        if now - self._last_status_poll > 1.0:
-            self._last_status_poll = now
-            threading.Thread(target=self._poll_status, daemon=True).start()
-            threading.Thread(target=self._poll_main_status, daemon=True).start()
-        if now - self._last_theme_poll > 2.0:
-            self._last_theme_poll = now
-            self._poll_theme()
 
         # 录制按钮状态跟随服务端
         if self.rec_state != self._shown_rec_state:
@@ -3227,7 +3272,7 @@ class LiveWindow(QWidget):
             self.shown = 0
             self.fps_win_start = time.time()
 
-    def _fit_window_to(self, fw, fh, first=False):
+    def _fit_window_to(self, fw, fh, first=False, force=False):
         """按画面比例调整窗口：竖屏→窄高窗，横屏→宽窗。
 
         ⚠️⚠️ 2026-10-19 修两处用户反馈：
@@ -3246,7 +3291,9 @@ class LiveWindow(QWidget):
             return
         ratio = fw / float(fh)
         # 宽高比几乎没变 → 不折腾窗口（抗抖动，避免"乱闪"）
-        if (not first) and self._fitted_ratio is not None:
+        # force=True：chrome 显隐改变了可用客户区高度，宽高比没变也必须重算一次，
+        # 否则会留下 87px 的黑边（P1-5）。
+        if (not first) and (not force) and self._fitted_ratio is not None:
             if abs(ratio - self._fitted_ratio) / max(self._fitted_ratio, 1e-6) < self._FIT_ASPECT_EPS:
                 self._fitted_ratio = ratio
                 return
@@ -3262,7 +3309,9 @@ class LiveWindow(QWidget):
             target_w = max_w
             target_h = max(int(target_w * fh / float(fw)), 200)
         target_w = max(target_w, 240)
-        target_h = target_h + 46
+        # P1-4（审核确认）：原写死 +46 是给 chrome 留的；现在画面形态会收起 chrome，
+        # 再 + 就多出一截黑边（实测 540x1170 → 44px）。按真实可见性加。
+        target_h = target_h + (self.CHROME_H if self._chrome_visible() else 0)
 
         if first or not self.isVisible():
             # 首帧：放到右侧、垂直居中（老行为）

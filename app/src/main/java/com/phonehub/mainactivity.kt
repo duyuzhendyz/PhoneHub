@@ -543,16 +543,30 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         }
     }
 
+    /** 按 prefs/服务真实状态校准**缓存的**投屏页（2026-10-25 审核修 P1-B）。 */
+    private fun syncMirrorUiFromPrefs() {
+        mirrorButtonsRefresh?.invoke()
+        val page = try { pageCache[8] } catch (_: Exception) { null } ?: return
+        try {
+            page.findViewById<android.widget.Spinner>(R.id.mirQuality)
+                ?.setSelection(PhoneHubMirrorService.getQualityLevel(this))
+            page.findViewById<android.widget.Spinner>(R.id.mirAudio)
+                ?.setSelection(PhoneHubMirrorService.getAudioLevel(this))
+            page.findViewById<android.widget.Spinner>(R.id.mirMode)
+                ?.setSelection(PhoneHubMirrorService.getMirrorMode(this))
+        } catch (_: Exception) {
+        }
+    }
+
     /** 状态栏文案（页面可能还没创建，判空处理） */
     private fun setMirrorStatus(msg: String) {
         mirrorUiStatus?.text = msg
-        // 开关按钮文案永远跟实际状态走：默认「启动投屏」，服务在跑就显示「停止投屏」
-        val running = try {
-            isMirrorRunningActual()
-        } catch (_: Exception) {
-            mirrorRunning
-        }
-        mirrorUiBtn?.post { mirrorUiBtn?.text = if (running) "停止投屏" else "开启投屏" }
+        // ⚠️ 2026-10-25 审核修（P1-A）：这里**绝不能**再写死"停止投屏/开启投屏"。
+        //   两个按钮是三态的（未投屏/原始中/scrcpy中），文案只能由 refreshMirrorBtns 统一算；
+        //   以前这里会把左按钮从"切到原始"改成"停止投屏"，但点击实际执行的是切链路 ——
+        //   用户看到的就是"按钮写着停止、点下去却不是停止"。而 resultFlow 是 StateFlow，
+        //   进页面还会重放最后一条 → 一进页面文案就可能是错的。
+        mirrorButtonsRefresh?.invoke()
         LogUtil.scrI("[投屏][UI] $msg")
     }
 
@@ -1801,7 +1815,13 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         //    cleanupPageResources(8) 会发 pc_stream_stop 把电脑端推流停掉。
         //    页面是缓存的（pageCache[8]），再进来不会重新构造 →
         //    推流永远不重启，画面一直卡在「未收到电脑画面」（实测 /api/frame 持续 204）。
-        if (index == 8) ensurePcStreamRunning()
+        if (index == 8) {
+            ensurePcStreamRunning()
+            // 2026-10-25 审核修（P1-B）：投屏页是被**缓存**的（pageCache[8] 只是 removeView，
+            //   回来看还是老 View）。期间如果电脑端发起过投屏 / 服务自动停 / 电脑改了模式，
+            //   按钮和下拉都还是过期状态 → 点"原始投屏"实际会把正在跑的投屏停掉。
+            try { syncMirrorUiFromPrefs() } catch (_: Exception) {}
+        }
 
         // 左右滑动在「首页(0) ↔ 工具箱(18) ↔ 设置(16)」这条链上开启；
         // 其它页面（滚动列表、投屏画面等）必须关掉，否则会把正常垂直滚动/拖拽当成翻页。
