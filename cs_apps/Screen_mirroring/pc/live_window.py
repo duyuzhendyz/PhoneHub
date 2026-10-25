@@ -1103,8 +1103,10 @@ class LiveWindow(QWidget):
         # 画面区（吃掉所有剩余空间）
         self.view = MirrorView(self)
         root.addWidget(self.view, 1)
-        if getattr(self, "media_panel", None) is not None:
-            root.addWidget(self.media_panel, 1)
+        # ⚠️ 2026-10-25 修：media_panel 以前在这里 addWidget，但那时它还是 None
+        #   （创建在下面），于是**从未真正进布局** → 仅音频面板不显示、
+        #   画面区高度也算错（用户报"下方有黑块""窗口明显过高"）。
+        #   现在统一挪到 media_panel 创建之后再加。
 
         # 「投屏B」的宿主容器：scrcpy 自己的窗口会被 SetParent 到它里面
         # （2026-10-22 用户要求：投屏B 的画面要显示在**原来这个窗口**里）
@@ -1124,6 +1126,10 @@ class LiveWindow(QWidget):
                 lambda: _safe_cmd(self, "media_next"))
         except Exception as _e:
             _log("[媒体面板] 创建失败: %r" % (_e,))
+        if getattr(self, "media_panel", None) is not None:
+            # 与 view 互斥显示；占满窗口（仅音频时会隐藏顶栏/底栏）
+            root.addWidget(self.media_panel, 1)
+            self.media_panel.setVisible(False)
 
         self.scrcpy_host = QWidget(self)
         self.scrcpy_host.setStyleSheet("background:#000;")
@@ -1529,6 +1535,12 @@ class LiveWindow(QWidget):
             pass
         # 画面由 scrcpy 负责，手机端只需要把**声音**传过来
         self._main_cmd("mirror_start")
+        # 2026-10-25（用户要求）：scrcpy 模式窗口高度要**正好等于 scrcpy**，
+        # 所以先收 chrome，让客户区就是画面区。
+        try:
+            self._set_chrome_visible(False)
+        except Exception:
+            pass
         # ★ 2026-10-24（用户再定案）：**不再做竖条**。
         #   scrcpy 无边框窗口跟随本窗口画布区（Z 序靠 owner 关系，不抢）。
         self._scrcpy_docked = False
@@ -1619,8 +1631,9 @@ class LiveWindow(QWidget):
         try:
             self.scrcpy_host.setVisible(False)
             self.view.setVisible(True)
-            self.top_bar_row.setVisible(True)
-            self.bottom_bar.setVisible(True)
+            # 2026-10-25（用户要求）：画面要**占满窗口**，所以 chrome 收掉，
+            # 否则下方那块就是用户看到的"黑色方块"。
+            self._set_chrome_visible(False)
         except Exception:
             pass
         self._show_now("自研投屏回退：%s" % reason)
@@ -2426,8 +2439,23 @@ class LiveWindow(QWidget):
             return
         self._kb_enabled = bool(on)
 
+    def _set_chrome_visible(self, on):
+        """顶部状态条 / 底部按钮栏的显隐。
+
+        2026-10-25（用户要求）：**画面类形态都要占满窗口** ——
+        仅音频面板要铺满；scrcpy 模式下窗口高度要正好等于 scrcpy 窗口。
+        所以这两种形态一律把 chrome 收掉，别再额外占几十像素。
+        """
+        for n in ("top_bar_row", "bottom_bar"):
+            w = getattr(self, n, None)
+            try:
+                if w is not None:
+                    w.setVisible(bool(on))
+            except Exception:
+                pass
+
     def _apply_media_panel(self, on):
-        """仅音频时切到媒体控制面板（2026-10-24 用户要求）。"""
+        """仅音频时切到媒体控制面板，并**占满整个投屏窗口**（用户 2026-10-25 要求）。"""
         p = getattr(self, "media_panel", None)
         if p is None:
             return
@@ -2438,6 +2466,18 @@ class LiveWindow(QWidget):
             p.setVisible(bool(on))
             self.view.setVisible(not on)
             self.scrcpy_host.setVisible(not on)
+            if on:
+                # 仅音频：收掉 chrome，让面板铺满
+                self._set_chrome_visible(False)
+                # 用户要求：切了仅音频就不该再有画面 → 把 scrcpy 停掉
+                if getattr(self, "_scrcpy_proc", None) is not None:
+                    try:
+                        self._stop_scrcpy(quiet=True)
+                        _log("[投屏B] 仅音频：已停止 scrcpy")
+                    except Exception:
+                        pass
+            else:
+                self._set_chrome_visible(True)
         except Exception:
             pass
         if on:
