@@ -1970,7 +1970,14 @@ object ConnectionManager {
                 hintImeOnce(ctx, "电脑键盘需要「PhoneHub 输入法」：请在弹出的列表里选它")
                 PhoneHubIME.showPicker(ctx)
                 legacyKeyFallback(key, data)
-                reportCmdResult("key", false, "no_permission：未授予 WRITE_SECURE_SETTINGS，已弹输入法选择器", reqId)
+                // 2026-10-26（bg-panel P3 R6）：不再写死"已弹选择器" ——
+                // showInputMethodPicker() 在 Service 上下文/无前台焦点时可能返回 true 但**什么都没弹**，
+                // 写死会让用户以为是自己没看见。改成"已请求 + 手动兜底路径"。
+                reportCmdResult(
+                    "key", false,
+                    "no_permission：未授予 WRITE_SECURE_SETTINGS，已请求弹出选择器；" +
+                        "若没看到请到 设置 → 系统和更新 → 语言和输入法 里把「PhoneHub 输入法」设为默认"
+                )
             }
             PhoneHubIME.Companion.EnsureResult.FAILED -> {
                 hintImeOnce(ctx, "切换「PhoneHub 输入法」失败，请在系统设置里手动选择")
@@ -2086,11 +2093,20 @@ object ConnectionManager {
                         PhoneHubIME.Companion.EnsureResult.NO_PERMISSION -> {
                             hintImeOnce(ctx, "请在列表里选择「PhoneHub 输入法」")
                             PhoneHubIME.showPicker(ctx)
-                            reportCmdResult("ime_switch", false, "no_permission：未授予 WRITE_SECURE_SETTINGS，已弹选择器")
+                            // R6：showInputMethodPicker 可能"返回 true 但没弹" → 文案给手动兜底路径
+                            reportCmdResult(
+                                "ime_switch", false,
+                                "no_permission：未授予 WRITE_SECURE_SETTINGS，已请求弹出选择器；" +
+                                    "若没看到请到 设置 → 系统和更新 → 语言和输入法 里把「PhoneHub 输入法」设为默认"
+                            )
                         }
                         PhoneHubIME.Companion.EnsureResult.FAILED -> {
                             PhoneHubIME.showPicker(ctx)
-                            reportCmdResult("ime_switch", false, "switch_failed：写默认输入法失败，已弹选择器")
+                            reportCmdResult(
+                                "ime_switch", false,
+                                "switch_failed：写默认输入法失败（个别 ROM 加固），已请求弹出选择器；" +
+                                    "若没看到请到 设置 → 系统和更新 → 语言和输入法 里手动选择"
+                            )
                         }
                     }
                 }
@@ -2264,6 +2280,10 @@ object ConnectionManager {
                     pendingWakeLock = null
                 }
             }
+            // 2026-10-26（bg-panel P3 R5）：未知指令不再静默丢弃。
+            // 以前没有 else → PC 点了一条手机端没实现的命令只能干等 3 秒超时显示"无响应"，
+            // 分不清"没收到"还是"收到了但不认识"。现在立刻回执 unknown_command。
+            else -> reportCmdResult(cmd, false, "unknown_command（手机端没有这条指令）")
         }
     }
 

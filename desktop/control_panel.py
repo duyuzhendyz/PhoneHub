@@ -28,6 +28,7 @@ import base64
 import os
 import re
 import subprocess
+import threading
 
 from PyQt5.QtCore import Qt, QSize, QTimer, QRectF, QEvent, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QImage, QPainter,
@@ -56,6 +57,16 @@ CMD_TIMEOUT_MS = 3000
 
 # 手机端 PhoneHub 输入法 id（与 AndroidManifest 的 .PhoneHubIME 对应）
 PHONE_IME_ID = "com.phonehub/.PhoneHubIME"
+
+# 子进程一律不弹控制台窗口。
+# ⚠️ 2026-10-26（bg-panel P3 审出的 R2）：主程序是 pythonw（无控制台），
+#    `subprocess.run` 不指定这个标志就会在屏幕上**闪一个黑色控制台窗口**。
+#    `nowin.py` 的全局补丁只在 live_window.py / mirror_server.py 里装，
+#    main.py **没有**装（grep 确认），所以这里必须显式给。
+try:
+    _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW          # Py3.7+ 有
+except Exception:                                            # pragma: no cover
+    _CREATE_NO_WINDOW = 0x08000000
 
 # 指令 → 中文名（只用于面板状态行显示）
 CMD_LABELS = {
@@ -203,9 +214,18 @@ def _btn(parent, text, slot, height=30, obj=None):
 class QuickActions(QWidget):
     """左栏：音量 + 一排小按钮网格。原来每个按钮独占一整行，太长。"""
 
+    # ⚠️ 2026-10-26（bg-panel P3 审出的 R1）：切换输入法要跑 adb（最多 4 次子进程、
+    #    上限约 29 秒），**绝不能**在按钮回调（UI 线程）里同步跑，否则点一下控制面板
+    #    就"未响应"。工作线程干完活后 emit 这个信号（Qt 自动排队回主线程），
+    #    由 `_on_ime_worker_done` 落地 UI —— 工作线程里**不碰任何控件**。
+    #    payload = ("ok"|"fallback"|"fail", 状态文本)
+    ime_done = pyqtSignal(object)
+
     def __init__(self, manager, parent=None):
         super().__init__(parent)
         self.manager = manager
+        self._ime_busy = False       # 防止连点起一堆 adb 线程
+        self.ime_done.connect(self._on_ime_worker_done)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
@@ -373,19 +393,66 @@ class QuickActions(QWidget):
         2. **adb 不通 → 交给手机端**（`ime_switch`）：新版 APK 若已 `pm grant
            WRITE_SECURE_SETTINGS` 会直接切成默认；没授权则弹系统选择器并把
            `no_permission` 回执显示在状态行。
+
+        ⚠️ 2026-10-26（bg-panel P3 审出的 R1）：本函数**立即返回**，adb 那几步
+        （`adb devices` 5s + `ime enable/set` 各 8s + `settings get` 8s ≈ 29 秒上限）
+        全部丢进后台线程。以前是同步跑：adb 离线/手机没连时点一下控制面板就"未响应"。
         """
-        ok = self._ime_via_adb()
-        if ok is True:
-            self._update_cmd_status("✓ 已切到 PhoneHub 输入法（adb）", True)
+        if self._ime_busy:
+            self._update_cmd_status("正在切换输入法…（上一次还没结束）", None)
             return
-        if ok is False:
-            self._update_cmd_status("adb 切换失败 → 改由手机端尝试…", None)
-        self._send("ime_switch")
+        self._ime_busy = True
+        self._update_cmd_status("正在切换输入法…", None)
+        threading.Thread(target=self._ime_switch_worker, daemon=True).start()
+
+    def _ime_switch_worker(self):
+        """后台线程：只做阻塞的 adb/网络动作，**不碰任何控件**。
+
+        结果通过 `ime_done` 信号交回主线程（Qt 自动 QueuedConnection）。
+        兜底逻辑（`_send("ime_switch")`，会更新状态行 + 起 QTimer 超时）必须在
+        主线程做，所以这里只发一个 "fallback" 事件，由 `_on_ime_worker_done` 调。
+        """
+        try:
+            ok = self._ime_via_adb()
+        except Exception as e:                                   # pragma: no cover
+            ok = None
+            try:
+                self.manager.log("[控制面板] 切换输入法异常: %r" % (e,))
+            except Exception:
+                pass
+        if ok is True:
+            self.ime_done.emit(("ok", "✓ 已切到 PhoneHub 输入法（adb）"))
+        elif ok is False:
+            self.ime_done.emit(("fallback", "adb 切换失败 → 改由手机端尝试…"))
+        else:
+            # None = adb 不可用（没连上/找不到 adb）→ 直接回退手机端，文案说清楚
+            self.ime_done.emit(("fallback", "adb 不可用 → 改由手机端尝试…"))
+
+    def _on_ime_worker_done(self, payload):
+        """主线程：落地后台线程的结果（这里是唯一碰控件的地方）。"""
+        self._ime_busy = False
+        try:
+            kind, text = payload
+        except Exception:                                         # pragma: no cover
+            return
+        if kind == "ok":
+            self._update_cmd_status(text, True)
+            return
+        self._update_cmd_status(text, False if kind == "fail" else None)
+        if kind == "fallback":
+            try:
+                self._send("ime_switch")      # 主线程：内部会更新状态行 + 起 3s 超时
+            except Exception:                                     # pragma: no cover
+                pass
 
     def _ime_via_adb(self):
         """用工程内 adb 把手机默认输入法切成 PhoneHubIME。
 
         @return True=成功；False=执行了但没生效；None=adb 不可用（调用方回退手机端）
+
+        ⚠️ 本函数是**阻塞**的（4 次子进程，上限约 29s），只能在后台线程调
+        —— 见 `_ime_switch_worker`。另外必须带 `creationflags=_CREATE_NO_WINDOW`，
+        否则 pythonw 主程序里会闪黑框（R2）。
         """
         try:
             from toolpaths import ADB as adb_exe
@@ -397,12 +464,14 @@ class QuickActions(QWidget):
 
         def _sh(*args):
             r = subprocess.run([adb_exe, "shell"] + list(args),
-                               capture_output=True, text=True, timeout=8)
+                               capture_output=True, text=True, timeout=8,
+                               creationflags=_CREATE_NO_WINDOW)
             return (r.stdout or "").strip()
 
         try:
             dev = subprocess.run([adb_exe, "devices"], capture_output=True,
-                                 text=True, timeout=5).stdout
+                                 text=True, timeout=5,
+                                 creationflags=_CREATE_NO_WINDOW).stdout
             dev = dev.replace("offline", "").replace("unauthorized", "")
             if "device" not in dev:
                 return None
