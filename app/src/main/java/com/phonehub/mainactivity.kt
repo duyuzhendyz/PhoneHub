@@ -1580,7 +1580,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         val channelName = when (ConnectionManager.currentChannel.value) {
             ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
             ConnectionManager.ChannelType.PAW -> "Cloudflare 隧道"
-            ConnectionManager.ChannelType.ADB -> "USB 数据线"
+            ConnectionManager.ChannelType.ADB -> "adb通道"
             else -> ""
         }
         val ip = ConnectionManager.getPcIp()
@@ -3271,7 +3271,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         val ch = ConnectionManager.currentChannel.value
         val chName = when (ch) {
             ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
-            ConnectionManager.ChannelType.ADB -> "USB 数据线"
+            ConnectionManager.ChannelType.ADB -> "adb通道"
             else -> "无"
         }
         channelHome.text = "通道: $chName"
@@ -7527,7 +7527,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         val channelName = when (channel) {
             ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
             ConnectionManager.ChannelType.PAW -> "Cloudflare 隧道"
-            ConnectionManager.ChannelType.ADB -> "USB 数据线"
+            ConnectionManager.ChannelType.ADB -> "adb通道"
             else -> "无"
         }
         infoChannel?.text = "通道: $channelName"
@@ -8091,7 +8091,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                 val channelName = when (channel) {
                     ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
                     // ConnectionManager.ChannelType.PAW -> "Cloudflare 隧道"  // 【禁止删除】PAW 通道显示
-                    ConnectionManager.ChannelType.ADB -> "USB 数据线"
+                    ConnectionManager.ChannelType.ADB -> "adb通道"
                     else -> "无"
                 }
                 pageCache[0]?.findViewById<TextView>(R.id.channelHome)?.text = "通道: $channelName"

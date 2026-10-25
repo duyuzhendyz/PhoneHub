@@ -501,10 +501,17 @@ class ConnectionManager(QObject):
         return ch in (CHANNEL_WIFI, CHANNEL_CLOUDFLARE)
 
     def channel_display(self, channel=None):
-        """通道的中文显示名（页面标签统一用它，别再各自拼字符串）。"""
+        """通道的中文显示名（页面标签统一用它，别再各自拼字符串）。
+
+        ⚠️ 2026-10-25（用户 #14）：通道显示里的旧文案「USB 线」→「adb通道」。
+        用户要求「通道显示统一叫 adb通道」—— 这条通道现在既可能是 USB 插线，
+        也可能是无线的 `adb tcpip`（WiFi ADB），沿用旧文案会误导（无线连着却显示 USB）。
+        `channel_display()` 是**唯一**出口：改这一处，apk_install / app_manager /
+        camera / file_manager / screen_mirror 等页面的「当前通道」标签一起生效。
+        """
         ch = self.current_channel if channel is None else channel
         return {
-            CHANNEL_ADB: "USB 数据线",
+            CHANNEL_ADB: "adb通道",
             CHANNEL_WIFI: "WiFi 直连",
             CHANNEL_CLOUDFLARE: "Cloudflare 隧道",
             CHANNEL_NONE: "未连接",
@@ -1718,7 +1725,8 @@ class ConnectionManager(QObject):
         except Exception:
             pass
         if was_connected != self.phone_connected:
-            names = {CHANNEL_ADB: "USB数据线", CHANNEL_WIFI: "WiFi直连",
+            # 用户 #14：通道显示一律「adb通道」（不再叫 USB 线，因为也可能是无线 adb）
+            names = {CHANNEL_ADB: "adb通道", CHANNEL_WIFI: "WiFi直连",
                      CHANNEL_CLOUDFLARE: "Cloudflare隧道"}
             if self.phone_connected:
                 self.log(f"手机已连接（{names.get(self.current_channel, self.current_channel)}）")
@@ -1861,7 +1869,8 @@ class ConnectionManager(QObject):
         if not self.phone_connected:
             return False
         idle = int(time.time() - self.last_phone_seen)
-        names = {CHANNEL_ADB: "USB数据线", CHANNEL_WIFI: "WiFi直连",
+        # 用户 #14：通道显示一律「adb通道」
+        names = {CHANNEL_ADB: "adb通道", CHANNEL_WIFI: "WiFi直连",
                  CHANNEL_CLOUDFLARE: "Cloudflare隧道"}
         self.log(f"手机已断开（{names.get(self.current_channel, self.current_channel)} · {idle}s 无响应）")
         self._apply_channel(CHANNEL_NONE)

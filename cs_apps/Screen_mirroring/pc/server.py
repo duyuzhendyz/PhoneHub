@@ -50,6 +50,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 import uuid
@@ -88,6 +89,13 @@ MAX_RECORD_SEC = 0.0
 
 # 节拍器单次最多补写多少帧（600 帧 = 10 秒），只在极端落后时生效
 MAX_CATCHUP_BURST = 600
+
+# ★ P3 复审（audio-chain P1-1）：**一轮最多攒多少帧再一次性拿 `_writer_lock` 写盘**。
+#   为什么不能再按 600：`cv2.VideoWriter.write()` 每帧 5~15ms，600 帧 = 3~9 秒握着小锁；
+#   而 `_finish_recording_locked()` 是"持 `_lock` 再等 `_writer_lock`" →
+#   `/stop` 与 `/upload` 会被堵同样久（用户点"停止录制"要等好几秒）。
+#   60 帧 ≈ 1 秒视频，既摊薄了锁开销、又让收尾能在一秒内插进来。
+PACER_WRITE_BATCH = 60
 
 # 待写帧队列上限。手机是成串发帧的，如果只保留"最新一帧"，
 # 一串里的中间帧会被整串丢掉，时间轴上的运动会变得一蹦一蹦。
@@ -191,6 +199,12 @@ def _require_token():
 # 必须可重入：upload_frame 持锁后还要调 _start_recording_locked
 _lock = threading.RLock()
 
+# ★ 2026-10-25（#4）：只保护 `cv2.VideoWriter` 的 create/write/release。
+#   为什么要单独一把锁：写盘（每帧 5~15ms）必须挪到 `_lock` **外面**，
+#   否则录制时 `/upload` 被堵 → 手机端 RTT 升高 → ABR 误判拥塞降码率 → 越录越糊。
+#   而"锁外写"又要求释放 writer 时不能和正在写的线程撞车，所以用这把小锁串行化。
+_writer_lock = threading.Lock()
+
 _recording = False
 _recording_id = None
 _video_writer = None
@@ -215,6 +229,78 @@ _active_client = None
 
 _recorded_files = []
 _size_change_count = 0     # 连续收到与当前 mp4 不同尺寸的帧数（手机端切画质档→分段重录）
+
+# ══════════════════════════════════════════════════════════════════
+# 【#22 修复，2026-10-25】这一段录制到底在录什么 + 计数器归零入口
+# ──────────────────────────────────────────────────────────────────
+#   None     = 没在录
+#   "phone"  = 录手机上传的画面帧（原始投屏链路；cv2.VideoWriter + 60fps 节拍器）
+#   "scrcpy" = 录 PC 端 scrcpy 那扇窗口（ffmpeg gdigrab）
+#
+# 为什么必须有显式状态：以前 `/record/start` 和 `/record/stop` **各自**再调一次
+# `_discard_video()` 重新判断链路。链路在录制中途被手机改掉（原始 → scrcpy 热切换）
+# 就会出现"开始录的是手机帧、停止却去停 scrcpy 进程"——scrcpy 进程留着、手机那段
+# mp4 没写 moov（打不开）。现在开始/停止都读同一个 `_rec_mode`。
+_rec_mode = None
+
+
+def _reset_rec_stats_locked():
+    """把"这一段录制"的所有计数器归零（调用方持 `_lock`）。
+
+    ⚠️⚠️ #22 的真因（用户原话「只录 6s 却显示 3000+s」）：
+       以前只有 `_start_recording_locked()` 里重置这些值，而**scrcpy 窗口录制分支
+       根本不走它** —— 它只置 `_recording = True`。于是 `/status` 里
+       `"elapsed": round(time.monotonic() - _rec_start, 1) if _recording else 0`
+       读到的是**上一段原始投屏录制**留下的锚点：隔了几十分钟再点录制，
+       第一次刷新就是 3000+s；`received/written/measured_fps` 同样是上一段的残留。
+    所以：**两条录制分支（手机帧 / scrcpy 窗口）开始前都必须调这个函数。**
+    """
+    global _frame_count, _written_count, _measured_fps, _current_frame
+    global _queue_dropped, _popped_count, _ts_origin_phone, _ts_origin_pc
+    global _last_enqueued_ts, _rec_start, _last_frame_ts, _size_change_count
+    global _input_rx_ts
+    _frame_count = 0
+    _written_count = 0
+    _measured_fps = 0.0
+    _current_frame = None
+    _queue_dropped = 0
+    _popped_count = 0
+    _size_change_count = 0
+    _ts_origin_phone = None
+    _ts_origin_pc = 0.0
+    _last_enqueued_ts = -1.0
+    _arrivals.clear()
+    _frame_queue.clear()
+    _input_rx_ts = 0.0
+    _rec_start = time.monotonic()
+    _last_frame_ts = _rec_start
+
+
+# 最近一次**真画面帧**被接收的时刻（monotonic，仅 /upload 的收帧分支写）。
+# ⚠️ 为什么不复用 `_live_ts`：`_set_live_placeholder()`（仅音频占位图）也会写
+#    `_live_ts`，用它判断"还有没有帧在来"会把一张静态占位图当成活画面；
+#    也不复用 audio-chain 的 `_frame_rx_ts`（那是他们 #7 清帧的闸门，各管各的）。
+_input_rx_ts = 0.0
+
+
+def _effective_input_fps():
+    """当前**真实**的输入帧率 —— 画面停了就必须是 0。
+
+    ⚠️ #22「帧率没清空」：以前是 `("measured_fps": _measured_fps or _live_fps)`，
+       而 `_live_fps` 是 1 秒窗口算出来的值，**画面停掉后永不复位**（
+       `_update_live` 不再被调用，没有新样本去覆盖它）。所以"停掉投屏/切 scrcpy"
+       之后 `/status` 永远显示最后那个帧率。现在按"最近有没有真帧进来"归零。
+    """
+    try:
+        with _lock:
+            ts = _input_rx_ts
+            measured = _measured_fps
+    except Exception:
+        return 0.0
+    if not ts or (time.monotonic() - ts) > 2.0:
+        return 0.0
+    return measured or 0.0
+
 
 # ── 反向控制：PC→手机命令队列（搭 /upload、/audio 响应的顺风车下发，延迟≤一帧）──
 _ctrl_lock = threading.Lock()
@@ -556,11 +642,76 @@ def _discard_video():
         return False                 # 原始投屏：手机在传画面，必须收
     return SCRCPY_ONLY and not _selfbuilt_video
 
+
+# ══════════════════════════════════════════════════════════════════
+# 【#21 修复，2026-10-25】链路自愈 ——「手机明明在传帧，却被 204 丢掉」
+# ──────────────────────────────────────────────────────────────────
+# 原来的判断链：`/upload` → `_discard_video()` → 只看手机上报的 `_capture_video`。
+# 于是下面三种情况整场投屏**一帧都收不到**（表现为：录制永远 0 帧、`/stream`
+# 只有 keepalive 空转、`/frame.jpg` 一直 204、"画面查看"跟着一起废）：
+#   ① 会话开始的前 0.5~2 秒：手机 `notifyPcMode()` 还没到，`_capture_video` 还是
+#      上一次 `/stop`（api_stop 里会 set False）留下的 False；
+#   ② 手机端 / 老版本 APK 根本没上报链路；
+#   ③ `/mode?...&video=1` 因隧道前缀拼错、401、超时失败。
+#
+# 判据很硬：**能收到非空画面帧，就说明手机确实在采集并上传**（scrcpy 链路下手机
+# 不建虚拟屏、不产帧），所以"有帧到达"本身就是最可靠的链路证据。
+#
+# 但也不能看到 1 帧就翻——「原始 → scrcpy」热切换瞬间还会有在途帧到达。所以：
+#   · 同一个 CHAIN_SELFHEAL_WINDOW 窗口内累计 CHAIN_SELFHEAL_FRAMES 帧才算数；
+#   · 手机切链路时会立刻拆虚拟屏/编码器，泄漏的在途帧只有个位数，达不到阈值；
+#   · 没帧到达时**行为完全不变**（scrcpy 链路依旧 204）。
+CHAIN_SELFHEAL_FRAMES = 30
+CHAIN_SELFHEAL_WINDOW = 1.5
+_chain_probe_lock = threading.Lock()
+_chain_probe = {"n": 0, "t0": 0.0}
+
+
+def _chain_probe_reset():
+    """清掉自愈计数（正常收到帧 / 手机明确上报链路时调）。"""
+    try:
+        with _chain_probe_lock:
+            _chain_probe["n"] = 0
+            _chain_probe["t0"] = 0.0
+    except Exception:
+        pass
+
+
+def _note_video_frame_arrival():
+    """一帧真画面到达。返回 True＝应继续按正常链路收帧（含"刚自愈"）。
+
+    调用点只有 `/upload`：只在 `_discard_video()` 为真（即当前判为 scrcpy 链路）
+    时才有意义，用来纠正"手机其实正在传画面"这种情况。
+    """
+    global _capture_video
+    now = time.monotonic()
+    with _chain_probe_lock:
+        if _chain_probe["n"] == 0 or now - _chain_probe["t0"] > CHAIN_SELFHEAL_WINDOW:
+            _chain_probe["n"] = 0
+            _chain_probe["t0"] = now
+        _chain_probe["n"] += 1
+        n = _chain_probe["n"]
+    if n < CHAIN_SELFHEAL_FRAMES:
+        return False
+    with _chain_probe_lock:
+        _chain_probe["n"] = 0
+        _chain_probe["t0"] = 0.0
+    _capture_video = True
+    print("[投屏] 检测到手机正在上传画面帧（%.1fs 内 ≥%d 帧）→ 链路自愈为"
+          "『原始投屏』（capture_video=True）；此前被 204 丢掉的首帧已开始接收"
+          % (CHAIN_SELFHEAL_WINDOW, CHAIN_SELFHEAL_FRAMES))
+    return True
+
 _live_jpeg = None         # 最新一帧的原始 JPEG 字节（整帧路径）
 _live_w = 0
 _live_h = 0
 _live_bytes = 0
 _live_ts = 0.0
+# ★ 2026-10-25（audio-chain / 问题#7）：**真实画面帧**最后一次到达的时刻。
+#   与 `_live_ts` 分开记：`_set_live_placeholder()`（仅音频占位图）会写 `_live_ts`，
+#   但那是我们自己的图，不是手机发来的帧。判断"手机还在不在发帧"必须用这个，
+#   `/clear_frame` 的清帧前置条件就是它静默 ≥ min_silence（默认 0.3s）。
+_frame_rx_ts = 0.0
 _live_clients = 0
 # ★ 2026-10-24：/stream 会话存活表（会话 id → 最近一次写入时刻）。
 #   为什么不用"进入 +1 / 退出 -1"：客户端被 kill / 断网时生成器的 finally 不执行，
@@ -716,7 +867,7 @@ def _update_live(jpeg_bytes, size):
     """记下最新一帧，供 /stream 和 /frame.jpg 使用（零解码）"""
     global _live_jpeg, _live_w, _live_h, _live_bytes, _live_ts, _live_is_tiles
     global _live_recv_count, _live_count_snapshot, _live_last_count_ts, _live_fps
-    global _live_seq
+    global _live_seq, _frame_rx_ts
 
     now = time.monotonic()
     with _live_lock:
@@ -726,6 +877,11 @@ def _update_live(jpeg_bytes, size):
         _live_w, _live_h = size
         _live_bytes = len(jpeg_bytes)
         _live_ts = now
+        # ★ 2026-10-25（audio-chain / 问题#7）：**真实画面帧**到达时刻。
+        #   与 `_live_ts` 的区别：`_set_live_placeholder()`（仅音频占位图）也会写
+        #   `_live_ts`，那不是手机发来的帧。"手机还在不在发帧"只能用这个时间戳判，
+        #   `/clear_frame` 的前置条件就是它静默 ≥ min_silence。
+        _frame_rx_ts = now
         _live_recv_count += 1
         dt = now - _live_last_count_ts
         if dt >= 1.0:
@@ -743,7 +899,7 @@ def _update_live_tiles(header, body, fw, fh):
     """
     global _live_tiles, _live_is_tiles, _live_w, _live_h, _live_bytes, _live_ts
     global _live_recv_count, _live_count_snapshot, _live_last_count_ts, _live_fps
-    global _live_seq
+    global _live_seq, _frame_rx_ts
 
     now = time.monotonic()
     with _live_lock:
@@ -759,6 +915,7 @@ def _update_live_tiles(header, body, fw, fh):
         _live_w, _live_h = fw, fh
         _live_bytes = len(body)
         _live_ts = now
+        _frame_rx_ts = now              # 真实帧到达时刻（见 _update_live 的说明）
         _live_recv_count += 1
         dt = now - _live_last_count_ts
         if dt >= 1.0:
@@ -770,34 +927,20 @@ def _update_live_tiles(header, body, fw, fh):
 # ── 内部：均需调用方持锁 ────────────────────────────────
 def _start_recording_locked(client_ip: str):
     global _recording, _recording_id, _video_writer, _out_path, _out_size
-    global _rec_start, _last_frame_ts
-    global _frame_count, _written_count, _measured_fps, _active_client
-    global _current_frame, _queue_dropped, _popped_count
+    global _active_client, _rec_mode
 
     if _video_writer is not None:
         _finish_recording_locked()
 
     _recording = True
     _recording_id = str(uuid.uuid4())[:8]
-    _frame_count = 0
-    _written_count = 0
-    _measured_fps = 0.0
     _active_client = client_ip
-    _current_frame = None
-    _queue_dropped = 0
-    _popped_count = 0
-    _ts_origin_phone = None
-    _ts_origin_pc = 0.0
-    _last_enqueued_ts = -1.0
-
     _video_writer = None
     _out_path = None
     _out_size = None
-    _arrivals.clear()
-    _frame_queue.clear()
-
-    _rec_start = time.monotonic()
-    _last_frame_ts = _rec_start
+    # ★ #22：所有计数器归零 + `_rec_start` 锚点重置统一收口到这里（见函数说明）。
+    _reset_rec_stats_locked()
+    _rec_mode = "phone"
 
     print(f"[录制] 开始 #{_recording_id}  ← 客户端 {client_ip}（等 /stop 结束）")
 
@@ -817,18 +960,21 @@ def _create_writer_locked(frame):
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_path = os.path.join(OUTPUT_DIR, f"mirror_{ts}.mp4")
-    writer = cv2.VideoWriter(
-        out_path,
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        OUTPUT_FPS,
-        (w, h)
-    )
-    if not writer.isOpened():
-        print("[录制] VideoWriter 打开失败")
-        return
+    # ★ 建 writer 也放进 _writer_lock：节拍器现在在 _lock 外写盘，
+    #   建/写/释放三者必须由同一把锁串行化，否则会往刚被换掉的 writer 上写。
+    with _writer_lock:
+        writer = cv2.VideoWriter(
+            out_path,
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            OUTPUT_FPS,
+            (w, h)
+        )
+        if not writer.isOpened():
+            print("[录制] VideoWriter 打开失败")
+            return
 
-    _video_writer = writer
-    _out_path = out_path
+        _video_writer = writer
+        _out_path = out_path
     print(f"[录制] #{_recording_id} → {out_path}  {w}x{h}@{OUTPUT_FPS}fps（定帧率输出）")
 
 
@@ -842,6 +988,7 @@ def _finish_recording_locked():
     绝不持 _lock 阻塞节拍器 / 通路上传。"""
     global _recording, _recording_id, _video_writer, _out_path, _out_size
     global _frame_count, _written_count, _current_frame, _audio_last_wav
+    global _rec_mode
 
     if not _recording and _video_writer is None:
         return
@@ -849,6 +996,7 @@ def _finish_recording_locked():
     # 1) 先停视频（毫秒级）：节拍器看到 _recording=False 就收工，
     #    之后耗时的音频收尾/合并不会再丢视频槽位。
     _recording = False
+    _rec_mode = None            # ★ #22：录制状态与"录的是哪一路"一起收干净
     _current_frame = None
     _frame_queue.clear()
     rec_start = _rec_start
@@ -879,11 +1027,14 @@ def _finish_recording_locked():
     frames = _written_count
     got = _frame_count
 
-    try:
-        _video_writer.release()
-    except Exception:
-        pass
-    _video_writer = None
+    # ★ 释放也要进 _writer_lock：节拍器在 _lock 外写盘，release 与 write 撞车
+    #   会得到"写已释放的 writer"（崩溃或坏文件）。
+    with _writer_lock:
+        try:
+            _video_writer.release()
+        except Exception:
+            pass
+        _video_writer = None
     _out_path = None
     _out_size = None
     _recording_id = None
@@ -1004,11 +1155,15 @@ def _pacer():
         # 未录制时 50ms 慢轮询省 CPU（原为 1ms 死循环，未录制也每秒约 1000 次抢锁）；
         # 录制中精确睡到下一槽位，时间轴精度不受影响。
         wait = 0.05
+        pending = None          # 本轮要写盘的帧（**锁外**写，见下面的说明）
+        writer = None
         try:
             with _lock:
                 if not _recording or _video_writer is None or _out_size is None:
                     pass            # 保持 50ms 慢轮询
                 else:
+                    writer = _video_writer
+                    pending = []
                     now = time.monotonic()
                     # 逐帧槽推进：第 k 帧代表时刻 _rec_start + k/OUTPUT_FPS。
                     while True:
@@ -1037,9 +1192,16 @@ def _pacer():
                             frame = cv2.resize(frame, _out_size, interpolation=cv2.INTER_AREA)
                             _current_frame = frame   # 只缩一次，后面复用
 
-                        _video_writer.write(frame)
+                        pending.append(frame)
                         _written_count += 1
 
+                        # ★ P3 复审（audio-chain P1-1）：**一轮最多攒 PACER_WRITE_BATCH 帧**。
+                        #   原来只按 MAX_CATCHUP_BURST(600) 断，落后时一轮就要写 600 帧 × 5~15ms
+                        #   = 3~9 秒；写盘期间 `_finish_recording_locked()` 是"持 _lock 再等
+                        #   _writer_lock"，于是 `/stop`、`/upload` 会被拖住同样久。
+                        #   现在每 60 帧（≈1 秒视频）就放一次手，让收尾/上传能插进来。
+                        if len(pending) >= PACER_WRITE_BATCH:
+                            break
                         if _written_count > 0 and (_written_count % MAX_CATCHUP_BURST) == 0:
                             break   # 极端落后时让出锁，下一轮继续补
 
@@ -1048,6 +1210,34 @@ def _pacer():
                     wait = max(0.0, min(next_slot - now, 0.05))
                     if wait <= 0.0:
                         wait = 0.001
+            # ══════════════════════════════════════════════════════════════
+            # ★★ 2026-10-25（#4 修复）：**写盘必须在 `_lock` 外**。
+            #   `cv2.VideoWriter.write()` 每帧 5~15ms（540×1170 mp4v，1080p 更贵），
+            #   一轮追赶最多 MAX_CATCHUP_BURST(600) 帧 —— 持锁写就等于把 `/upload`
+            #   堵住几百毫秒到几秒。而手机端 `measureRtt()` 量的是**整个 POST 往返**：
+            #   RTT EWMA 越过 45ms 阈值 → `maybeAdaptBitrate()` 判"拥塞" → 码率 ×0.8
+            #   连降 → 画面越来越糊（"最高画质也糊"的一条真因，实测 60 帧上传耗时
+            #   17.5 秒、实测输入帧率只有 4.7fps，全是被录制写盘堵住的）。
+            #   现在：锁内只做"取帧 + 计数 + 缩放到输出尺寸"（纯内存操作），
+            #   锁外再串行写盘。`_written_count` 已按时间槽推进，时间轴精度不变。
+            #   ⚠️ 因此写盘期间帧**已经被计入** written；写失败只记日志不回收计数
+            #      （语义：这个时间槽有帧，但落盘丢了 —— 和"落后时补帧"不冲突）。
+            if pending:
+                with _writer_lock:
+                    # ★ P3 复审（audio-chain P2-1）：锁内再确认一次"还是不是那个 writer"。
+                    #   `writer` 是锁外拿的局部引用；收尾线程可能在两轮之间已经
+                    #   `release()` 并换掉 `_video_writer` —— 这时再 write 就是往
+                    #   已释放的 cv2.VideoWriter 上写（崩溃或写坏文件，而 `_written_count`
+                    #   已经加过了，表现为"这一段少帧"）。判据用"引用是不是同一个"。
+                    if _video_writer is not writer or not _recording:
+                        pending = None
+                    else:
+                        for f in pending:
+                            try:
+                                writer.write(f)
+                            except Exception as e:
+                                print(f"[节拍器] 写帧失败（跳过剩余）: {e}")
+                                break
             time.sleep(wait)
         except Exception as e:
             print(f"[节拍器] 异常: {e}")
@@ -1091,6 +1281,9 @@ def _ensure_threads():
     if _started:
         return
     _started = True
+    # ★ #22：服务启动时清一次产物目录里的裸 .pcm（历史残留，用户明确要求删掉；
+    #   产物只留 mp4/wav/mp3）。每次开新音频段前还会再清一次（有 3s 节流，见函数说明）。
+    _purge_pcm_artifacts(force=True)
     threading.Thread(target=_pacer, daemon=True).start()
     threading.Thread(target=_watchdog, daemon=True).start()
 
@@ -1115,11 +1308,30 @@ _audio_last_wav = None       # 本次录音落盘的 wav 文件名（供合并�
 _audio_arrivals = []         # (到达时刻, 字节数) 账本：收尾时按时间轴补静音对齐音画
 
 # 实时试听：收到的 PCM 也往这个有界队列里放一份，/audio_stream 边收边推给浏览器。
-# 缓冲必须小（8 块×200ms≈1.6s）：太大时浏览器一旦读慢，播的就是越来越旧的
-# 音频，试听延迟会越拖越大。配合 put 端"满则丢最旧保最新"，把延迟钉在小窗口内。
-_audio_stream_q = queue.Queue(maxsize=8)
+#
+# ⚠️ 2026-10-25（audio-chain / 问题#1）容量 8 → 64 块：
+#   8 块×60ms = 480ms，PC 端只要被 H.264 解码/录制抢一下就会满，满的时候
+#   `api_audio_chunk` 会**静默丢最旧的一块** —— 丢块 = 波形少一段，客户端听感
+#   就是"咔 / 爆破音"（环形缓冲一直是满的，"欠载淡变"那条路救不了它）。
+#   64 块×60ms ≈ 3.8s：PC 的一次卡顿变成"晚到"而不是"丢内容"，
+#   客户端环形缓冲（3s 容量 + 1.2s 重对齐）完全吃得住。
+#   内存代价 64×11520 字节 ≈ 0.7MB，可忽略；真丢了也不再静默（见下面的计数器）。
+_audio_stream_q = queue.Queue(maxsize=64)
+_audio_stream_dropped = 0    # 队列满时丢掉的最旧块数（>0 说明 PC 端跟不上，诊断用）
 _audio_stream_clients = 0    # 正在挂着的试听连接数（上限 4，防线程堆积）
 _pc_audio_listening = False  # 手机端正在「收听电脑声音」（与试听互斥，防扬声器啸叫）
+
+# ★ 2026-10-25（audio-chain / 问题#10）**音频源代次**：手机每发一次 /audio_start
+#   （= AudioRecord 重建，例如它切模式时重启了采集）就 +1。客户端
+#   （live_window.AudioMonitor）轮询 /status 看到它变了就 reprime：清本地缓冲、
+#   重新预填充、淡入 —— 避免把"旧尾巴 + 新源的头"拼一起爆音。
+#   ⚠️ 只是通知，**绝不因此拆 /audio_stream 连接**（#10 的硬要求是音频通道不重建）。
+_audio_gen = 0
+
+#: /audio_stream 消费端的**延迟上界**（块）：队列积压超过这么多块就丢最旧的。
+#: 12 块 × 60ms ≈ 0.72s —— 视频是实时的，音频晚超过约 0.7s 就明显音画不同步；
+#: 而客户端环形缓冲本身还有 350ms 预填充 + 1.2s 重对齐余量，够用。
+AUDIO_STREAM_MAX_LAG = 12
 
 # ffmpeg 查找：**只认工程内自带的这份**（desktop/ffmpeg/bin/ffmpeg.exe，随工程走）。
 # 2026-10-10：原来这里还查 PATH 和本机绝对路径 —— 用户换台电脑就得自己装 ffmpeg
@@ -1165,6 +1377,9 @@ def _finish_audio_locked():
     _audio_pcm_path = ""
     if not pcm or not os.path.exists(pcm) or _audio_bytes == 0:
         print("[录音] 没有收到任何音频数据，跳过")
+        # ★ #22：这条早退路径以前**不删文件** —— 实测产物目录里 4 个 0 字节 .pcm
+        #   全是这么来的（开段就建文件，一帧音频都没收到就 stop）。
+        _safe_remove_file(pcm)
         return
 
     bytes_per_sec = _audio_rate * _audio_ch * (_audio_bits // 8)
@@ -1223,6 +1438,8 @@ def _finish_audio_locked():
             dur = _audio_bytes / float(bytes_per_sec)
     except Exception as e:
         print(f"[录音] 写 wav 失败: {e}")
+        # ★ #22：写 wav 抛异常也不能把裸 pcm 留在磁盘上
+        _safe_remove_file(pcm)
         return
 
     # 2) 客观判断"有没有声音"：流式算 RMS 和峰值（同样低内存）
@@ -1259,11 +1476,8 @@ def _finish_audio_locked():
     except Exception as e:
         print(f"[录音] 调用 ffmpeg 失败: {e}")
 
-    # 临时 pcm 已转成 wav，删掉省空间（wav 保留，供合并进 mp4）
-    try:
-        os.remove(pcm)
-    except Exception:
-        pass
+    # 临时 pcm 已转成 wav，删掉（产物目录只留 mp4/wav/mp3 — #22 用户明确要求）
+    _safe_remove_file(pcm)
 
     _audio_last_wav = os.path.basename(wav_path)
 
@@ -1287,6 +1501,75 @@ def _finish_audio_locked():
           + (f"  {os.path.getsize(mp3_path)} 字节" if mp3_ok else ""))
 
 
+def _safe_remove_file(path):
+    """静默删文件（不存在/占用都不报错）。#22：裸 PCM 一律走这里删。"""
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+
+
+def _audio_tmp_dir():
+    """裸 PCM 的临时目录：**优先系统 TEMP**，不可写时回退产物目录。
+
+    ⚠️ #22（2026-10-25，用户原话「为什么还存在 .pcm 这样的文件？删了」）：
+       裸 PCM 只是 wav 的中间件，**不该出现在 `desktop/output/` 里**。
+       放到 `%TEMP%\\PhoneHub_audio\\` 后，即使进程被强杀，脏文件也不在产物目录、
+       用户看不见；而受限沙箱（工作区外不可写）下会自动回退产物目录，
+       两条路径都由 `_finish_audio_locked()` 的 finally 保证删除。
+    """
+    try:
+        d = os.path.join(tempfile.gettempdir(), "PhoneHub_audio")
+        os.makedirs(d, exist_ok=True)
+        probe = os.path.join(d, ".ph_write_probe")
+        with open(probe, "wb"):
+            pass
+        os.remove(probe)
+        return d
+    except Exception:
+        return OUTPUT_DIR
+
+
+_last_pcm_purge = 0.0
+
+
+def _purge_pcm_artifacts(force=False):
+    """清掉产物目录里所有裸 `.pcm`（历史残留 / 异常退出没删掉的）。
+
+    什么时候调：服务启动时（`_ensure_threads`，force=True）与每次开新音频段前。
+    为什么要有它：`_finish_audio_locked()` 只管自己那一段；进程被 kill、
+    磁盘满、写 wav 抛异常等情况下会留下孤儿 pcm，靠这里兜底。
+
+    ★ P3 复审（audio-chain P2-2）：开新段时是在**持 `_audio_lock`** 的状态下调用它的，
+      而这里是 `listdir + remove`（磁盘 I/O）→ 会短暂顶住 `/audio`。
+      所以加一个 3 秒节流：真正需要兜底的是"上一次异常退出留下的孤儿"，
+      开段时几乎永远没有文件可删，节流后连 I/O 都省了；启动那次用 force=True 必扫。
+    """
+    global _last_pcm_purge
+    now = time.monotonic()
+    if not force and (now - _last_pcm_purge) < 3.0:
+        return 0
+    _last_pcm_purge = now
+    removed = 0
+    try:
+        if os.path.isdir(OUTPUT_DIR):
+            for fn in os.listdir(OUTPUT_DIR):
+                if fn.lower().endswith(".pcm"):
+                    full = os.path.join(OUTPUT_DIR, fn)
+                    try:
+                        os.remove(full)
+                        removed += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    if removed:
+        print("[录音] 已清理 %d 个历史 .pcm 残留（产物只留 mp4/wav/mp3）" % removed)
+    return removed
+
+
 def _open_audio_segment_locked():
     """（调用方持 _audio_lock）开启一段新音频：录音开始 / mp4 分段重录时用。
     锚点 = 现在，与新的视频段时间轴对齐。"""
@@ -1299,8 +1582,10 @@ def _open_audio_segment_locked():
         except Exception:
             pass
         _audio_f = None
+    # 开新段前先把残留清掉（含上一段异常没删的，以及历史版本留在产物目录的）
+    _purge_pcm_artifacts()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    _audio_pcm_path = os.path.join(OUTPUT_DIR, f"audio_{ts}.pcm")
+    _audio_pcm_path = os.path.join(_audio_tmp_dir(), f"audio_{ts}.pcm")
     try:
         _audio_f = open(_audio_pcm_path, "wb")
     except Exception as e:
@@ -1458,6 +1743,7 @@ def api_audio_start():
     global _audio_rate, _audio_ch, _audio_bits, _audio_active
     global _audio_chunks, _audio_bytes, _audio_start_ts
     global _audio_f, _audio_pcm_path, _audio_last_wav, _audio_arrivals
+    global _audio_gen
     rate = int(request.args.get("rate", 48000))
     ch = int(request.args.get("ch", 2))
     bits = int(request.args.get("bits", 16))
@@ -1499,8 +1785,14 @@ def api_audio_start():
             _audio_stream_q.get_nowait()
         except Exception:
             break
-    print(f"[录音] 开始 {rate}Hz {ch}ch {bits}bit（AudioPlaybackCapture）mode={mode}")
-    return jsonify({"ok": True})
+    # ★ 2026-10-25（audio-chain / 问题#10）：代次 +1。客户端轮询 /status 看到
+    #   `audio.gen` 变了就会 reprime（清本地环形缓冲重预填充 + 淡入），
+    #   避免把上面刚清掉的旧尾巴和下面新源的头拼成爆音。
+    #   ⚠️ 注意这里是**通知**，不是"重建通道"：/audio_stream 的连接完全不动。
+    _audio_gen += 1
+    print(f"[录音] 开始 {rate}Hz {ch}ch {bits}bit（AudioPlaybackCapture）"
+          f"mode={mode} gen={_audio_gen}")
+    return jsonify({"ok": True, "gen": _audio_gen})
 
 
 @app.route("/audio", methods=["POST"])
@@ -1523,11 +1815,15 @@ def api_audio_chunk():
                     _audio_f.flush()
                 except Exception:
                     pass
-    # 实时试听：往有界队列放一份。队列满就丢"最旧"的一块、保最新，
-    # 浏览器读得慢也不会越积越多，把试听延迟钉在小窗口内（不影响保存）。
+    # 实时试听：往有界队列放一份。队列满就丢"最旧"的一块、保最新
+    # （不影响保存到文件的那份）。容量 64 块见 `_audio_stream_q` 的说明：
+    # 从 8 提到 64 之后，PC 端的短促卡顿只会让音频"晚到"而不再"丢内容"。
+    # 真丢了也**计数**，不再静默 —— 丢块就是客户端听感上的"咔/爆破音"。
+    global _audio_stream_dropped
     try:
         _audio_stream_q.put_nowait(data)
     except queue.Full:
+        _audio_stream_dropped += 1
         try:
             _audio_stream_q.get_nowait()
         except Exception:
@@ -1571,9 +1867,21 @@ def audio_stream():
         _audio_stream_clients += 1
 
     def gen():
-        global _audio_stream_clients
+        global _audio_stream_clients, _audio_stream_dropped
         try:
             while True:
+                # ★ 2026-10-25（audio-chain）：**延迟上界**。
+                #   队列容量从 8 提到 64 块是为了抗 PC 端短促卡顿（丢块=爆音），
+                #   但"只进不出"会让客户端一慢就攒到 3.8s —— 视频是实时的，
+                #   音频晚 3.8s 就是音画严重不同步。所以超过 AUDIO_STREAM_MAX_LAG
+                #   块（默认 12 块 ≈0.72s）就丢最旧的，并计入 `_audio_stream_dropped`
+                #   （/status.audio.stream_dropped 能看到，客户端那侧还有 1.2s 重对齐）。
+                try:
+                    while _audio_stream_q.qsize() > AUDIO_STREAM_MAX_LAG:
+                        _audio_stream_q.get_nowait()
+                        _audio_stream_dropped += 1
+                except Exception:
+                    pass
                 try:
                     chunk = _audio_stream_q.get(timeout=5)
                 except queue.Empty:
@@ -1754,49 +2062,109 @@ def _scrcpy_record_stop():
     return fn, dur
 
 
+def _record_start_phone():
+    """开始录**手机上传的画面帧**（原始投屏链路的唯一录制方式）。
+
+    调用方：① 明确是原始投屏链路；② 判为 scrcpy 链路但 scrcpy 窗口录不起来时的回落。
+    """
+    with _lock:
+        global _recording
+        if _recording and _rec_mode == "phone":
+            return jsonify({"ok": True, "already": True, "record_mode": "phone"})
+        _start_recording_locked(request.remote_addr)   # 内部已 _reset_rec_stats_locked()
+    with _audio_lock:
+        _open_audio_segment_locked()   # 锚点=现在，与视频段对齐
+    print("[录制] 由 PC 预览窗口开始录制（手机画面帧 → mp4 + mp3）")
+    return jsonify({"ok": True, "record_mode": "phone"})
+
+
 @app.route("/record/start", methods=["POST"])
 def record_start():
-    """PC 预览窗口的「开始录制」：开始一段新录制（视频按到达帧写，音频同时开新段）"""
-    if _discard_video():
-        # 2026-10-23：画面走 scrcpy，录的是**那扇窗口**（见文件上方 _scrcpy_record_start）
-        fn = _scrcpy_record_start()
-        if not fn:
-            return jsonify({"ok": False, "error": "scrcpy 窗口没找到（先启动投屏B）"}), 409
+    """PC 预览窗口的「开始录制」：开始一段新录制（音频同时开新段）。
+
+    ★ 2026-10-25（#21 修复）——原来的二选一是硬伤：
+        `if _discard_video(): 只去录 scrcpy 窗口；录不到就 409 返回`
+      原始投屏链路下**根本没有 scrcpy 窗口**（画面是手机传上来的），所以用户点
+      「开始录制」永远拿到 409「scrcpy 窗口没找到」—— 这就是「原始投屏的录制根本没用」。
+      现在：先按链路选，scrcpy 窗口录不起来就**回落**录手机帧（不再 409），
+      并且把「这一段到底在录哪一路」记到 `_rec_mode`，停止时按它收尾，
+      避免链路中途被改导致"开始录 A、停止却停 B"。
+    """
+    global _recording, _rec_mode
+
+    # ① 原始投屏链路 / 自研回退：录手机帧（这是 #21 的主路径）
+    if not _discard_video():
+        return _record_start_phone()
+
+    # ② scrcpy 链路：录那扇 scrcpy 窗口（gdigrab）
+    # ★ P1（P3 预审 media-panel 提的边界，2026-10-25）：**已在录制就别重开**。
+    #   场景：正在录手机帧（phone 分支）时，手机中途切到 scrcpy 链路、用户又点一次
+    #   「开始录制」——若不判，会 `_reset_rec_stats_locked()` + 改 `_rec_mode="scrcpy"`，
+    #   而旧的 phone writer 没 release → 旧段裸奔、新段元数据错位，甚至两路都停不下来。
+    #   `_record_start_phone()` 里本来就有这个保护，这里补上对称的一条。
+    with _lock:
+        if _recording:
+            return jsonify({"ok": True, "already": True, "record_mode": _rec_mode})
+    fn = _scrcpy_record_start()
+    if fn:
         with _audio_lock:
             _open_audio_segment_locked()
         with _lock:
-            global _recording
+            # ★ #22：scrcpy 分支以前只置 _recording，不重置计数器 →
+            #   /status 的 elapsed 读到上一段原始投屏录制的锚点（3000+s）。
+            _reset_rec_stats_locked()
             _recording = True
-        return jsonify({"ok": True, "recording_id": fn})
-    with _lock:
-        if _recording:
-            return jsonify({"ok": True, "already": True})
-        _start_recording_locked(request.remote_addr)
-    with _audio_lock:
-        _open_audio_segment_locked()   # 锚点=现在，与视频段对齐
-    print("[录制] 由 PC 预览窗口开始录制")
-    return jsonify({"ok": True})
+            _rec_mode = "scrcpy"
+        print("[录制] 开始录 scrcpy 窗口（PC 采集 → mp4 + mp3）")
+        return jsonify({"ok": True, "recording_id": fn, "record_mode": "scrcpy"})
+
+    # ③ 窗口不在 / 被最小化：回落录手机帧（手机若在传帧就能录到）
+    print("[录制] scrcpy 窗口录不起来 → 回落录手机画面帧（record_mode=phone）")
+    return _record_start_phone()
 
 
 @app.route("/record/stop", methods=["POST"])
 def record_stop():
-    """PC 预览窗口的「停止录制」：收尾当前录制（独立 mp3 + 音轨合并进 mp4）"""
-    if _discard_video():
+    """PC 预览窗口的「停止录制」：收尾当前录制（独立 mp3 + 音轨合并进 mp4）。
+
+    ★ 2026-10-25（#21）：按 `_rec_mode`（开始时的实际选择）收尾，不再重新判断链路。
+    """
+    global _recording, _rec_mode
+
+    with _lock:
+        mode = _rec_mode
+        # 兼容没走新 record_start 的调用方（老客户端直接调 /record/start 之外的路径，
+        # 或本进程刚启动时 _rec_mode 还没建立）：按"哪个还在跑"兜底。
+        if mode is None:
+            if _scr_rec_proc is not None:
+                mode = "scrcpy"
+            elif _recording or _video_writer is not None:
+                mode = "phone"
+
+    if mode == "scrcpy":
         fn, dur = _scrcpy_record_stop()
         with _audio_lock:
             _finish_audio_locked()
         with _lock:
-            global _recording
             _recording = False
+            _rec_mode = None
         if not fn:
-            return jsonify({"ok": True, "already": True, "note": "没有进行中的录制"})
-        return jsonify({"ok": True, "filename": fn, "duration": dur})
-    with _lock:
-        if not _recording and _video_writer is None:
-            return jsonify({"ok": True, "already": True, "note": "没有进行中的录制"})
-        _finish_recording_locked()
-    print("[录制] 由 PC 预览窗口停止录制")
-    return jsonify({"ok": True})
+            return jsonify({"ok": True, "already": True,
+                            "note": "没有进行中的录制", "record_mode": "scrcpy"})
+        return jsonify({"ok": True, "filename": fn, "duration": dur,
+                        "record_mode": "scrcpy"})
+
+    if mode == "phone":
+        with _lock:
+            if not _recording and _video_writer is None:
+                _rec_mode = None
+                return jsonify({"ok": True, "already": True,
+                                "note": "没有进行中的录制", "record_mode": "phone"})
+            _finish_recording_locked()      # 内部会把 _rec_mode 清成 None
+        print("[录制] 由 PC 预览窗口停止录制（手机画面帧）")
+        return jsonify({"ok": True, "record_mode": "phone"})
+
+    return jsonify({"ok": True, "already": True, "note": "没有进行中的录制"})
 
 
 # ─────────────────── 增量传输：常驻帧缓冲 ───────────────────
@@ -1809,7 +2177,15 @@ _base_frame = None          # np.ndarray (H, W, 3) BGR，最近一次合成结�
 
 # 增量帧回给 /stream 的 JPEG 质量。手机端已经压过一道，这里是二次编码，
 # 用接近采集的质量，避免"手机上看着清楚、电脑上又糊了"。
-_LIVE_JPEG_QUALITY = 80
+#
+# ★ 2026-10-25（#4 修复）：80 → 92。
+#   这条只影响**瓦片路径**（手机端 use_h264=false）与 Miracast 路径：它们要在
+#   PC 端把 BGR 重编码成 JPEG 再推给窗口，是一次实打实的**二级有损压缩**。
+#   按 JPEG 的经验曲线，q80 在文字/细边缘上已经有可见的蚊虫脚与 8×8 块边界，
+#   q92 每帧体积约 +35%（瓦片路径整帧 60~70KB → 80~95KB），局域网完全不成问题，
+#   换来的是"最高画质"档不再被 PC 端二次压糊。
+#   ⚠️ H.264 路径**不走这里**（ffmpeg 直接吐 -q:v 2 的 MJPEG，约等于 q95）。
+_LIVE_JPEG_QUALITY = 92
 
 
 class _TileError(Exception):
@@ -1904,6 +2280,10 @@ _h264_broken = False         # 启动失败就停用，避免每帧重开
 _h264_reader = None          # 读解码结果的线程
 _h264_reader_run = False
 _h264_last_jpg = None           # 最近一帧 JPEG（供录制/元信息用，不参与显示链路）
+# ★ #4 自检用：把**真正启动的** ffmpeg 命令行留一份，/status 的 pipeline 里回显。
+#   只是让人一眼看到"解码端到底是什么参数"（-q:v 2 / mjpeg / 没有 nobuffer），
+#   不做任何逻辑判断；**别拿它去动态改命令**（PITFALLS §T2 那个坑踩过一次了）。
+_h264_cmd = []
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2072,6 +2452,12 @@ def _h264_start_locked(w, h):
         _h264_broken = True
         return False
     _h264_proc = p
+    # ★ #4：留一份真实命令行给 /status 的 pipeline 自检（只读展示，不参与逻辑）
+    try:
+        _h264_cmd.clear()
+        _h264_cmd.extend(cmd)
+    except Exception:
+        pass
     _h264_w, _h264_h = w, h
     _h264_frame_bytes = w * h * 3   # 仅用于参考（MJPEG 输出下不再按它切帧）
     _h264_reader_run = True
@@ -2188,23 +2574,20 @@ def _note_h264_frame():
     pass
 
 
-def _upload_tail_h264(ip, t_recv, bgr):
-    """H.264 路径的收尾：录制入队 + 返回响应。
+def _record_phone_frame(ip, t_recv, bgr, phone_ts=None):
+    """把一帧手机画面（BGR）铺进录制时间轴。**不碰 Flask request**，可在任意线程调。
 
-    与 JPEG 路径的收尾逻辑保持一致（时间轴铺帧、队列丢弃、画质变化分段重开），
-    但**不做** JPEG 路径里的 tiles 相关处理。
+    ★ 2026-10-25（#4 修复，从 `_upload_tail_h264` 抽出来的）：
+      原来这段（含最贵的 `cv2.imdecode`）是**在 /upload 请求线程里**跑完才返回响应的。
+      1080×2340 解码一次 25~35ms，手机端 `measureRtt()` 量的是整个 POST 往返 →
+      RTT EWMA 被顶到 45ms 阈值以上 → `maybeAdaptBitrate()` 判「拥塞」→ 码率 ×0.8
+      连降，一路降到 800kbps（1080×2340@60 只有 0.017 bit/px/帧）→ **画面糊成一坨**。
+      现在解码搬到 `_rec_h264_worker()`（独立线程，cv2 期间会释放 GIL），
+      请求线程只做 `_h264_push()` + jsonify。
     """
     global _last_frame_ts, _frame_count
     global _ts_origin_phone, _ts_origin_pc, _last_enqueued_ts, _queue_dropped
     global _size_change_count
-
-    phone_ts = None
-    raw_ts = request.headers.get("X-Capture-Ts")
-    if raw_ts:
-        try:
-            phone_ts = int(raw_ts) / 1000.0
-        except (TypeError, ValueError):
-            phone_ts = None
 
     with _lock:
         now = time.monotonic()
@@ -2246,11 +2629,70 @@ def _upload_tail_h264(ip, t_recv, bgr):
                 _queue_dropped += 1
             _frame_queue.append((frame_time, bgr))
 
-    d = {"received": _frame_count, "h264": True, "decoded": _h264_frames_decoded}
-    cmds = _drain_remote_cmds()
-    if cmds:
-        d["cmds"] = cmds
-    return jsonify(d)
+        return _frame_count
+
+
+# ── H.264 录制：单槽异步解码（#4 的关键修复）─────────────────────────
+# 【为什么是"单槽覆盖"而不是队列】录制只需要"最新的那一帧"：节拍器本来就会把
+#   缺失的时间槽用上一帧重复填满，丢帧不影响时长/音画同步；而队列会在录得慢时
+#   无限积压、越积越老。单槽 = 永远只处理最新一帧，内存恒定，绝不反压请求线程。
+_rec_h264_lock = threading.Lock()
+_rec_h264_slot = None        # (t_recv, phone_ts) 或 None
+_rec_h264_dropped = 0        # 因上一帧还没处理完而被覆盖掉的次数（诊断用）
+_rec_h264_thread = None
+
+
+def _rec_h264_submit(t_recv, phone_ts=None):
+    """请求线程调用：登记"该录一帧"，立刻返回（不再在请求线程里 imdecode）。"""
+    global _rec_h264_slot, _rec_h264_dropped
+    with _rec_h264_lock:
+        if _rec_h264_slot is not None:
+            _rec_h264_dropped += 1
+        _rec_h264_slot = (t_recv, phone_ts)
+
+
+def _rec_h264_worker():
+    """独立线程：把最新解出的 JPEG 解成 BGR 并铺进录制时间轴。
+
+    ⚠️ 只在 `_rec_mode == "phone"` 时工作 —— scrcpy 链路的录制走 gdigrab，
+       跟这里无关；不录制时这个线程只做 2ms 轮询，CPU 可忽略。
+    """
+    global _rec_h264_slot, _rec_h264_thread
+    while True:
+        with _rec_h264_lock:
+            item = _rec_h264_slot
+            _rec_h264_slot = None
+        if item is None:
+            time.sleep(0.002)
+            continue
+        try:
+            with _lock:
+                active = bool(_recording) and _rec_mode == "phone"
+                ip = _active_client or "phone(h264)"
+            if not active:
+                continue
+            with _h264_lock:
+                jpg = _h264_last_jpg
+            if not jpg:
+                continue
+            bgr = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None:
+                continue
+            _set_base_frame(bgr)
+            _record_phone_frame(ip, item[0], bgr, item[1])
+        except Exception as e:
+            print(f"[录制] H.264 录制线程异常: {e}")
+            time.sleep(0.05)
+
+
+def _ensure_rec_h264_worker():
+    """惰性启动录制解码线程（进程内只起一次）。"""
+    global _rec_h264_thread
+    if _rec_h264_thread is not None and _rec_h264_thread.is_alive():
+        return
+    _rec_h264_thread = threading.Thread(target=_rec_h264_worker, daemon=True,
+                                        name="rec-h264")
+    _rec_h264_thread.start()
 
 
 @app.route("/upload", methods=["POST"])
@@ -2264,20 +2706,30 @@ def upload_frame():
     现在贴图只更新底图（录制用），实时显示改为把原始增量包原样转推给窗口。
     老客户端不带 X-Tiles 头，走整帧路径，行为完全不变。
     """
-    global _last_frame_ts, _frame_count
+    global _last_frame_ts, _frame_count, _input_rx_ts
     global _ts_origin_phone, _ts_origin_pc, _last_enqueued_ts, _queue_dropped
     global _size_change_count, _ctrl_ready
 
-    # ⛔ 2026-10-23：画面交给 scrcpy，这里直接丢弃（见文件顶部 SCRCPY_ONLY）。
-    # 手机端已改成「仅音频」模式，正常不会再有画面帧上来；这一层是给
-    # 老版本 App / 手滑改回音视频模式兜底的 —— 别让服务端白跑 ffmpeg 解码。
+    # ⛔ 2026-10-23：scrcpy 链路下画面由 PC 端 scrcpy 提供，手机不传帧；
+    #   这一层是给"手机还在传帧"的情况兜底的 —— 别让服务端白跑 ffmpeg 解码。
+    #
+    # ★ 2026-10-25（#21 修复）：但**不能一见 `_discard_video()` 就 204**。
+    #   原来的写法只看手机上报的 `capture_video`，于是会话前 0.5~2 秒（手机
+    #   `notifyPcMode()` 还没到）、老 APK 不报链路、`/mode` 请求失败这三种情况下，
+    #   整场投屏的帧**全被丢掉** → `/stream` 没画面、`/frame.jpg` 204、
+    #   录制永远 0 帧 = 用户说的「录制根本没用，连带画面查看一起炸」。
+    #   现在：真帧到达就记账，累计够阈值（见 _note_video_frame_arrival）说明手机
+    #   确实在采集 → 自动把链路纠正回"原始投屏"并开始收帧。
+    #   **没有任何帧到达时行为完全不变**（scrcpy 链路依旧 204，省 CPU/带宽）。
     if _discard_video():
-        # ⚠️ 这里**不能**用 ip 变量：ip = request.remote_addr 是本函数后面才赋值的，
-        #    在它之前引用会变成 UnboundLocalError（2026-10-23 实测，被真实运行时抓到）。
-        _note_client(request.remote_addr)
-        return ("", 204)
+        if not _note_video_frame_arrival():
+            _note_client(request.remote_addr)
+            return ("", 204)
+    else:
+        _chain_probe_reset()
 
     _ensure_threads()
+    _ensure_rec_h264_worker()
     ip = request.remote_addr
     t_recv = time.monotonic()
 
@@ -2305,21 +2757,31 @@ def upload_frame():
         ok, err = _h264_push(data)
         if not ok:
             return jsonify({"error": err}), 400
+        # ★ 2026-10-25（#4 / #22）：真帧已到达 → 记账（这是"还有没有帧在来"的唯一依据）。
+        with _lock:
+            _input_rx_ts = t_recv
         # 解码线程已直接调用 _update_live 写入 _live_jpeg/_live_seq（权威写端）。
-        # 这里只在录制中才解码成 BGR 供录制用。
-        with _h264_lock:
-            last = _h264_last_jpg
-        if last:
-            # 录制仍需要真实像素：只在录制中才解码成 BGR（不录制时完全不解码）
-            with _lock:
-                need_bgr = _recording
-            if need_bgr:
-                bgr = cv2.imdecode(np.frombuffer(last, np.uint8), cv2.IMREAD_COLOR)
-                if bgr is not None:
-                    _set_base_frame(bgr)
-                    return _upload_tail_h264(ip, t_recv, bgr)
+        # 录制要的是真实 BGR 像素，但**绝不能在请求线程里 imdecode**（1080p 25~35ms，
+        # 会把手机端测到的 RTT 顶过 ABR 阈值 → 误降码率 → 越录越糊）。
+        # 现在只把"该录一帧了"登记到单槽，由 _rec_h264_worker 后台解码（见其说明）。
+        with _lock:
+            need_bgr = bool(_recording) and _rec_mode == "phone"
+        if need_bgr:
+            phone_ts = None
+            raw_ts = request.headers.get("X-Capture-Ts")
+            if raw_ts:
+                try:
+                    phone_ts = int(raw_ts) / 1000.0
+                except (TypeError, ValueError):
+                    phone_ts = None
+            _rec_h264_submit(t_recv, phone_ts)
         _note_h264_frame()
-        return jsonify({"ok": True, "decoded": bool(last)})
+        d = {"ok": True, "h264": True, "decoded": _h264_frames_decoded,
+             "received": _frame_count}
+        cmds = _drain_remote_cmds()
+        if cmds:
+            d["cmds"] = cmds
+        return jsonify(d)
 
     tiles_hdr = request.headers.get("X-Tiles")
     if tiles_hdr:
@@ -2383,6 +2845,7 @@ def upload_frame():
         global _size_change_count
         now = time.monotonic()
         _last_frame_ts = now
+        _input_rx_ts = now          # ★ #22：真帧到达时刻（/status 的 measured_fps 靠它判活）
         _frame_count += 1
         _arrivals.append(now)
         _update_measured_fps_locked()
@@ -2436,12 +2899,56 @@ def upload_frame():
         "received": _frame_count,
         "written": _written_count,
         "out_fps": OUTPUT_FPS,
-        "measured_fps": (_measured_fps or _live_fps),   # H.264 路径不更新 _arrivals，回落到真实 live fps
+        # ★ #22：没有真帧在来就报 0，不要回退到永不复位的 _live_fps
+        "measured_fps": _effective_input_fps(),
     }
     cmds = _drain_remote_cmds()
     if cmds:
         d["cmds"] = cmds
     return jsonify(d)
+
+
+def _pipeline_info():
+    """画质链路自检（#4）：把每一级的**尺寸/参数**摊开，一眼看出是哪一级劣化。
+
+    为什么放进 `/status`：用户报「最高画质依旧糊」时，光看现象分不清是
+      ① 手机码率被 ABR 打到底；② 手机编码器降级到小尺寸；③ PC 解码/JPEG 二次编码；
+      ④ 窗口缩放插值。这四个数都在这里，直接 curl /status 就能判断。
+    """
+    try:
+        with _live_lock:
+            lw, lh = _live_w, _live_h
+            lb = _live_bytes
+            tiles = _live_is_tiles
+            ts = _live_ts
+        with _h264_lock:
+            dw, dh = _h264_w, _h264_h
+            decoded = _h264_frames_decoded
+            running = _h264_proc is not None
+            cmd = list(_h264_cmd)
+        fps = _effective_input_fps()
+        return {
+            # 上游：手机编码器实际输出尺寸（4 对齐）＋ ffmpeg 解码是否在跑
+            "source": "h264" if running else ("tiles" if tiles else "jpeg"),
+            "h264_decoder": bool(running),
+            "decoder_size": [dw, dh],
+            "decoded_frames": decoded,
+            # 解码端参数（定死的，只读展示；⛔ 别按这个去"优化" -q:v，见 PITFALLS §T2）
+            "decoder_argv": cmd,
+            # 中间：/stream 正在推出的那一帧
+            "live_size": [lw, lh],
+            "live_bytes": lb,
+            "live_is_tiles": bool(tiles),
+            "live_jpeg_quality": _LIVE_JPEG_QUALITY,   # 瓦片/Miracast 路径二次编码质量
+            "live_age": (round(time.monotonic() - ts, 2) if ts else None),
+            # 端到端：真帧输入帧率（0 = 没有帧在来）
+            "input_fps": fps,
+            # 录制：这一段在录哪一路 + 被覆盖掉的待解码帧数（诊断用）
+            "record_mode": _rec_mode,
+            "rec_h264_dropped": _rec_h264_dropped,
+        }
+    except Exception as e:
+        return {"error": str(e)}
 
 
 @app.route("/status", methods=["GET"])
@@ -2450,13 +2957,26 @@ def api_status():
     with _live_lock:
         live = {
             "w": _live_w,
+            # ★ 2026-10-25（audio-chain / 问题#7）：**真实画面帧**静默秒数。
+            #   `age`（下面那个）用的是 `_live_ts` —— 占位图 `_set_live_placeholder()`
+            #   也会刷新它，所以不能用它判断"手机还发不发帧"。`rx_age` 只由
+            #   `_frame_rx_ts` 得出（只有手机真帧才写），是 /clear_frame 的前置条件。
+            #   None = 本会话还没收到过真帧。
+            "rx_age": (round(time.monotonic() - _frame_rx_ts, 3)
+                       if _frame_rx_ts else None),
             "h": _live_h,
-            "fps": _live_fps,
+            # ★ #22：画面停掉后 _live_fps 会永远停在最后一个计数值 →
+            #   距上一帧超过 2 秒就报 0（"帧率没清空"就是这个）。
+            "fps": (_live_fps if (_live_ts and time.monotonic() - _live_ts <= 2.0) else 0.0),
             "bytes": _live_bytes,
             "clients": _live_client_count(),
             "ctrl": _ctrl_ready,
             "age": (round(time.monotonic() - _live_ts, 1) if _live_ts else None),
         }
+
+    # ⚠️ 顺序：先在**不持 _lock** 的时候算 pipeline（它自己会拿 _live_lock/_h264_lock），
+    #    再进 _lock 组装响应 —— 避免持 _lock 时去抢另外两把锁（锁序颠倒的风险）。
+    pipe = _pipeline_info()
 
     with _lock:
         return jsonify({
@@ -2465,8 +2985,11 @@ def api_status():
             "received": _frame_count if _recording else 0,
             "written": _written_count if _recording else 0,
             "out_fps": OUTPUT_FPS,
-            "measured_fps": (_measured_fps or _live_fps),   # H.264 路径不更新 _arrivals，回落到真实 live fps
+            # ★ #22：没有真帧在来就是 0（不再回退到陈旧的 _live_fps）
+            "measured_fps": _effective_input_fps(),
             "elapsed": round(time.monotonic() - _rec_start, 1) if _recording else 0,
+            # ★ #22/#21：这一段到底在录哪一路（"phone" / "scrcpy" / None）
+            "record_mode": _rec_mode,
             "active_client": _active_client,
             # 最近一次上报的投屏模式（0=音视频 1=仅音频 2=仅画面），
             # 「手机屏幕」窗口据此决定是否启用键盘转发
@@ -2481,6 +3004,7 @@ def api_status():
             "queue_dropped": _queue_dropped,
             "queue_popped": _popped_count,
             "live": live,
+            "pipeline": pipe,          # ★ #4：画质链路逐级自检（尺寸/帧率/解码参数）
             "last_files": _recorded_files[:5],
             "audio": {
                 "recording": _audio_active,
@@ -2489,6 +3013,16 @@ def api_status():
                 "ch": _audio_ch,
                 "chunks": _audio_chunks,
                 "bytes": _audio_bytes,
+                # ★ 2026-10-25（audio-chain / 问题#10）：音频源代次 —— 客户端
+                #   （AudioMonitor）看到它变了就 reprime（清本地缓冲重预填充 + 淡入），
+                #   避免换源后"旧尾巴 + 新头"拼接爆音。
+                "gen": _audio_gen,
+                # ★ 问题#1：#_audio_stream_q 满而丢掉的最旧块数。>0 说明 PC 端
+                #   跟不上手机发送速率（会表现为"咔 / 爆破音"），排障用。
+                "stream_dropped": _audio_stream_dropped,
+                # ★ 问题#1 诊断：试听队列当前积压块数（≈ 延迟/60ms）。
+                #   和 stream_dropped 一起看就能区分"积压"还是"真丢块"。
+                "qdepth": _audio_stream_q.qsize(),
                 "seconds": round(
                     _audio_bytes / float(_audio_rate * _audio_ch * (_audio_bits // 8)), 2
                 ) if _audio_active else 0,
@@ -2663,9 +3197,13 @@ def frame_jpg():
 
     ⚠️ 方案 A 后瓦片路径下这里返回的是**最后一次整帧**（瓦片包无法当单张图用）；
     要么是首帧，要么是最近一次退回整帧的那张。窗口不用它，仅自检/排障。
+
+    ★ 2026-10-25（#21 修复）：**不再**先看 `_discard_video()` 就 204。
+      原来那句早退让"画面查看"在原始投屏链路上也跟着一起废（手机在传帧、
+      但 `capture_video` 还没上报时，连排障拿一帧都做不到）。
+      现在判据只有一条：**手里有没有画面**。scrcpy 链路本来就没有帧
+      （手机不采集），所以依旧 204，行为不变。
     """
-    if _discard_video():
-        return Response(status=204)
     with _live_lock:
         jpg = _live_jpeg
     if jpg is None:
@@ -2673,6 +3211,62 @@ def frame_jpg():
     resp = Response(jpg, mimetype="image/jpeg")
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     return resp
+
+
+#: /clear_frame 的默认"静默门槛"（秒）。手机真帧停发超过这么久才允许清残帧。
+#: 0.3s 的依据：原始投屏链路上手机是 20~60fps 连续发帧，任何 300ms 的真空
+#: 都只可能是"它已经停了"。取太大会让用户看到残帧多留一会儿，取太小则可能在
+#: 帧间隔抖动（H.264 关键帧那一拍 PC 端解码慢）时误判 —— 0.3s 有 6~18 帧的余量。
+CLEAR_FRAME_MIN_SILENCE = 0.3
+
+
+@app.route("/clear_frame", methods=["POST"])
+def api_clear_frame():
+    """把「最后一帧」从**服务端**清掉（问题#7：原始投屏 → scrcpy 热切换残帧）。
+
+    ## 为什么必须有这个接口
+    scrcpy 链路下 `/upload` 直接 204，没有任何生产者再写画面；但上一帧一直躺在
+    `_live_jpeg` / `_live_tiles` 里，而 `/stream` 是**覆盖模型 + 1s 保活复读**
+    （`jpg is not last or now - last_send >= LIVE_KEEPALIVE_SEC`）——
+    于是「手机屏幕」窗口每秒都会收到同一张旧帧并重画一遍。
+    **只在窗口侧清没用，1 秒后又"复活"**，所以必须服务端把槽位清空。
+
+    ## 什么时候允许清（绝不误清活画面）
+    唯一判据：**真实画面帧**静默 ≥ `min_silence` 秒。
+    `_frame_rx_ts` 只由 `_update_live()` / `_update_live_tiles()` 写（= 手机真帧），
+    `_set_live_placeholder()` 那张占位图**不算**。手机还在原始链路上发帧时这个
+    时间戳一直在刷新 → 恒 409，调用方（live_window）会重试到手机真的停下来为止。
+
+    参数：`min_silence`（秒，默认 0.3，夹到 0.05~10）
+    返回：200 `{"cleared":true,"had_frame":bool,"quiet":0.42}`
+          409 `{"cleared":false,"reason":"still_receiving","quiet":0.05}`
+    """
+    global _live_jpeg, _live_tiles, _live_w, _live_h, _live_bytes, _live_ts
+    global _live_is_tiles, _live_seq
+    try:
+        min_sil = float(request.args.get("min_silence", CLEAR_FRAME_MIN_SILENCE))
+    except (TypeError, ValueError):
+        min_sil = CLEAR_FRAME_MIN_SILENCE
+    min_sil = max(0.05, min(10.0, min_sil))
+    with _live_lock:
+        quiet = (time.monotonic() - _frame_rx_ts) if _frame_rx_ts else None
+        # 从没收到过真帧 → 静默时间视作"足够久"（没有活画面可误清）
+        if quiet is not None and quiet < min_sil:
+            return jsonify({"cleared": False, "reason": "still_receiving",
+                            "quiet": round(quiet, 3)}), 409
+        had = (_live_jpeg is not None) or (_live_tiles is not None)
+        _live_jpeg = None
+        _live_tiles = None
+        _live_is_tiles = False
+        _live_w = 0
+        _live_h = 0
+        _live_bytes = 0
+        _live_ts = 0.0
+        _live_seq += 1          # 唤醒 /stream 的等待循环（槽位变了）
+        print("[实时] 已清空最后一帧（真实帧静默 %s ≥ %.2fs，原有帧=%s）"
+              % ("%.2fs" % quiet if quiet is not None else "无真帧", min_sil, had))
+        return jsonify({"cleared": True, "had_frame": bool(had),
+                        "quiet": round(quiet, 3) if quiet is not None else None})
 
 
 @app.route("/request_full", methods=["POST"])

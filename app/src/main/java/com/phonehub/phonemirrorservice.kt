@@ -175,10 +175,25 @@ class PhoneHubMirrorService : Service() {
         /**
          * ABR 的码率上下限。为什么下限是 800k：
          *   540p@60fps 下 800k 实测仍可看清文字（H.264 比 JPEG 省太多），
-         *   再低就糊得没法用了。上限 6M 是为高分辨率档（原生 1080p）留空间。
+         *   再低就糊得没法用了。
+         *
+         * ⚠️ 2026-10-25 修（用户 #4「最高画质依旧糊」）：
+         *   原来下限**与分辨率无关**，恒 800k。最高画质档 1080×2340@60 被压到 800kbps
+         *   = 0.017 bit/px/帧 → 必然糊成一坨（ABR 一旦降档就再也升不回来）。
+         *   现在下限按像素算：`max(800_000, px * 10)`（≈0.17 bit/px/帧），
+         *   eco 档仍走 ABR_ECO_MIN_BPS 的 800k 硬顶（那档是刻意省带宽）。
          */
         private const val ABR_MIN_BPS = 800_000
-        private const val ABR_MAX_BPS = 6_000_000
+        /** 下限的像素系数：px * 10 ≈ 0.17 bit/px/帧，1080×2340 时约 25M 的 1/4 = 6.3M */
+        private const val ABR_MIN_BPS_PER_PX = 10
+        /**
+         * ABR 上限。原来 6M：1080×2340@60 算出来 8.4M 会被压在 8M 初值之下、
+         * 且 ABR 永远升不过 6M。局域网带宽足够，高分辨率档提到 14M
+         * （ABR 升档仍是 1.1× 慢速，不会一上来就把链路打爆）。
+         */
+        private const val ABR_MAX_BPS = 14_000_000
+        /** 建屏时的初始码率上限（原来写死 8M，最高画质档一开就被压）。 */
+        private const val INITIAL_MAX_BPS = 14_000_000
         /**
          * 抗抖动档的 ABR 下限（P1-3）。
          *
@@ -611,6 +626,14 @@ class PhoneHubMirrorService : Service() {
     @Volatile private var capW = 0
     @Volatile private var capH = 0
     @Volatile private var appliedTargetWidth = 0   // 当前虚拟屏应用的目标宽度（画质档位）
+    /**
+     * 当前虚拟屏**按哪个 H.264 开关建的**（2026-10-25 新增，`applySettingsAndRebuild` 差异判断用）。
+     *
+     * 为什么不能用 [usingH264]：那是"编码器**实际**跑起来没有"（可能申请 H.264 但回退到 JPEG），
+     * 而这里要比较的是"用户**想要**哪条编码路径"。用错的话 H.264 回退机型上会认为
+     * "开关没变"，切开关永远不重建。
+     */
+    @Volatile private var appliedH264Wanted = false
 
     // 当前画质和音频设置
     @Volatile private var currentJpegQuality = 25
@@ -742,15 +765,32 @@ class PhoneHubMirrorService : Service() {
      *    setupDisplay() 每次建虚拟屏都会调它，所以"重置分辨率/方向/
      *    H.264 开关"这些重建路径也一并覆盖到了。
      */
-    private fun resetAbrState(bps: Int, eco: Boolean) {
+    /**
+     * @param px 本次虚拟屏/编码器的实际像素数（w*h），用来算**与分辨率无关**的码率下限。
+     *           2026-10-25（#4）：以前下限恒 800k，1080×2340@60 一旦被 ABR 降到 800k
+     *           就是 0.017 bit/px/帧 → 糊成一坨且永远升不回来。现在下限＝max(800k, px*10)
+     *           （≈0.17 bit/px/帧），并**夹在码率上限的一半以内**，避免 min>max
+     *           让 coerceIn 抛异常（Kotlin 的 coerceIn(min,max) 在 min>max 时会抛）。
+     */
+    private fun resetAbrState(bps: Int, eco: Boolean, px: Long) {
         synchronized(abrLock) {
             abrBitrate = bps
-            abrMin = if (eco) ABR_ECO_MIN_BPS else ABR_MIN_BPS
-            abrMax = if (eco) ECO_MAX_BPS else ABR_MAX_BPS
+            if (eco) {
+                // 省带宽档是刻意的 800k 硬顶，不参与像素换算
+                abrMin = ABR_ECO_MIN_BPS
+                abrMax = ECO_MAX_BPS
+            } else {
+                val pxFloor = (px * ABR_MIN_BPS_PER_PX)
+                val safeFloor = minOf(maxOf(ABR_MIN_BPS.toLong(), pxFloor),
+                                      (ABR_MAX_BPS / 2).toLong())
+                abrMin = safeFloor.toInt()
+                abrMax = ABR_MAX_BPS
+            }
             abrRttCount = 0
             abrRttEwma = 0.0
             abrGoodStreak = 0
             abrLastChangeAt = 0L
+            Log.i("PhoneHubMirror", "abr-reset bitrate=$bps min=$abrMin max=$abrMax px=$px eco=$eco")
         }
     }
 
@@ -1109,6 +1149,8 @@ class PhoneHubMirrorService : Service() {
                     finishLoop()
                     return
                 }
+                // 记住这次按哪个 H.264 开关建的（applySettingsAndRebuild 的差异判断基准）
+                appliedH264Wanted = PhoneHubMirrorService.isH264Enabled(this)
             } else {
                 // 不采集画面：不建虚拟屏、不起编码器。
                 // 两种可能：① scrcpy 链路（画面由电脑端 scrcpy 提供）② 模式=仅音频。
@@ -1223,7 +1265,7 @@ class PhoneHubMirrorService : Service() {
                 val est0 = (px0 * 60 / 18).toInt()   // 约 0.33 bit/像素/帧 @60fps
                 val eco = PhoneHubMirrorService.isEcoTier(this)
                 val bps0 = if (eco) ECO_MAX_BPS
-                           else est0.coerceIn(800_000, 8_000_000)
+                           else est0.coerceIn(800_000, INITIAL_MAX_BPS)
                 Log.i(TAG, "[H264] 尝试启动: ${capW}x$capH @60fps ${bps0/1000}kbps"
                         + if (eco) "（抗抖动档）" else "")
                 val enc = H264Encoder(
@@ -1257,7 +1299,7 @@ class PhoneHubMirrorService : Service() {
                     // 码率按**实际**尺寸重算（降级后尺寸小了，原来的码率偏高）
                     val px = encW.toLong() * encH
                     val bps = if (eco) ECO_MAX_BPS
-                              else (px * encFps / 18).toInt().coerceIn(800_000, 8_000_000)
+                              else (px * encFps / 18).toInt().coerceIn(800_000, INITIAL_MAX_BPS)
                     val vd = try {
                         mp.createVirtualDisplay(
                             "mirror-display-h264",
@@ -1275,7 +1317,7 @@ class PhoneHubMirrorService : Service() {
                         //    P1-2 —— abrGoodStreak / abrRttCount 必须在**每次**建虚拟屏时
                         //    清零。它们是跨投屏会话累积的，不复位会让下一次投屏
                         //    "继承"上一次的好样本计数，第一个好样本就可能凑够升档次数。
-                        resetAbrState(bps, eco)
+                        resetAbrState(bps, eco, px)
                         // P1-3：记住本次投屏实际生效的抗抖动状态，供 maybeAdaptBitrate()
                         //       做硬顶判断（不直接读 SharedPreferences，见 isEcoTierActive）
                         isEcoTierActive = eco
@@ -2256,6 +2298,8 @@ class PhoneHubMirrorService : Service() {
                     stopUploaders()
                     startUploaders()
                     startEncoder()
+                    // 重建后同步"当前按哪个 H.264 开关建的"，供 applySettingsAndRebuild 做差异判断
+                    appliedH264Wanted = PhoneHubMirrorService.isH264Enabled(this)
                     sendResult("投屏中 · ${capW}x$capH（已切换分辨率）")
                 } else {
                     sendResult("虚拟屏重建失败，停止投屏")
@@ -2431,21 +2475,40 @@ class PhoneHubMirrorService : Service() {
 
     /**
      * 运行中应用新设置（ACTION_APPLY_SETTINGS）：重读 清晰度、音质、模式、**链路**，
-     * **按需**建或拆虚拟屏、重启音频采集。
+     * **只在真的需要时**重建对应那一路（2026-10-25 二改，用户 #9/#10）。
      *
-     * 2026-10-24 改造（用户要求「切链路不许重启服务」）：
-     *   以前界面上切链路（原始 ↔ scrcpy）走的是「停服务 → 等 900ms → 起服务」整轮重启，
-     *   表现为断流重连、电脑端窗口重开、状态行闪一遍。
-     *   其实两条链路的差别只有**要不要虚拟屏 + 硬件编码器**，而重建动作天然是单向的：
-     *     · scrcpy → 原始：旧虚拟屏本来就不存在，直接新建 → 不存在"闪断"；
-     *     · 原始 → scrcpy：直接拆掉虚拟屏/编码器，没有需要新建的东西；
-     *     · 同一链路内改清晰度/方向/模式：保留原来的"拆旧建新"。
-     *   音频链路（复用同一个 MediaProjection）全程只断几十毫秒，电脑端无需重连。
+     * ## 为什么必须"条件化重建"（上一版的错）
+     * 上一版对音频/画面都是**无条件 stop + start**：
+     *   · 音频：每次切模式都 `stopAudioCapture()+startAudioCapture()` →
+     *     #10「音视频→仅音频 声音不能断」直接被违反，而且旧缓冲和新波形接在一起
+     *     就是 #1「爆破音」的来源之一；
+     *   · 画面：`wantVideo` 为真就 teardown+setup → #9「音视频→仅画面 画面显示不能断」
+     *     直接卡 0.5~2 秒。
+     *
+     * ## 现在的规则（日志 tag `PhoneHubMirror`，关键字 `rebuild-*-*`，便于 logcat 核对）
+     *   1. **音频**：只有采集参数（采样率/块大小）真的变了才重建 AudioRecord。
+     *      模式切换**不重建** —— `audioLoop` 每块实时读 `mirrorMode` 决定发不发
+     *      （MODE_VIDEO_ONLY 不发），缓冲与波形自然延续。
+     *   2. **画面**：
+     *      · 链路/模式让 `wantVideo` 从 false→true：新建虚拟屏（reason=link-on）；
+     *      · true→false：拆掉（reason=link-off，必须真的停止产帧，配合 PC 端清最后一帧）；
+     *      · 仍为 true 且**参数变了**（清晰度宽度/H.264 开关/屏幕方向）：拆旧建新（reason=params）；
+     *      · 仍为 true 且参数没变（纯模式切换，如 音视频↔仅画面）：**什么都不动**
+     *        （reason=not-needed）—— 采集线程继续跑，靠 `mirrorMode` 决定要不要编码/入队。
+     *   3. **上传/编码线程**：只有画面真重建时才重建（线程数依赖 usingH264），
+     *      否则保持不动，避免中途丢帧。
      */
     private fun applySettingsAndRebuild() {
         if (!isRunning) return
         mainHandler.post {
             if (!isRunning) return@post
+            // 先留一份旧值：下面全靠"差异"决定谁需要重建
+            val oldRate = currentAudioSampleRate
+            val oldChunk = currentAudioChunkMs
+            val oldWantVideo = virtualDisplay != null
+            val oldWantedH264 = appliedH264Wanted
+            val oldRotation = lastAppliedRotation
+
             sendResult("正在应用新设置…")
             // 重新读取全部设置
             currentJpegQuality = PhoneHubMirrorService.getCurrentJpegQuality(this)
@@ -2457,19 +2520,43 @@ class PhoneHubMirrorService : Service() {
 
             val wantVideo = wantsVideoCapture()
             val hasDisplay = virtualDisplay != null
+            val h264Wanted = PhoneHubMirrorService.isH264Enabled(this)
+            val resWidth = PhoneHubMirrorService.getCurrentResolutionWidth(this)
+            val rotationNow = currentRotation()
+
+            val audioParamsChanged = oldRate != currentAudioSampleRate ||
+                oldChunk != currentAudioChunkMs
+            val videoParamsChanged = resWidth != appliedTargetWidth ||
+                h264Wanted != oldWantedH264 ||
+                rotationNow != oldRotation
             Log.i(
                 TAG,
                 "[应用设置] capture_video=${PhoneHubMirrorService.isCaptureVideo(this)}" +
-                    " mode=$mirrorMode → 采集画面=$wantVideo（当前${if (hasDisplay) "有" else "无"}虚拟屏）"
+                    " mode=$mirrorMode → wantVideo=$wantVideo(旧=${oldWantVideo})" +
+                    " audio=${oldRate}Hz/${oldChunk}ms→${currentAudioSampleRate}Hz/${currentAudioChunkMs}ms" +
+                    " res=${appliedTargetWidth}→$resWidth h264=$h264Wanted(旧=$oldWantedH264)" +
+                    " rot=$rotationNow(旧=$oldRotation)"
             )
 
-            // ① 重启音频采集（音质/块大小在启动时读取，必须重启才生效；几十毫秒）
-            stopAudioCapture()
+            // ① 音频：只在采集参数真的变了时重建（模式切换不重启，#10）
+            if (audioParamsChanged) {
+                Log.i("PhoneHubMirror", "rebuild-audio reason=params old=${oldRate}Hz/${oldChunk}ms" +
+                    " new=${currentAudioSampleRate}Hz/${currentAudioChunkMs}ms")
+                stopAudioCapture()
+                try {
+                    mediaProjection?.let { startAudioCapture(it) }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "重启音频采集失败: ${e.message}")
+                }
+            } else {
+                Log.i("PhoneHubMirror", "rebuild-audio skipped reason=params-unchanged" +
+                    "（mode=$mirrorMode，采集通道保持连续，#10）")
+            }
 
-            // ② 画面：按新链路/模式**按需**建或拆虚拟屏
-            if (wantVideo) {
-                // 同一链路内改清晰度/方向 → 拆旧建新；从 scrcpy 热切过来时无需拆
-                if (hasDisplay) teardownDisplay()
+            // ② 画面：按"要不要 + 参数有没有变"决定建/拆/不动
+            var videoRebuilt = false
+            if (wantVideo && !hasDisplay) {
+                Log.i("PhoneHubMirror", "rebuild-video reason=link-on（新建虚拟屏）")
                 if (!setupDisplay()) {
                     sendResult("重建虚拟屏失败，停止投屏")
                     // P1-4：用 stopMirror 而非 finishLoop——前面已发过帧，
@@ -2477,28 +2564,40 @@ class PhoneHubMirrorService : Service() {
                     stopMirror()
                     return@post
                 }
-            } else {
-                // 切到 scrcpy 链路 / 仅音频：拆掉虚拟屏 + 硬件编码器，立刻停止产帧。
-                // 没有旧帧要"等新画面接上"，所以直接拆即可（比先建后拆更省）。
-                if (hasDisplay) teardownDisplay()
+                videoRebuilt = true
+            } else if (wantVideo && hasDisplay && videoParamsChanged) {
+                Log.i("PhoneHubMirror", "rebuild-video reason=params" +
+                    " res=${appliedTargetWidth}→$resWidth h264=$oldWantedH264→$h264Wanted" +
+                    " rot=$oldRotation→$rotationNow")
+                teardownDisplay()
+                if (!setupDisplay()) {
+                    sendResult("重建虚拟屏失败，停止投屏")
+                    stopMirror()
+                    return@post
+                }
+                videoRebuilt = true
+            } else if (!wantVideo && hasDisplay) {
+                Log.i("PhoneHubMirror", "rebuild-video reason=link-off（拆虚拟屏，确保手机立刻停止产帧）")
+                teardownDisplay()
                 capW = 0
                 capH = 0
-                Log.i(TAG, "不采集画面（scrcpy 链路 / 仅音频），虚拟屏与编码器已收掉")
+                videoRebuilt = true
+            } else {
+                Log.i("PhoneHubMirror", "rebuild-video skipped reason=not-needed" +
+                    " want=$wantVideo has=$hasDisplay（模式切换不断画面，#9）")
+            }
+            // 记住"想要"的编码路径，供下次差异判断（不能读 usingH264：它是"实际生效"）
+            if (videoRebuilt) appliedH264Wanted = if (wantVideo) h264Wanted else false
+
+            // ③ 上传/编码线程：只有画面重建过才重建（线程数依赖 usingH264）
+            if (videoRebuilt) {
+                stopUploaders()
+                if (wantVideo) startEncoder()
+                startUploaders()
+            } else {
+                Log.i("PhoneHubMirror", "rebuild-uploaders skipped reason=video-unchanged")
             }
 
-            // ③ 重启音频（仅画面模式也保持与原来一致：照常启动，只是不发送）
-            try {
-                mediaProjection?.let { startAudioCapture(it) }
-            } catch (e: Throwable) {
-                Log.w(TAG, "重启音频采集失败: ${e.message}")
-            }
-            // ⚠️ 上传线程数必须跟着编码路径重建（2026-10-19）：
-            //    用户可能在投屏中途切 H.264 开关，而 startUploaders 是按 usingH264
-            //    决定起 1 个（H.264 保序）还是 3 个（JPEG 并行）线程。若不重建，
-            //    从 JPEG 切到 H.264 时会残留 3 个并发线程 → 帧序被打乱 → 撕裂复现。
-            stopUploaders()
-            if (wantVideo) startEncoder()
-            startUploaders()
             // ④ 通知电脑端当前**模式 + 链路**（video 由 capture_video 决定，与 mode 正交）：
             //    仅音频 → PC 把残留画面换成占位图；切链路 → PC 据此决定要不要起 scrcpy。
             notifyPcMode(mirrorMode)

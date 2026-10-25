@@ -385,20 +385,38 @@ class PhoneHubAccessibilityService : AccessibilityService() {
     private fun sendKeyEvent(keyCode: Int) {
         try {
             LogUtil.inpD("尝试发送键码: $keyCode")
-            // 通过 InputManager 注入需要系统签名或 root；
-            // 无障碍服务只能分发媒体键等部分 KeyEvent，普通按键仅作尝试
+            // ⚠️ 2026-10-25 修（#19）：`AudioManager.dispatchMediaKeyEvent` **只处理媒体键**。
+            //    以前这里对回车/退格/Tab/方向键也这么发，Android 直接丢弃，
+            //    但日志照样打"派发成功" → 用户按了没反应、我们查日志还以为发出去了
+            //    （真机日志实测：DPAD_RIGHT(22) 也报"成功"）。现在按类型分流、失败如实记录：
+            //      · 媒体键（播放/暂停/上一首/下一首）→ AudioManager 可用；
+            //      · 其它键 → 本服务**没有**注入能力（需要系统签名/root），
+            //        正确通道是 PhoneHub 输入法的 InputConnection.sendKeyEvent()。
+            //        走不到输入法时明确报失败，让电脑端能据此提示用户切输入法。
+            val isMediaKey = keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_NEXT ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_STOP ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
+            if (!isMediaKey) {
+                LogUtil.inpW(
+                    "键码 $keyCode 不是媒体键：无障碍服务无法注入（需 PhoneHub 输入法通道）"
+                )
+                return
+            }
             val down = KeyEvent(KeyEvent.ACTION_DOWN, keyCode)
             val up = KeyEvent(KeyEvent.ACTION_UP, keyCode)
             val am = getSystemService(AUDIO_SERVICE) as? android.media.AudioManager
             if (am == null) {
-                LogUtil.inpE("无法获取 AUDIO_SERVICE，键码注入失败")
+                LogUtil.inpE("无法获取 AUDIO_SERVICE，媒体键注入失败")
                 return
             }
             @Suppress("DEPRECATION")
             am.dispatchMediaKeyEvent(down)
             @Suppress("DEPRECATION")
             am.dispatchMediaKeyEvent(up)
-            LogUtil.inpI("键码通过 AudioManager 派发成功: $keyCode")
+            LogUtil.inpI("媒体键已通过 AudioManager 派发: $keyCode")
         } catch (e: Exception) {
             LogUtil.inpE("sendKeyEvent 失败 (keyCode=$keyCode)", e)
         }

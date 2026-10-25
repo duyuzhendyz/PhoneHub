@@ -207,6 +207,57 @@ class SettingsPage(QWidget):
 
         scroll_layout.addWidget(phone_card)
 
+        # ===== 投屏设置（「手机屏幕」窗口）=====
+        # ⚠️ 这两个键写在 ~/PhoneHub/data/settings.json —— 「手机屏幕」窗口(live_window.py)
+        # 是**独立进程**，它每 2 秒 stat 一次这个文件（live_window._poll_cfg），
+        # 所以改完**不用重启投屏窗口**，也不用重启桌面 app。键名与那边一一对应：
+        #   · mirror_top_bar (bool, 默认 true)                     —— #18 顶部状态栏开关
+        #   · scrcpy_clarity ("low"/"medium"/"high", 默认 medium)  —— #13 scrcpy 清晰度档
+        mirror_card = CardWidget()
+        mirror_layout = QVBoxLayout(mirror_card)
+        mirror_layout.setContentsMargins(16, 16, 16, 16)
+        mirror_layout.setSpacing(12)
+
+        mirror_layout.addWidget(SubtitleLabel("投屏设置（「手机屏幕」窗口）"))
+
+        self.mirror_top_bar_cb = CheckBox("显示顶部状态栏")
+        self.mirror_top_bar_cb.setChecked(
+            bool(self.settings_data.get("mirror_top_bar", True)))
+        self.mirror_top_bar_cb.stateChanged.connect(self._on_mirror_top_bar_changed)
+        mirror_layout.addWidget(self.mirror_top_bar_cb)
+
+        _tb_desc = BodyLabel(
+            "关掉后「手机屏幕」窗口只保留底部按钮栏，画面区更大。默认开（重启也不影响）。")
+        _tb_desc.setWordWrap(True)
+        mirror_layout.addWidget(_tb_desc)
+
+        clarity_row = QHBoxLayout()
+        clarity_row.addWidget(BodyLabel("scrcpy 清晰度:"))
+        self.clarity_combo = ComboBox()
+        self.clarity_combo.setFixedWidth(220)
+        # 值的键名必须和 live_window.SCRCPY_CLARITY_TIERS 一致，别自己改字符串
+        self._clarity_keys = []
+        for _key, _label in (("low", "流畅（720p，省带宽）"),
+                             ("medium", "均衡（1080p，默认）"),
+                             ("high", "高清（1440p）")):
+            self.clarity_combo.addItem(_label, userData=_key)
+            self._clarity_keys.append(_key)
+        _cur = str(self.settings_data.get("scrcpy_clarity") or "medium").lower()
+        if _cur not in self._clarity_keys:
+            _cur = "medium"
+        self.clarity_combo.setCurrentIndex(self._clarity_keys.index(_cur))
+        self.clarity_combo.currentIndexChanged.connect(self._on_clarity_changed)
+        clarity_row.addWidget(self.clarity_combo)
+        clarity_row.addStretch(1)
+        mirror_layout.addLayout(clarity_row)
+
+        _cl_desc = BodyLabel(
+            "切换后「手机屏幕」窗口会自动重启 scrcpy 生效，画面/音频不断（不用重启程序）。")
+        _cl_desc.setWordWrap(True)
+        mirror_layout.addWidget(_cl_desc)
+
+        scroll_layout.addWidget(mirror_card)
+
         # ===== 剪贴板设置 =====
         clip_card = CardWidget()
         clip_layout = QVBoxLayout(clip_card)
@@ -551,6 +602,42 @@ class SettingsPage(QWidget):
                else "已关闭自动接收：手机发来的文件需要你点「接受」")
         InfoBar.success("自动接收", msg, parent=self, duration=3000,
                         position=InfoBarPosition.TOP)
+
+    # ── 投屏设置（「手机屏幕」窗口）────────────────────────────────────
+    # 两个 handler 都只做「改 self.settings_data + 立刻落盘」，
+    # 真正的生效由 live_window.py 自己的 mtime 轮询完成（独立进程，没法直接调函数）。
+
+    def _on_mirror_top_bar_changed(self, state):
+        """#18：投屏窗口顶部状态栏开关（默认开）。"""
+        on = bool(state)
+        self.settings_data["mirror_top_bar"] = on
+        self._save_settings()
+        try:
+            InfoBar.success(
+                "投屏顶部状态栏",
+                "已开启：投屏窗口显示顶部状态栏" if on else
+                "已关闭：投屏窗口只保留底部按钮栏",
+                parent=self, duration=2500, position=InfoBarPosition.TOP)
+        except Exception:
+            pass
+
+    def _on_clarity_changed(self, index):
+        """#13：scrcpy 清晰度档（low/medium/high）—— 窗口那边会静默重启 scrcpy 生效。"""
+        try:
+            key = self.clarity_combo.itemData(index) or "medium"
+        except Exception:
+            key = "medium"
+        self.settings_data["scrcpy_clarity"] = key
+        self._save_settings()
+        try:
+            InfoBar.success(
+                "scrcpy 清晰度",
+                "已切换到 %s，投屏窗口会自动重连生效"
+                % {"low": "流畅 720p", "medium": "均衡 1080p",
+                   "high": "高清 1440p"}.get(key, key),
+                parent=self, duration=3000, position=InfoBarPosition.TOP)
+        except Exception:
+            pass
 
     def _browse_recv_dir(self):
         dir_path = QFileDialog.getExistingDirectory(self, "选择接收文件夹")

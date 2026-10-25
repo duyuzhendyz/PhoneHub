@@ -55,6 +55,15 @@
     <!-- 活动识别（计步/运动状态）。Android 10+ 才是运行时权限，低版本声明无害 -->
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
 
+    <!-- 修改系统设置（2026-10-25，#19 自研输入法全自动切换的**前提**）
+         protectionLevel=signature|privileged，普通安装不会自动授予，
+         所以必须**装机后手工执行一次**（Lead 统一做）：
+             adb shell pm grant com.phonehub android.permission.WRITE_SECURE_SETTINGS
+         拿到后 PhoneHubIME.ensureDefault() 才能直接写
+         Settings.Secure.DEFAULT_INPUT_METHOD 把 PhoneHub 输入法切成默认；
+         没授权时程序**不崩**：降级为弹系统输入法选择器 + 提示（见 connectionmanager.handleKeyInputFromPc）。 -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+
     <!-- 通知读取 -->
     <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" />
 

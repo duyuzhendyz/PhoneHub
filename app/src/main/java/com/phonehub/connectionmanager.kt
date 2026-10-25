@@ -1071,7 +1071,7 @@ object ConnectionManager {
             ChannelType.ADB -> {
                 _currentChannel.value = ChannelType.ADB
                 _connectionState.value = ConnectionState.CONNECTED
-                _connectionMessage.value = "已连接 - USB 数据线"
+                _connectionMessage.value = "已连接 - adb通道"
                 startStatusPolling(ChannelType.ADB)
             }
             ChannelType.WIFI -> {
@@ -1821,29 +1821,189 @@ object ConnectionManager {
     private fun channelName(c: ChannelType): String = when (c) {
         ChannelType.WIFI -> "WiFi 直连"
         ChannelType.PAW -> "Cloudflare 隧道"
-        ChannelType.ADB -> "USB 数据线"
+        ChannelType.ADB -> "adb通道"
         ChannelType.NONE -> "无"
     }
 
+    // ───────────── 电脑指令回执（2026-10-25，#20 控制面板"点了没反应"的解药）─────────────
+    /**
+     * 当前正在执行的电脑指令的请求 id（由电脑端随指令下发 `req_id`）。
+     * 电脑端用它把回执和"最近一次点击"对上（3 秒收不到回执就显示"无响应"）。
+     * 指令是**串行**分发的（都从 /api/poll 的同一协程里来），所以单字段足够。
+     */
+    @Volatile
+    private var currentPcReqId: Int = -1
+
+    /**
+     * 把一条电脑指令的执行结果回执给电脑（#20）。
+     *
+     * **只走一条**已有上行路径：捎在 `action=phone_status` 的 `cmd_result` 字段里。
+     * 为什么不再另发一条独立 `action=cmd_result`（2026-10-25 二次简化，media-panel 预审指出）：
+     *   · 电脑端 `/api/cmd` 目前**没有** `cmd_result` 分支，独立消息会落到末尾 200、无人消费；
+     *   · 控制面板早已连着 `phone_status_received`，piggyback 立刻生效，还省一半 HTTP 请求。
+     * 若将来 bg-panel 在 connection_manager 里加了 `cmd_result_received` 信号 + 分支，
+     * 只要在下面再补一条独立消息即可（结构就是 `{id,cmd,ok,msg}`）。
+     *
+     * @param reqId 请求 id。默认取当前指令的 id；异步重试路径要**显式传入进入时的快照**，
+     *              否则期间若有新指令进来，id 会被覆盖 → PC 端把回执配到别的按钮上。
+     */
+    private fun reportCmdResult(cmd: String, ok: Boolean, msg: String = "",
+                                reqId: Int = currentPcReqId) {
+        val id = reqId
+        LogUtil.connI("[cmd_result] cmd=$cmd id=$id ok=$ok" + if (msg.isEmpty()) "" else " msg=$msg")
+        val piggyback = buildJsonMessage {
+            put("source", "phone")
+            putJsonObject("data") {
+                put("action", "phone_status")
+                putJsonObject("cmd_result") {
+                    put("id", id)
+                    put("cmd", cmd)
+                    put("ok", ok)
+                    if (msg.isNotEmpty()) put("msg", msg)
+                    put("ts", System.currentTimeMillis())
+                }
+            }
+        }
+        scope.launch { sendRaw(piggyback.toString()) }
+    }
+
+    /**
+     * 执行一条「只有无障碍服务能做」的指令，并把结果回执给电脑。
+     * 无障碍没连接时不再静默吞掉 —— 这是控制面板"点了没反应"的第一大来源。
+     */
+    private fun runAccessibilityCmd(
+        cmd: String,
+        action: (PhoneHubAccessibilityService) -> Unit
+    ) {
+        val acc = PhoneHubAccessibilityService.instance
+        if (acc == null) {
+            LogUtil.connW("$cmd 失败：无障碍服务未连接")
+            reportCmdResult(cmd, false, "无障碍服务未开启（手机设置→无障碍→PhoneHub）")
+            return
+        }
+        try {
+            action(acc)
+            reportCmdResult(cmd, true)
+        } catch (e: Throwable) {
+            LogUtil.connW("$cmd 异常: ${e.javaClass.simpleName}: ${e.message}")
+            reportCmdResult(cmd, false, e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /** 只弹一次输入法提示（8 秒冷却），避免电脑连续打字时手机被 Toast 刷屏。 */
+    @Volatile
+    private var lastImeHintAt = 0L
+    private fun hintImeOnce(ctx: Context, msg: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastImeHintAt < 8000) return
+        lastImeHintAt = now
+        try {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 走 PhoneHub 输入法提交（特殊键/普通字符/整段文本）。返回 false = 输入法没绑定输入框。 */
+    private fun tryCommitViaIme(key: String): Boolean {
+        val k = key.lowercase()
+        val fNum = if (k.length == 2 && k[0] == 'f') k.substring(1).toIntOrNull() else null
+        return when {
+            fNum != null && fNum in 1..12 -> PhoneHubIME.commitFunctionKey(fNum)
+            PhoneHubIME.commitKey(key) -> true
+            PhoneHubIME.commitText(key) -> true
+            else -> false
+        }
+    }
+
+    /** 旧的无障碍兜底（只对原生 EditText 有效；微信 X5 WebView 等自绘框无效）。 */
+    private fun legacyKeyFallback(key: String, data: JsonObject) {
+        val mods = data["mods"]?.jsonArray?.map { it.jsonPrimitive.contentOrNull ?: "" } ?: emptyList()
+        PhoneHubAccessibilityService.instance?.performKeyInput(key, mods)
+    }
+
+    /**
+     * 电脑键盘输入（#19 的核心）：**一律优先走自研 PhoneHub 输入法**，无论哪条投屏链路。
+     *
+     * 顺序：
+     *   ① 输入法已绑定当前输入框 → 直接 commitText（全场景通用，含微信/浏览器）；
+     *   ② 没绑定 → 幂等把 PhoneHubIME 设为默认输入法（需装机后 `pm grant WRITE_SECURE_SETTINGS`）：
+     *        · 切成功/本来就是 → 等 150ms 让 InputConnection 重绑 → 重试 commitText；
+     *        · 没权限 → 弹一次系统输入法选择器 + Toast 提示，并**回执 ok=false**（电脑端能看到原因）；
+     *   ③ 仍不行 → 回落无障碍 SET_TEXT（原生输入框还能用），并把失败原因回执给电脑。
+     * 全程不静默：每种结局都写日志 + 回执。
+     */
+    private fun handleKeyInputFromPc(key: String, data: JsonObject) {
+        // 异步重试路径要用"进入时"的 req_id 快照：期间若有新指令进来，
+        // 共享字段 currentPcReqId 会被覆盖 → 回执会配到别的按钮上（media-panel 预审 P3-2）。
+        val reqId = currentPcReqId
+        // ① 输入法已绑定：直接提交
+        if (tryCommitViaIme(key)) {
+            reportCmdResult("key", true, "ime", reqId)
+            return
+        }
+        val ctx = context
+        if (ctx == null) {
+            legacyKeyFallback(key, data)
+            reportCmdResult("key", false, "context 为空，已回落无障碍", reqId)
+            return
+        }
+        when (PhoneHubIME.ensureDefault(ctx)) {
+            PhoneHubIME.Companion.EnsureResult.ALREADY -> {
+                // 已经是默认输入法但当前没有绑定输入框（用户没点输入框/键盘被收起）
+                legacyKeyFallback(key, data)
+                reportCmdResult("key", false, "已默认 PhoneHub 输入法，但当前没有焦点输入框（先在手机上点一下输入框）", reqId)
+            }
+            PhoneHubIME.Companion.EnsureResult.SWITCHED -> {
+                scope.launch {
+                    delay(150)   // 等系统把 InputConnection 重绑到新输入法
+                    if (tryCommitViaIme(key)) {
+                        reportCmdResult("key", true, "ime_switched", reqId)
+                    } else {
+                        legacyKeyFallback(key, data)
+                        reportCmdResult("key", false, "已切到 PhoneHub 输入法，但仍未绑定输入框（先在手机上点一下输入框）", reqId)
+                    }
+                }
+            }
+            PhoneHubIME.Companion.EnsureResult.NO_PERMISSION -> {
+                hintImeOnce(ctx, "电脑键盘需要「PhoneHub 输入法」：请在弹出的列表里选它")
+                PhoneHubIME.showPicker(ctx)
+                legacyKeyFallback(key, data)
+                reportCmdResult("key", false, "no_permission：未授予 WRITE_SECURE_SETTINGS，已弹输入法选择器", reqId)
+            }
+            PhoneHubIME.Companion.EnsureResult.FAILED -> {
+                hintImeOnce(ctx, "切换「PhoneHub 输入法」失败，请在系统设置里手动选择")
+                legacyKeyFallback(key, data)
+                reportCmdResult("key", false, "switch_failed：写默认输入法失败（个别 ROM 加固），已弹提示", reqId)
+            }
+        }
+    }
+
     private fun handleCommand(cmd: String, data: JsonObject) {
+        // 电脑端随指令下发的请求 id（控制面板「3 秒无回执」关联用；老版本电脑端不带 → -1）
+        currentPcReqId = data["req_id"]?.jsonPrimitive?.intOrNull ?: -1
         when (cmd) {
             "media_play_pause", "media_prev", "media_next",
             "vol_up", "vol_down", "vol_mute" -> {
-                sendMediaKey(cmd)
+                val ok = sendMediaKey(cmd)
+                reportCmdResult(
+                    cmd, ok,
+                    if (ok) "" else "手机没有可控制的媒体会话/音量通道（媒体键需要手机正在播放）"
+                )
             }
             "set_volume" -> {
-                val vol = data["volume"]?.jsonPrimitive?.intOrNull ?: return
-                setVolume(vol)
+                val vol = data["volume"]?.jsonPrimitive?.intOrNull
+                if (vol == null) {
+                    reportCmdResult("set_volume", false, "缺少 volume 参数")
+                } else {
+                    val ok = setVolume(vol)
+                    reportCmdResult("set_volume", ok, if (ok) "" else "设置媒体音量失败（AudioManager 拒绝）")
+                }
             }
-            "back" -> {
-                PhoneHubAccessibilityService.instance?.performBack()
-            }
-            "home" -> {
-                PhoneHubAccessibilityService.instance?.performHome()
-            }
-            "recents" -> {
-                PhoneHubAccessibilityService.instance?.performRecents()
-            }
+            "back" -> runAccessibilityCmd("back") { it.performBack() }
+            "home" -> runAccessibilityCmd("home") { it.performHome() }
+            "recents" -> runAccessibilityCmd("recents") { it.performRecents() }
             "cancel_notification" -> {
                 // 电脑端右键菜单「在手机上删除」：功能10。
                 // ⚠️ 这个分支**必须放在 handleCommand 里**（电脑端 send_command
@@ -1868,78 +2028,94 @@ object ConnectionManager {
                 val key = data["key"]?.jsonPrimitive?.contentOrNull ?: ""
                 LogUtil.connI("open_notification: pkg=$pkg key=$key")
                 NotificationListener.instance?.openNotification(pkg, key)
+                reportCmdResult(
+                    "open_notification",
+                    NotificationListener.instance != null,
+                    if (NotificationListener.instance != null) "" else "通知使用权未开启"
+                )
             }
             "get_now_playing" -> {
                 // 电脑端控制面板打开时主动要一次（不等被动上报）——
                 // 手机只在曲目/播放态变化时上报，可能几十秒都没有新消息。
                 MediaWatcher.reportNow(force = true)
+                reportCmdResult("get_now_playing", true)
             }
             "get_active_notifications" -> {
                 // 电脑端「刷新」按钮：主动拉手机当前所有活动通知。
-                // 没授予通知监听权限时直接跳系统授权页 ——
-                // 否则用户只会看到"刷不出通知"，不知道差在哪一步。
+                // ⚠️ 2026-10-25 改（#20）：**无权限时不再自作主张跳到系统设置页** ——
+                //    以前用户点"刷新"会被弹到设置页，看着像"面板把我踢走了"。
+                //    现在回执 ok=false + 原因，由用户自己点「去授予」时才跳转。
                 LogUtil.connI("get_active_notifications")
-                if (isNotificationListenerEnabled()) {
+                val enabled = isNotificationListenerEnabled()
+                if (enabled) {
                     NotificationListener.instance?.reportAllActiveNotifications()
+                    reportCmdResult("get_active_notifications", true)
                 } else {
-                    Log.i(TAG, "通知监听权限未开启 → 跳转系统授权页")
-                    context?.let { openNotificationSettings(it) }
+                    LogUtil.connW("通知监听权限未开启，回执 no_notif_access（不再自动跳设置页）")
+                    reportCmdResult("get_active_notifications", false, "no_notif_access：手机未授予通知使用权")
                 }
             }
             "request_notif_permission" -> {
-                // 电脑端明确要求授权 → 同样跳转系统授权页（用户要求：直接跳过去）
+                // 电脑端「去授予」明确要求 → 跳转系统授权页（用户要求：直接跳过去）
                 context?.let { openNotificationSettings(it) }
+                reportCmdResult("request_notif_permission", context != null, "已跳转手机的通知使用权设置页")
             }
-            "open_notifications_panel" -> {
-                PhoneHubAccessibilityService.instance?.openNotifications()
+            "open_notifications_panel" -> runAccessibilityCmd("open_notifications_panel") {
+                it.openNotifications()
             }
-            "control_center" -> {
-                PhoneHubAccessibilityService.instance?.openQuickSettings()
+            "control_center" -> runAccessibilityCmd("control_center") {
+                it.openQuickSettings()
             }
-            "lock" -> {
-                PhoneHubAccessibilityService.instance?.performGlobalLock()
-            }
-            "wake" -> {
-                // 唤起：黑屏/熄屏时点亮到锁屏界面（等于按一下电源键），不解锁
-                PhoneHubAccessibilityService.instance?.performWake()
-            }
+            "lock" -> runAccessibilityCmd("lock") { it.performGlobalLock() }
+            "wake" -> runAccessibilityCmd("wake") { it.performWake() }
             "ime_switch" -> {
-                // 电脑端「切换输入法」按钮的**兜底路径**（adb 不可用时才走这里）。
-                // 能做的有限，因为切换输入法需要 WRITE_SECURE_SETTINGS，普通应用没有：
-                //   · 当前就是 PhoneHub 输入法 → 它作为活动输入法有权限切走，直接切回默认；
-                //   · 否则切不过去 → 弹系统输入法选择器，用户点一下。
-                // （adb 可用时电脑端会自己 `ime set`，走的是全自动那条路。）
-                Handler(Looper.getMainLooper()).post {
-                    if (PhoneHubIME.switchBack()) return@post
-                    try {
-                        val imm = context?.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                        imm?.showInputMethodPicker()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "弹出输入法选择器失败", e)
+                // 2026-10-25 语义定案（Lead）：**幂等的一次调用 —— 切到 PhoneHub 输入法**
+                //   · 已经是默认 → 立刻回 ok:true, already:true（不动 UI、不打断用户）
+                //   · 不是 → 用 WRITE_SECURE_SETTINGS 直接写 default_input_method（并补 enabled 列表）
+                //   · 没权限 → 弹系统选择器 + 回 ok:false, reason=no_permission
+                // 不再做"切走"（切回别的输入法由电脑端 adb 全自动那条路负责）。
+                val ctx = context
+                if (ctx == null) {
+                    reportCmdResult("ime_switch", false, "context 为空")
+                } else {
+                    when (PhoneHubIME.ensureDefault(ctx)) {
+                        PhoneHubIME.Companion.EnsureResult.ALREADY ->
+                            reportCmdResult("ime_switch", true, "already:true")
+                        PhoneHubIME.Companion.EnsureResult.SWITCHED ->
+                            reportCmdResult("ime_switch", true, "已切到 PhoneHub 输入法")
+                        PhoneHubIME.Companion.EnsureResult.NO_PERMISSION -> {
+                            hintImeOnce(ctx, "请在列表里选择「PhoneHub 输入法」")
+                            PhoneHubIME.showPicker(ctx)
+                            reportCmdResult("ime_switch", false, "no_permission：未授予 WRITE_SECURE_SETTINGS，已弹选择器")
+                        }
+                        PhoneHubIME.Companion.EnsureResult.FAILED -> {
+                            PhoneHubIME.showPicker(ctx)
+                            reportCmdResult("ime_switch", false, "switch_failed：写默认输入法失败，已弹选择器")
+                        }
                     }
                 }
             }
-            "screenshot" -> triggerScreenshot()
-            "get_volume" -> sendCurrentVolume()
+            "screenshot" -> {
+                // 无投影时 triggerScreenshot 会在手机上拉起 ScreenshotActivity（用户会看到授权页），
+                // 这里如实回执，避免"点了截图手机没反应"的错觉。
+                val hasProj = getCachedMediaProjection() != null
+                triggerScreenshot()
+                reportCmdResult(
+                    "screenshot", true,
+                    if (hasProj) "" else "手机没有投屏授权，已弹出截图授权页（请在手机上确认）"
+                )
+            }
+            "get_volume" -> {
+                sendCurrentVolume()
+                reportCmdResult("get_volume", true)
+            }
             "key" -> {
-                val key = data["key"]?.jsonPrimitive?.contentOrNull ?: return
-                val mods = data["mods"]?.jsonArray?.map { it.jsonPrimitive.contentOrNull ?: "" } ?: emptyList()
-                // 优先走 PhoneHub 输入法（commitText）：微信（X5 WebView）/浏览器等
-                // 自绘输入框对无障碍 SET_TEXT 不生效，输入法是所有输入框的通用入口
-                // （2026-10-05 用户实测：备忘录能进、微信进不去）。
-                // ⚠️ 分支顺序：先判特殊键名（否则 "enter" 会被 commitText 当字面文字打进框），
-                // 再把其余一切（普通字符/整段文本/中文）交 commitText；
-                // IME 未绑定（用户没切换输入法）就回退无障碍老路。
-                val k = key.lowercase()
-                val fNum = if (k.length == 2 && k[0] == 'f') k.substring(1).toIntOrNull() else null
-                val handledViaIme = when {
-                    fNum != null && fNum in 1..12 -> PhoneHubIME.commitFunctionKey(fNum)
-                    PhoneHubIME.commitKey(key) -> true
-                    PhoneHubIME.commitText(key) -> true
-                    else -> false
-                }
-                if (!handledViaIme) {
-                    PhoneHubAccessibilityService.instance?.performKeyInput(key, mods)
+                val key = data["key"]?.jsonPrimitive?.contentOrNull
+                if (key == null) {
+                    reportCmdResult("key", false, "缺少 key 参数")
+                } else {
+                    // #19：一律优先自研 PhoneHub 输入法（含自动切默认输入法 + 失败回执）
+                    handleKeyInputFromPc(key, data)
                 }
             }
             "camera_start" -> {
@@ -2006,6 +2182,7 @@ object ConnectionManager {
                 val pkg = data["package"]?.jsonPrimitive?.contentOrNull ?: ""
                 if (pkg.isEmpty()) {
                     Log.w(TAG, "open_app: 缺少 package 参数，忽略")
+                    reportCmdResult("open_app", false, "缺少 package 参数")
                     context?.let {
                         Toast.makeText(it, "电脑端未告知要打开哪个应用", Toast.LENGTH_SHORT).show()
                     }
@@ -2014,8 +2191,10 @@ object ConnectionManager {
                     if (launchIntent != null) {
                         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context?.startActivity(launchIntent)
+                        reportCmdResult("open_app", true, pkg)
                     } else {
                         Log.w(TAG, "open_app: 手机上找不到应用 $pkg")
+                        reportCmdResult("open_app", false, "手机上找不到应用：$pkg")
                         context?.let {
                             Toast.makeText(it, "手机上没有找到应用：$pkg", Toast.LENGTH_LONG).show()
                         }
@@ -2648,6 +2827,8 @@ object ConnectionManager {
                     put("device_model", android.os.Build.MODEL)
                     put("android_version", android.os.Build.VERSION.RELEASE)
                     put("volume", getCurrentMusicVolume())
+                    // #20：媒体音量满格值（电脑控制面板的滑块量程用它，别写死 15）
+                    put("volume_max", getMaxMusicVolume())
                     // 添加静音状态信息
                     put("muted", isMuted)
                     // 通知使用权是否已开：控制面板据此决定要不要提示"去授予权限"
@@ -2899,69 +3080,92 @@ object ConnectionManager {
         scope.launch { sendRaw(msg.toString()) }
     }
 
-    private fun sendMediaKey(cmd: String) {
-        // ① 优先走 MediaController 的 transportControls —— **这才是真正有效的路径**。
-        //    原来只走下面的 AudioManager，而 dispatchMediaKeyEvent 从 API 21 起废弃、
-        //    多数 ROM 上需要系统签名，实际是空操作（用户 2026-10-07 报「无法正常暂停」）。
+    /**
+     * 媒体/音量键。返回 true = 确实执行了（控制面板据此回执；#20）。
+     *
+     * ① 优先走 MediaController 的 transportControls —— **这才是真正有效的路径**。
+     *    原来只走下面的 AudioManager，而 dispatchMediaKeyEvent 从 API 21 起废弃、
+     *    多数 ROM 上需要系统签名，实际是空操作（用户 2026-10-07 报「无法正常暂停」）。
+     * ② 拿不到媒体会话时才回退旧路径（部分 ROM 上无效，但聊胜于无）。
+     */
+    private fun sendMediaKey(cmd: String): Boolean {
         val action = when (cmd) {
             "media_play_pause" -> "play_pause"
             "media_prev" -> "prev"
             "media_next" -> "next"
             else -> null
         }
-        if (action != null && MediaWatcher.sendTransport(action)) return
+        if (action != null && MediaWatcher.sendTransport(action)) return true
 
-        // ② 拿不到媒体会话时才回退旧路径（部分 ROM 上无效，但聊胜于无）
         val acc = PhoneHubAccessibilityService.instance
-        when (cmd) {
-            "media_play_pause" -> acc?.performMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-            "media_prev" -> acc?.performMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-            "media_next" -> acc?.performMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_NEXT)
+        return when (cmd) {
+            "media_play_pause" -> {
+                acc?.performMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE); acc != null
+            }
+            "media_prev" -> {
+                acc?.performMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS); acc != null
+            }
+            "media_next" -> {
+                acc?.performMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_NEXT); acc != null
+            }
             "vol_up" -> adjustVolume(true)
             "vol_down" -> adjustVolume(false)
             "vol_mute" -> toggleMute()
+            else -> false
         }
     }
 
-    private fun adjustVolume(up: Boolean) {
-        try {
+    /** @return true = 调整成功（控制面板回执用） */
+    private fun adjustVolume(up: Boolean): Boolean {
+        return try {
             val am = context?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+                ?: return false
             val dir = if (up) android.media.AudioManager.ADJUST_RAISE else android.media.AudioManager.ADJUST_LOWER
-            am?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, dir, 0)
+            am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, dir, 0)
+            true
         } catch (e: Exception) {
             Log.e(TAG, "adjustVolume failed (up=$up)", e)
+            false
         }
     }
 
-    private fun toggleMute() {
-        try {
+    /** @return true = 切换成功（控制面板回执用） */
+    private fun toggleMute(): Boolean {
+        return try {
             val am = context?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
-            am?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_TOGGLE_MUTE, 0)
+                ?: return false
+            am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_TOGGLE_MUTE, 0)
             // 更新静音状态：检查当前音量是否为0
-            val currentVol = am?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
+            val currentVol = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
             isMuted = (currentVol == 0)
             _mutedState.value = isMuted
             // 向PC发送最新的音量状态（包含mute标志）
             sendCurrentVolumeWithMuteStatus()
+            true
         } catch (e: Exception) {
             Log.e(TAG, "toggleMute failed", e)
+            false
         }
     }
 
-    private fun setVolume(vol: Int) {
-        try {
+    /** @return true = 设置成功（控制面板回执用） */
+    private fun setVolume(vol: Int): Boolean {
+        return try {
             val am = context?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
-            val maxVol = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 15
+                ?: return false
+            val maxVol = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 15
             val clamped = vol.coerceIn(0, maxVol)
-            am?.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, clamped, 0)
+            am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, clamped, 0)
             Log.i(TAG, "setVolume: $clamped (max=$maxVol)")
             // 更新静音状态
             isMuted = (clamped == 0)
             _mutedState.value = isMuted
             // 向PC发送最新的音量状态（包含mute标志）
             sendCurrentVolumeWithMuteStatus()
+            true
         } catch (e: Exception) {
             Log.e(TAG, "setVolume failed", e)
+            false
         }
     }
 
@@ -2981,10 +3185,22 @@ object ConnectionManager {
             putJsonObject("data") {
                 put("action", "volume_changed")
                 put("volume", volume)
+                // 2026-10-25（#20）：把**媒体音量满格值**一起上报。
+                // 电脑控制面板原来把滑块写死 0..15，而本机可能是 15/25/30 步 →
+                // 拖动位置和手机实际音量对不上（拖到中间手机已经最大/才一半）。
+                put("volume_max", getMaxMusicVolume())
                 put("muted", isMuted)
             }
         }
         scope.launch { sendRaw(msg.toString()) }
+    }
+
+    /** 媒体音量满格值（拿不到时按 15 兜底，与老版本行为一致）。 */
+    private fun getMaxMusicVolume(): Int {
+        return try {
+            val am = context?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+            am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 15
+        } catch (_: Exception) { 15 }
     }
 
     private fun getCurrentMusicVolume(): Int {
@@ -3001,6 +3217,9 @@ object ConnectionManager {
               putJsonObject("data") {
                   put("action", "volume_changed")
                   put("volume", vol)
+                  // #20：一起回满格值，电脑端滑块量程才对
+                  put("volume_max", getMaxMusicVolume())
+                  put("muted", (vol == 0))
               }
           }
           scope.launch { sendRaw(msg.toString()) }

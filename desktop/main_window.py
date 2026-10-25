@@ -217,7 +217,8 @@ class MainWindow(PhoneHubWindow):
     def _on_connection_changed(self, connected, channel):
         c = _c()
         if connected:
-            channel_names = {"wifi": "WiFi直连", "cloudflare": "Cloudflare 隧道", "adb": "USB数据线"}
+            # 用户 #14：旧文案「USB 线」→「adb通道」（也可能是无线 adb，叫 USB 会误导）
+            channel_names = {"wifi": "WiFi直连", "cloudflare": "Cloudflare 隧道", "adb": "adb通道"}
             self.status_label.setText(f"已连接 — {channel_names.get(channel, channel)}")
             self.status_label.setStyleSheet(f"color:{c['success']}; font-size: 12px; font-weight: 500;")
         else:

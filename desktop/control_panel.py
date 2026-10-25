@@ -25,7 +25,9 @@
   这是控制手机的面板，上一曲/暂停/下一曲也都是下发给手机的。
 """
 import base64
+import os
 import re
+import subprocess
 
 from PyQt5.QtCore import Qt, QSize, QTimer, QRectF, QEvent, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QImage, QPainter,
@@ -35,8 +37,9 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLa
                              QScrollArea, QGraphicsDropShadowEffect)
 
 from styles import _c
-from ui.compat import (BodyLabel, CardWidget, CaptionLabel, ListWidget, PushButton,
-                       SearchLineEdit, StrongBodyLabel, SubtitleLabel, TransparentToolButton)
+from ui.compat import (BodyLabel, CardWidget, CaptionLabel, LineEdit, ListWidget,
+                       PushButton, SearchLineEdit, StrongBodyLabel, SubtitleLabel,
+                       TransparentToolButton)
 
 # 手机端「快捷操作」指令（与投屏页、原 tkinter 控制面板同一组）
 QUICK_CMDS = [
@@ -44,6 +47,29 @@ QUICK_CMDS = [
     ("主屏", "home"), ("最近任务", "recents"), ("通知栏", "open_notifications_panel"),
     ("控制中心", "control_center"), ("手机截图", "screenshot"),
 ]
+
+# ---- 指令回执（2026-10-25，#20）------------------------------------------------
+# 手机端每条指令执行完会回一条 cmd_result{id,cmd,ok,msg}。
+# 面板按 id 关联"最近一次点击"：成功显示绿字、失败显示红字原因、3 秒没回执显示"无响应"。
+# 这样「控制面板点了没反应」从此有明确结论，不再靠猜。
+CMD_TIMEOUT_MS = 3000
+
+# 手机端 PhoneHub 输入法 id（与 AndroidManifest 的 .PhoneHubIME 对应）
+PHONE_IME_ID = "com.phonehub/.PhoneHubIME"
+
+# 指令 → 中文名（只用于面板状态行显示）
+CMD_LABELS = {
+    "lock": "锁屏", "wake": "唤起", "back": "返回", "home": "主屏",
+    "recents": "最近任务", "open_notifications_panel": "通知栏",
+    "control_center": "控制中心", "screenshot": "手机截图",
+    "set_volume": "设置音量", "vol_up": "音量+", "vol_down": "音量-",
+    "vol_mute": "静音切换", "ime_switch": "切换到 PhoneHub 输入法",
+    "media_prev": "上一首", "media_play_pause": "播放/暂停", "media_next": "下一首",
+    "get_active_notifications": "刷新通知", "request_notif_permission": "通知授权",
+    "open_notification": "打开通知", "cancel_notification": "删除通知",
+    "open_app": "打开应用", "get_now_playing": "刷新正在播放",
+    "key": "输入文字", "get_volume": "读取音量",
+}
 
 # 通知折叠时最多显示几条
 # ⚠️ 已废弃（2026-10-07）：改成按窗口实际高度动态算，见 NotifPanel._fit_count()。
@@ -225,33 +251,178 @@ class QuickActions(QWidget):
                              height=30), i // 2, i % 2)
         lay.addWidget(grid_card)
 
-        self.ime_btn = _btn(self, "⌨ 切换输入法", self._switch_ime, height=30)
+        self.ime_btn = _btn(self, "⌨ 切换到 PhoneHub 输入法", self._switch_ime, height=30)
         lay.addWidget(self.ime_btn)
+
+        # ---- 输入文字到手机（2026-10-25 新增，#19）----
+        # 为什么必须放在面板里：scrcpy 模式下 scrcpy 子窗口拿走焦点，
+        # 「手机屏幕」窗口的 keyPressEvent 收不到按键 → 电脑键盘**完全没有输入通道**。
+        # 面板里这个输入框把整段文字一次发给手机（cmd "key"），手机端走自研
+        # PhoneHub 输入法的 commitText —— 微信/浏览器这类自绘输入框也能进。
+        txt_card = CardWidget(self)
+        tl = QVBoxLayout(txt_card)
+        tl.setContentsMargins(10, 8, 10, 8)
+        tl.setSpacing(4)
+        tl.addWidget(CaptionLabel("输入文字到手机（走 PhoneHub 输入法）", txt_card))
+        self.text_input = LineEdit(txt_card)
+        self.text_input.setPlaceholderText("在手机上点好输入框，然后在这里打字")
+        self.text_input.setFixedHeight(30)
+        self.text_input.returnPressed.connect(self._send_text_to_phone)
+        tl.addWidget(self.text_input)
+        self.text_send_btn = _btn(txt_card, "发送到手机", self._send_text_to_phone, height=26)
+        tl.addWidget(self.text_send_btn)
+        lay.addWidget(txt_card)
+
+        # ---- 指令回执状态行（#20）----
+        self.cmd_status = CaptionLabel("", self)
+        self.cmd_status.setWordWrap(True)
+        lay.addWidget(self.cmd_status)
+
         lay.addStretch(1)
 
-    def _send(self, cmd):
+        # 指令回执跟踪：req_id -> cmd（3 秒没回执判"无响应"）
+        self._pending = {}
+        self._req_seq = 0
+        self._update_cmd_status("就绪", None)
+
+    # ---------- 指令下发 + 回执（#20 的核心）----------
+    def _next_req_id(self):
+        self._req_seq += 1
+        return self._req_seq
+
+    def _update_cmd_status(self, text, ok):
+        """状态行：ok=True 绿、False 红、None 灰（颜色全部取自当前主题）。"""
         try:
-            self.manager.send_command(cmd)
+            c = _c()
+            color = c["text_dim"] if ok is None else (c["success"] if ok else c["error"])
+            self.cmd_status.setStyleSheet("color: %s;" % color)
+            self.cmd_status.setText(text)
         except Exception:
             pass
+
+    def _send(self, cmd, extra=None):
+        """下发一条指令，并跟踪回执（失败/无响应都要让用户看见）。"""
+        try:
+            rid = self._next_req_id()
+            payload = {"req_id": rid}
+            if extra:
+                payload.update(extra)
+            self.manager.send_command(cmd, extra=payload)
+            self._pending[rid] = cmd
+            label = CMD_LABELS.get(cmd, cmd)
+            self._update_cmd_status("已发送：%s …" % label, None)
+            QTimer.singleShot(CMD_TIMEOUT_MS, lambda r=rid: self._on_cmd_timeout(r))
+        except Exception as e:
+            self._update_cmd_status("发送失败：%s" % e, False)
+
+    def _on_cmd_timeout(self, rid):
+        cmd = self._pending.pop(rid, None)
+        if cmd is None:
+            return      # 已经回执过
+        self._update_cmd_status(
+            "⚠ %s 无响应（%d 秒内没收到手机回执）" % (CMD_LABELS.get(cmd, cmd),
+                                                CMD_TIMEOUT_MS // 1000), None)
+
+    def on_cmd_result(self, result):
+        """手机端回执（cmd_result）：按 id 关联最近一次点击，显示成功/失败原因。"""
+        if not isinstance(result, dict):
+            return
+        rid = result.get("id")
+        cmd = str(result.get("cmd") or "")
+        ok = bool(result.get("ok"))
+        msg = str(result.get("msg") or "")
+        if rid in self._pending:
+            self._pending.pop(rid, None)
+        label = CMD_LABELS.get(cmd, cmd)
+        if ok:
+            extra = "" if msg in ("", "already:true") else "（%s）" % msg
+            self._update_cmd_status("✓ %s 成功%s" % (label, extra), True)
+        else:
+            self._update_cmd_status("✗ %s 失败：%s" % (label, msg or "未知原因"), False)
 
     def _send_volume(self):
-        try:
-            self.manager.send_command("set_volume", extra={"volume": self.vol_slider.value()})
-        except Exception:
-            pass
+        self._send("set_volume", {"volume": self.vol_slider.value()})
 
     def _toggle_mute(self):
-        self._send("vol_mute")
+        # 文字翻转只是乐观显示；真实状态以手机回传的 muted 为准（set_phone_muted）
         self._phone_muted = not self._phone_muted
         self.mute_btn.setText("取消静音" if self._phone_muted else "静音")
+        self._send("vol_mute")
 
-    def _switch_ime(self):
-        """切换手机输入法 —— 来回切（adb 可用就全自动，见 live_window.switch_phone_ime）。"""
+    def _send_text_to_phone(self):
+        """把输入框里的整段文字发到手机（走 PhoneHub 输入法 commitText）。"""
+        text = (self.text_input.text() or "")
+        if not text:
+            self._update_cmd_status("输入框是空的", False)
+            return
+        # 整段文本一次下发：手机端 commitText(text, 1) 追加到当前光标处
+        self._send("key", {"key": text, "mods": []})
+        self.text_input.clear()
+        # 让焦点留在输入框，方便连续输入
         try:
-            self.manager.send_command("ime_switch")
+            self.text_input.setFocus()
         except Exception:
             pass
+
+    def _switch_ime(self):
+        """切到「PhoneHub 输入法」（幂等）。
+
+        两级策略：
+        1. **adb 可用 → 全自动**（`ime enable` + `ime set`，工程内 adb，不依赖 PATH）。
+           scrcpy 模式本身就要 adb，这条几乎总是能走通。
+        2. **adb 不通 → 交给手机端**（`ime_switch`）：新版 APK 若已 `pm grant
+           WRITE_SECURE_SETTINGS` 会直接切成默认；没授权则弹系统选择器并把
+           `no_permission` 回执显示在状态行。
+        """
+        ok = self._ime_via_adb()
+        if ok is True:
+            self._update_cmd_status("✓ 已切到 PhoneHub 输入法（adb）", True)
+            return
+        if ok is False:
+            self._update_cmd_status("adb 切换失败 → 改由手机端尝试…", None)
+        self._send("ime_switch")
+
+    def _ime_via_adb(self):
+        """用工程内 adb 把手机默认输入法切成 PhoneHubIME。
+
+        @return True=成功；False=执行了但没生效；None=adb 不可用（调用方回退手机端）
+        """
+        try:
+            from toolpaths import ADB as adb_exe
+        except Exception:
+            adb_exe = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "adb", "adb.exe")
+        if not adb_exe or not os.path.exists(adb_exe):
+            return None
+
+        def _sh(*args):
+            r = subprocess.run([adb_exe, "shell"] + list(args),
+                               capture_output=True, text=True, timeout=8)
+            return (r.stdout or "").strip()
+
+        try:
+            dev = subprocess.run([adb_exe, "devices"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            dev = dev.replace("offline", "").replace("unauthorized", "")
+            if "device" not in dev:
+                return None
+            _sh("ime", "enable", PHONE_IME_ID)
+            _sh("ime", "set", PHONE_IME_ID)
+            cur = _sh("settings", "get", "secure", "default_input_method")
+            return cur == PHONE_IME_ID
+        except Exception:
+            return None
+
+    def set_volume_max(self, vmax):
+        """手机端上报的媒体音量满格值（有的 ROM 是 15，有的是 25/30）。"""
+        try:
+            vmax = int(vmax)
+        except Exception:
+            return
+        if vmax <= 0 or vmax == self.vol_slider.maximum():
+            return
+        self.vol_slider.setRange(0, vmax)
+        self.vol_slider.setValue(min(self.vol_slider.value(), vmax))
 
     def set_phone_volume(self, v):
         """手机端同步过来的音量（拖动中不覆盖用户操作）。"""
@@ -259,7 +430,7 @@ class QuickActions(QWidget):
             return
         try:
             v = int(v)
-            self.vol_slider.setValue(v)
+            self.vol_slider.setValue(min(v, self.vol_slider.maximum()))
             self.vol_value.setText(str(v))
         except Exception:
             pass
@@ -343,8 +514,17 @@ class NowPlayingCard(QWidget):
         w.setGraphicsEffect(e)
 
     def _send(self, cmd):
+        """下发媒体键。
+
+        2026-10-25（#20）：优先走 ControlPanel 注入的 `status_cb`（带回执/无响应提示），
+        这样媒体键也能在左栏状态行看到"成功/失败原因"，不再点了没反应没痕迹。
+        """
         try:
-            self.manager.send_command(cmd)
+            cb = getattr(self, "status_cb", None)
+            if cb is not None:
+                cb(cmd)
+            else:
+                self.manager.send_command(cmd)
             # 留一条桌面侧痕迹：手机端日志只在"真的收到并执行"时才有记录，
             # 出问题时要能区分「没发出去」和「发出去手机没执行」。
             try:
@@ -644,7 +824,13 @@ class NotifPanel(QWidget):
         """
         self._log("[通知] 手动刷新")
         try:
-            self.manager.send_command("get_active_notifications")
+            cb = getattr(self, "send_cb", None)
+            if cb is not None:
+                # 走带回执的通道：手机端没给通知使用权时会回 ok=false + no_notif_access，
+                # 左栏状态行直接显示原因（#20：不再把用户弹到系统设置页）。
+                cb("get_active_notifications")
+            else:
+                self.manager.send_command("get_active_notifications")
             self._flash("已请求刷新")
         except Exception as e:
             self._log("[通知] 刷新下发失败: %s" % e)
@@ -657,7 +843,11 @@ class NotifPanel(QWidget):
         ACTION_NOTIFICATION_LISTENER_SETTINGS），这里直接复用，不另造一套。
         """
         try:
-            self.manager.send_command("request_notif_permission")
+            cb = getattr(self, "send_cb", None)
+            if cb is not None:
+                cb("request_notif_permission")
+            else:
+                self.manager.send_command("request_notif_permission")
         except Exception:
             pass
 
@@ -784,7 +974,11 @@ class NotifPanel(QWidget):
             self._flash("这条通知没有包名，无法打开")
             return
         try:
-            self.manager.send_command("open_notification", {"pkg": pkg, "key": key})
+            cb = getattr(self, "send_cb", None)
+            if cb is not None:
+                cb("open_notification", {"pkg": pkg, "key": key})
+            else:
+                self.manager.send_command("open_notification", {"pkg": pkg, "key": key})
         except Exception as e:
             self._log("[通知] 打开下发失败: %s" % e)
             self._flash("打开失败")
@@ -802,11 +996,16 @@ class NotifPanel(QWidget):
             self._flash("这条通知无法定位")
             return
         try:
-            self.manager.send_command("cancel_notification", {
+            payload = {
                 "key": key, "pkg": pkg,
                 "tag": nf.get("sbn_tag") or "",
                 "id": int(nf.get("sbn_id") or 0),
-            })
+            }
+            cb = getattr(self, "send_cb", None)
+            if cb is not None:
+                cb("cancel_notification", payload)
+            else:
+                self.manager.send_command("cancel_notification", payload)
             self._flash("已在手机上删除")
         except Exception as e:
             self._log("[通知] 删除下发失败: %s" % e)
@@ -912,7 +1111,11 @@ class AppLauncher(QWidget):
         if not pkg:
             return
         try:
-            self.manager.send_command("open_app", {"package": pkg})
+            cb = getattr(self, "send_cb", None)
+            if cb is not None:
+                cb("open_app", {"package": pkg})
+            else:
+                self.manager.send_command("open_app", {"package": pkg})
         except Exception:
             pass
 
@@ -974,6 +1177,15 @@ class ControlPanel(QWidget):
         self.launcher.setFixedWidth(224)
         root.addWidget(self.launcher)
 
+        # 子面板统一走「带回执的下发通道」（#20）：媒体键/通知/应用启动器的结果
+        # 都显示到左栏状态行（成功绿、失败红+原因、3 秒无回执提示"无响应"）。
+        try:
+            self.player.status_cb = self.quick._send
+            self.notifs.send_cb = self.quick._send
+            self.launcher.send_cb = self.quick._send
+        except Exception:
+            pass
+
         self._wire()
 
     def _wire(self):
@@ -995,16 +1207,34 @@ class ControlPanel(QWidget):
             m.phone_mute_received.connect(self.quick.set_phone_muted)
         except Exception:
             pass
-        # 手机状态里带 notif_access → 决定通知块显示"列表"还是"去授予权限"提示
+        # 指令回执（#20）**只走一条**路径：手机把 cmd_result 捎在 phone_status 里
+        # （`/api/cmd` 的 phone_status 分支 → phone_status_received → _on_phone_status）。
+        # ⚠️ 这里**不要**连 `m.cmd_result_received` —— connection_manager.py 里没有这个信号
+        #    （AGENTS.md「已知缺口 13」就是这条悬空连接，2026-10-25 已清掉）。
+        #    若将来电脑端真加了该信号，再在这里补 try-connect 即可。
         try:
             m.phone_status_received.connect(self._on_phone_status)
         except Exception:
             pass
 
     def _on_phone_status(self, body):
+        body = body or {}
         try:
-            if "notif_access" in (body or {}):
+            if "notif_access" in body:
                 self.notifs.set_notif_access(body.get("notif_access"))
+        except Exception:
+            pass
+        # 媒体音量满格值（#20：滑块量程按手机实际步数走，不再写死 15）
+        try:
+            if body.get("volume_max") is not None:
+                self.quick.set_volume_max(body.get("volume_max"))
+        except Exception:
+            pass
+        # 指令回执（#20）：手机端把 cmd_result 捎在 phone_status 里回传
+        try:
+            res = body.get("cmd_result")
+            if isinstance(res, dict):
+                self.quick.on_cmd_result(res)
         except Exception:
             pass
 

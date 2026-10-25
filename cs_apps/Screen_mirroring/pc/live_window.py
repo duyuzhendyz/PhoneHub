@@ -81,11 +81,49 @@ except Exception:
 HERE = os.path.dirname(os.path.abspath(__file__))
 CALIB_PATH = os.path.join(HERE, "calib.json")   # 注入偏移校准（相对工程，可移植）
 
+#: 投屏窗口的**用户设置**（桌面设置页写、本进程只读，2s 一次按 mtime 热生效）：
+#:   · mirror_top_bar (bool, 默认 True)                    —— #18「是否开启投屏顶部栏」
+#:   · scrcpy_clarity ("low"/"medium"/"high", 默认 medium) —— #13，scrcpy-bridge 自己读
+#: ⚠️ 与 desktop/settings.json（secret_token / port，桌面 app 自己的运行配置）
+#:    **不是**同一个文件：那个是程序配置，这个是「用户设置」，跟主题一样放用户目录。
+UI_SETTINGS_FILE = os.path.join(
+    os.path.expanduser("~"), "PhoneHub", "data", "settings.json")
+
+
+def _read_ui_settings():
+    """读 ~/PhoneHub/data/settings.json（读不到 / 不是 dict → 空 dict，绝不抛）。"""
+    try:
+        with open(UI_SETTINGS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
 # PhoneHub 输入法的组件名（adb `ime` 命令用这个 id）
 PHONE_IME_ID = "com.phonehub/.PhoneHubIME"
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(
-    os.environ.get("PHONEHUB_MIRROR_PORT", "5423"))
+def _cli_port():
+    """命令行第一个参数 = 端口（`mirror_server.py` 靠它拉起本进程）。
+
+    ⚠️ 2026-10-25（qa-harness 反馈，实际把自测台跑崩过）：
+    原来直接 `int(sys.argv[1])` —— 一旦有人把本文件**当模块 import** 而宿主进程自己
+    带了别的 CLI 参数（例如 `run_all.py --only D6`），这里会 `ValueError: '--only'`
+    直接在 import 阶段炸掉。现在只在"第一个参数确实是纯数字"时才当端口，
+    否则安静退回环境变量 / 默认 5423。
+    契约不变：第一个位置参数是整数端口时照旧生效，`PHONEHUB_MIRROR_PORT` 也照旧。
+    """
+    try:
+        if len(sys.argv) > 1 and str(sys.argv[1]).strip().isdigit():
+            return int(str(sys.argv[1]).strip())
+    except Exception:
+        pass
+    try:
+        return int(os.environ.get("PHONEHUB_MIRROR_PORT", "5423"))
+    except Exception:
+        return 5423
+
+
+PORT = _cli_port()
 BASE = "http://127.0.0.1:%d" % PORT
 
 
@@ -233,7 +271,14 @@ class _TileAssembler:
             if img.mode != "RGB":
                 img = img.convert("RGB")
             if img.size != (view_w, view_h):
-                img = img.resize((view_w, view_h), Image.BOX)
+                # ★ 2026-10-25（#4 修复）：按方向选滤波器。
+                #   `Image.BOX` 是**区域平均**，只适合缩小（而且实测比 BILINEAR 快 2~4 倍）；
+                #   一旦窗口可用区比源图还大（540 宽档 + 大窗口、或窗口被拉大后切回原始链路），
+                #   BOX 就是拿 4 个块取平均去"放大"，边缘出块状台阶 —— 用户报的"糊"有一部分来自这里。
+                #   所以：缩小仍 BOX（保持实测性能），放大改 BILINEAR（不产生块边界）。
+                up = img.size[0] < view_w or img.size[1] < view_h
+                img = img.resize((view_w, view_h),
+                                 Image.BILINEAR if up else Image.BOX)
         except Exception:
             return None
         self._base = img
@@ -406,6 +451,15 @@ ACAP = ARATE * 3                    # 环形缓冲 3s
 APREFILL = int(ARATE * 0.35)        # 预填充 350ms 后开播（原 180ms）
 AMAXBUF = int(ARATE * 1.2)          # 缓冲超 1.2s → 丢到 0.5s 重对齐（原 0.8s）
 
+#: 块缝缝合淡变的长度（样本）。64 @48k ≈ 1.33ms —— 听不出来，但足以把
+#: "上一块尾巴 → 下一块开头"的硬台阶（问题#1 的爆破音）抹成连续波形。
+AFADE = 64
+#: 判定"上游丢了一块 / 迟到了"的阈值：到达间隔 > 上块时长×1.6 + 25ms。
+#: 60ms 的块正常抖动 10~20ms；丢一块则 ≥120ms。宁可多判（多一次 1.3ms 淡变，
+#: 听不出来），也不要漏判（漏一次就是一声"咔"）。
+AGAP_FACTOR = 1.6
+AGAP_SLACK = 0.025
+
 
 def _dsm_factor(sr):
     """手机采样率 → 降采样倍率（0 = 不需要降/非法）。
@@ -495,10 +549,30 @@ class AudioMonitor:
         self._carry = b""
         self.got_bytes = 0
         self.stream_rate = 48000        # 手机端当前音频采样率（音质分档后可能是 96k/192k）
+        self.audio_gen = None           # 服务端音频源代次（/status.audio.gen），变了就 reprime
         # 降采样 FIR 的跨块状态（余数 + 尾巴）。见 _downsample 的说明。
         self._dsm_state = {"carry_l": np.zeros(0, dtype=np.float32),
                            "carry_r": np.zeros(0, dtype=np.float32),
                            "ok": False}
+        # ── 块缝检测 / 诊断计数（2026-10-25，问题#1）──────────────────────
+        #
+        # 【为什么要这套东西】画面大切换（滑动切界面）时手机端一个关键帧就把 WiFi
+        # 上行灌满，音频块迟到超过手机端队列余量（8×60ms=480ms）后**手机会静默丢块**
+        # （phonemirrorservice.kt `audioLoop` 的 `audioQ.pollFirst()`），
+        # PC 端 `_audio_stream_q` 满时同样静默丢最旧。于是播放端环形缓冲**一直是满的**
+        # （`filled` 不掉），`_callback` 里"欠载淡变"那条路永远不触发 ——
+        # 上一块的最后一个样本和下一块第一个样本直接拼成**硬台阶**，
+        # 听感就是"咔 / 爆破音"。所以必须按**到达间隔**判断"上游丢了一块/迟到了"，
+        # 在写入点做一次短淡变把台阶抹平（见 `_push` 里的缝合段）。
+        self._last_push_t = 0.0         # 上一块到达时刻（monotonic）
+        self._last_chunk_sec = 0.0      # 上一块代表多少秒音频
+        # 诊断计数：只增不减（stop() 也不清零，才能当累计值看）
+        self.underruns = 0              # 声卡回调欠载次数
+        self.gap_events = 0             # 判定"上游丢块/迟到"的次数
+        self.seam_fades = 0             # 实际做了缝合淡变的次数
+        self.chunks = 0                 # 收到的音频块数
+        self.reprimes = 0               # 换源后重建预填充次数（**不重开 socket**）
+        self.reconnects = 0             # /audio_stream 连接重建次数
 
     # ── 对外 ──
     def start(self):
@@ -509,6 +583,9 @@ class AudioMonitor:
             self.wpos = 0; self.filled = 0
             self.primed = False; self._in_gap = True; self._fade = 0
             self._carry = b""; self.got_bytes = 0
+        # 块缝检测状态清零（新连接从零开始，第一块不该被当成"迟到的"）
+        self._last_push_t = 0.0
+        self._last_chunk_sec = 0.0
         # FIR 跨块状态也要重置（重新开播时按新的 stream_rate 从头来）
         self._dsm_state["carry_l"] = np.zeros(0, dtype=np.float32)
         self._dsm_state["carry_r"] = np.zeros(0, dtype=np.float32)
@@ -537,15 +614,21 @@ class AudioMonitor:
             return 48000
 
     def _rate_poller(self):
-        """每 5s 同步一次手机端采样率（用户中途改音质档位时能跟上）。
+        """每 2s 同步一次手机端采样率 + **音频源代次**（问题#1 / #10）。
 
-        ⚠️ 采样率变了必须**清空缓冲**（2026-10-07 修）：
-        缓冲里已经躺着按旧倍率降采样过的样本，倍率一变那些样本的时长就不对了，
-        播放出来就是破音。所以这里清空 + 取消 primed，让它重新预填充 ——
-        听感是一小段静音，但**不会破音**，这个取舍是对的。
+        ⚠️ 采样率变了必须**清空缓冲**（2026-10-07 修）：缓冲里已经躺着按旧倍率降采样过的
+        样本，倍率一变那些样本的时长就不对了，播放出来就是破音。所以这里清空 + 取消
+        primed，让它重新预填充 —— 听感是一小段静音，但**不会破音**，这个取舍是对的。
+
+        ⚠️ 2026-10-25（问题#10）再加一个 **代次**：手机端每次重发 `/audio_start`
+        （= AudioRecord 重建，例如切模式时它自己重启了音频采集）服务端都会 `_audio_gen += 1`
+        并清空 `_audio_stream_q`。客户端要是继续吃环形缓冲里压着的旧数据、再把新源的头接上去，
+        拼接处就是爆音。所以代次一变就 `reprime()`：**不关 socket**（连接保持，符合
+        #10「音频通道不能拆」），只把本地缓冲作废重预填充。
+        轮询从 5s 缩到 2s：换源后的爆音要在 2s 内收拾掉。
         """
         while self.running:
-            for _ in range(50):
+            for _ in range(20):
                 if not self.running:
                     return
                 time.sleep(0.1)
@@ -553,10 +636,17 @@ class AudioMonitor:
                 return
             try:
                 st = requests.get(self.base + "/status", timeout=3, headers=AUTH_HDR).json()
-                r = int((st.get("audio") or {}).get("rate") or 48000)
+                au = st.get("audio") or {}
+                r = int(au.get("rate") or 48000)
                 if 8000 <= r <= 192000 and r != self.stream_rate:
                     self.stream_rate = r
                     self._on_rate_changed()
+                gen = au.get("gen")
+                if gen is not None:
+                    prev = self.audio_gen
+                    if prev is not None and gen != prev:
+                        self.reprime("手机端音频源重建 gen %s→%s" % (prev, gen))
+                    self.audio_gen = gen
             except Exception:
                 pass
 
@@ -571,6 +661,52 @@ class AudioMonitor:
         self._dsm_state["carry_l"] = np.zeros(0, dtype=np.float32)
         self._dsm_state["carry_r"] = np.zeros(0, dtype=np.float32)
         self._dsm_state["ok"] = False
+
+    def reprime(self, reason=""):
+        """换源后重建"预填充"，**绝不重开 /audio_stream 连接**（问题#9/#10 的核心保证）。
+
+        与 `stop()+start()` 的区别（关键，别改成 stop/start）：
+          · stop() 会关掉声卡流、关掉 `_resp`、`running=False` → 下一个读者线程要重连，
+            期间 1s 左右没有声音，而且 /stream、scrcpy 那些完全无关的链路也会被牵动；
+          · 本函数只作废**本地**缓冲状态，声卡流与 HTTP 连接都原样保留。
+        换源（手机重建 AudioRecord）时我们要的正是后者：极短静音 + 淡入，
+        而不是"把整条音频通道拆了重建"。
+        """
+        with self.lock:
+            self.filled = 0
+            self.primed = False
+            self._in_gap = True
+            self._fade = 0
+        self._dsm_state["carry_l"] = np.zeros(0, dtype=np.float32)
+        self._dsm_state["carry_r"] = np.zeros(0, dtype=np.float32)
+        self._dsm_state["ok"] = False
+        self._last_push_t = 0.0
+        self._last_chunk_sec = 0.0
+        self.reprimes += 1
+        try:
+            _log("[音频] 重新预填充（%s）" % (reason or "换源"))
+        except Exception:
+            pass
+
+    def stats(self):
+        """诊断快照（自测/状态栏用）。**纯读**，不改任何状态。"""
+        with self.lock:
+            filled = self.filled
+            primed = self.primed
+        return {
+            "running": self.running,
+            "rate": self.stream_rate,
+            "filled_ms": round(filled * 1000.0 / ARATE, 1),
+            "primed": primed,
+            "chunks": self.chunks,
+            "bytes": self.got_bytes,
+            "underruns": self.underruns,
+            "gap_events": self.gap_events,
+            "seam_fades": self.seam_fades,
+            "reprimes": self.reprimes,
+            "reconnects": self.reconnects,
+            "gen": self.audio_gen,
+        }
 
     def stop(self):
         if not self.running:
@@ -612,6 +748,10 @@ class AudioMonitor:
                             return
                         if not chunk:
                             continue
+                        # ⚠️ 这里**不是**"没数据=异常"（问题#9/#10）：
+                        #    仅画面模式下手机不发音频，/audio_stream 会长时间一个字节都不吐，
+                        #    但连接是**保持**的（服务端 `get(timeout=5)` 静默等待，绝不补静音）。
+                        #    所以真正的断流只能靠异常分支判断；这里只统计，不重连、不尖叫。
                         buf = carry + chunk
                         usable = len(buf) - (len(buf) % 4)
                         carry = buf[usable:]
@@ -624,9 +764,13 @@ class AudioMonitor:
                 # 服务端关了流 → 若仍在试听就重连
             except Exception as e:
                 if self.running:
+                    # 这里才是真·断流（连接被掐/服务端重启）。重连后重新预填充 + 淡入，
+                    # 避免"旧尾巴 + 新头"拼接爆音。
+                    self.reconnects += 1
                     self.report("音频流中断: %s" % type(e).__name__)
             if self.running:
                 self.report("重连中…")
+                self.reprime("音频流重连")
                 time.sleep(1.0)
 
     def _push(self, l, r):
@@ -652,11 +796,42 @@ class AudioMonitor:
            按旧倍率处理过的样本 —— 倍率一变，那些样本的时长就不对了。
            现在倍率变化时**清空缓冲 + 重新预填充**（听感是一小段静音，
            但不会破音；保住这一点比"平滑过渡"更重要）。
+
+        ## 2026-10-25 新增第 4 条：**块缝缝合**（问题#1 的真因）
+
+        画面大切换（滑动切界面）时，手机端一个关键帧把 WiFi 上行灌满，
+        音频块迟到超过手机端队列余量（8×60ms=480ms）→ 手机 `audioQ.pollFirst()`
+        **静默丢块**；PC 端 `_audio_stream_q` 满时同样静默丢最旧。
+        这种丢块**不会让缓冲欠载**（`filled` 一直是满的），所以 `_callback` 里
+        "欠载→淡入 / 将断→淡出"两条路都进不去 —— 上一块的尾巴和下一块的开头
+        直接拼成**硬台阶**，听感就是"咔 / 爆破音"。
+
+        现在按**到达间隔**判"上游丢了一块"（`AGAP_FACTOR/AGAP_SLACK`），
+        在写入点做 64 样本（≈1.3ms）的缝合淡变：
+          · 先把已写进环形缓冲的最后 64 个样本就地淡出（预填充 350ms，
+            那些样本绝大多数还没播出去）；
+          · 再把新块的头 64 个样本淡入。
+        台阶被抹成一段极短的平滑过渡。误判代价只是 1.3ms 的淡变（听不出来），
+        漏判代价是一声爆音，所以阈值故意取得偏松。
         """
         sr = self.stream_rate
         n = len(l)
         if n == 0:
             return
+
+        # ── 块缝检测（问题#1）──
+        # 时长按**降采样前**的块算（n/stream_rate 才是这块代表的真实时间）。
+        now = time.monotonic()
+        seam = False
+        if self._last_push_t > 0.0 and self._last_chunk_sec > 0.0:
+            expect = self._last_chunk_sec * AGAP_FACTOR + AGAP_SLACK
+            if now - self._last_push_t > expect:
+                seam = True
+                self.gap_events += 1
+        self._last_push_t = now
+        self._last_chunk_sec = n / float(sr if sr > 0 else ARATE)
+        self.chunks += 1
+
         if sr != ARATE and sr > 0:
             k = _dsm_factor(sr)
             if k > 1:
@@ -677,6 +852,32 @@ class AudioMonitor:
                 return                # 非法倍率，丢这块
 
         with self.lock:
+            if seam:
+                # ① 上一块的尾巴就地淡出。用 `filled` 夹一下：如果缓冲本来就几乎空
+                #    （刚 reprime 过），就越过 0 写回的旧数据，别去淡零。
+                fade = int(min(AFADE, self.filled, n))
+                if fade > 0:
+                    w = np.linspace(1.0, 0.0, fade, endpoint=False, dtype=np.float32)
+                    a = (self.wpos - fade) % ACAP
+                    if a + fade <= ACAP:
+                        self.ringL[a:a + fade] *= w
+                        self.ringR[a:a + fade] *= w
+                    else:
+                        kk = ACAP - a
+                        self.ringL[a:] *= w[:kk]
+                        self.ringL[:fade - kk] *= w[kk:]
+                        self.ringR[a:] *= w[:kk]
+                        self.ringR[:fade - kk] *= w[kk:]
+                # ② 新块的头淡入（拷贝一份，绝不改调用方传进来的数组语义）
+                fi = int(min(fade, n))
+                if fi > 0:
+                    l = l.copy()
+                    r = r.copy()
+                    g = np.linspace(0.0, 1.0, fi, endpoint=False, dtype=np.float32)
+                    l[:fi] *= g
+                    r[:fi] *= g
+                if fade > 0:
+                    self.seam_fades += 1
             end = self.wpos + n
             if end <= ACAP:
                 self.ringL[self.wpos:end] = l
@@ -782,6 +983,7 @@ class AudioMonitor:
                     outdata[k:avail, 1] = self.ringR[:avail - k]
                 self.filled -= avail
             if avail < frames:                        # 断流段
+                self.underruns += 1                   # 诊断计数（自测断言"切换前后不增"）
                 self._in_gap = True
                 self._fade = 0
                 outdata[avail:] = 0
@@ -820,7 +1022,7 @@ def _pil_to_pixmap(img):
 
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QRect   # noqa: E402
-from PyQt5.QtGui import QFont, QGuiApplication            # noqa: E402
+from PyQt5.QtGui import QFont, QFontMetrics, QGuiApplication            # noqa: E402
 from PyQt5.QtWidgets import (QApplication, QFrame, QHBoxLayout,  # noqa: E402
                              QLabel, QPushButton, QSizePolicy,
                              QVBoxLayout, QWidget)
@@ -895,6 +1097,10 @@ def _local_qss():
 QFrame#liveBar { background: %(track)s; border: none; }
 QLabel#liveBarText { background: transparent; }
 QLabel#liveHint { background: transparent; color: %(dim)s; }
+/* #11：底部「声音」由按钮改成**状态文本** —— 透明底、无边框，一眼看出是状态 */
+QLabel#liveSound {
+    background: transparent; border: none; color: %(text)s; padding: 2px 4px;
+}
 QPushButton#liveBtn {
     background: %(btn)s; border: 1px solid %(btn_border)s;
     border-radius: %(r)dpx; padding: 3px 10px; color: %(text)s;
@@ -969,6 +1175,64 @@ class _FlatButton(_Button):
         super().__init__(text, slot)
         self.setObjectName("liveFlat")
         self.setFlat(True)
+
+
+class _FitLabel(QLabel):
+    """放不下就自动降一档字号的标签（#11 的状态文案用）。
+
+    为什么需要：用户指定的第二句文案「仅画面下无法播放手机声音」在**竖屏窄窗**
+    （实测 273px 宽）里比可用宽度多 6px —— QLabel 会直接把尾巴裁掉
+    （P4 上屏实测：sizeHint 179 > 控件宽 173）。文案是用户的**原话**，不能改，
+    所以这里"放不下就把字号从 9pt 逐档降到 7pt 为止"，而不是截断/换行
+    （换行会把 61px 的底栏顶高，破坏 CHROME_H 口径）。
+    """
+
+    _PT_MAX = 9
+    _PT_MIN = 7
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self._fit_pt = None
+        self._base_font = None
+
+    def _need_w(self, pt):
+        f = QFont(self._base_font or self.font())
+        f.setPointSize(pt)
+        # +10 = QSS 里的左右 padding(4+4) + 2px 保险
+        return QFontMetrics(f).horizontalAdvance(self.text()) + 10
+
+    def refit(self):
+        """按当前宽度选一个放得下的字号（宽度变化时会被 resizeEvent 再调）。
+
+        ⚠️ 必须用**控件自己的样式表**改字号，不能 `setFont()`：本窗口套着
+        `_local_qss()`，Qt 在每次 polish 时会按样式表重新解析字体，
+        把 `setFont()` 设进去的字号**冲掉**（实测：设成 8pt 后 sizeHint 又回到
+        9pt 的值，等于没生效）。控件级 QSS 的 font-size 优先级最高，不会被冲。
+        """
+        if self._base_font is None:
+            self._base_font = QFont(self.font())
+        avail = max(self.width(), 1)
+        pt = self._PT_MAX
+        while pt > self._PT_MIN and self._need_w(pt) > avail:
+            pt -= 1
+        if pt == self._fit_pt:
+            return
+        self._fit_pt = pt
+        self.setStyleSheet("font-size: %dpt;" % pt)
+
+    def setText(self, txt):
+        super().setText(txt)
+        try:
+            self.refit()
+        except Exception:
+            pass
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        try:
+            self.refit()
+        except Exception:
+            pass
 
 
 class MirrorView(QLabel):
@@ -1085,20 +1349,32 @@ class LiveWindow(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 标题栏行：状态文字（左）+ 📌 置顶开关（右，点击切换，永久置顶/取消）
-        # 系统标题栏没法往上面加按钮，所以放在紧贴标题栏下面的状态条里
+        # ── 顶部状态条（我们自绘的"标题栏"）：状态文字(左) + 窗口级小按钮(右) ──
+        # 系统标题栏没法往里加按钮，所以把 ⌨/📌 这类**窗口级**按钮放在紧贴标题栏
+        # 下面的这条 26px 状态条里 —— 这就是用户说的「把指定按钮按到标题栏上」（#15）。
+        # ⚠️ 26 是 CHROME_TOP_H 的来源。改高度必须同步 CHROME_TOP_H / CHROME_H，
+        #    并通知 scrcpy-bridge（他的 scrcpy 摆位读 _canvas_offsets()）。
         bar_row = QFrame()
         bar_row.setObjectName("liveBar")
         bar_row.setFixedHeight(26)
         bar_lay = QHBoxLayout(bar_row)
         bar_lay.setContentsMargins(8, 0, 0, 0)
         bar_lay.setSpacing(0)
+        self._bar_lay = bar_lay
         self.bar = QLabel("正在连接...")
         self.bar.setObjectName("liveBarText")
         self.bar.setStyleSheet("font-family: Consolas, monospace;")
         bar_lay.addWidget(self.bar, 1)
+        # ⌨ 键盘（2026-10-25 #15）：这个按钮以前**没有 parent、不在任何布局里** ——
+        # 代码写了，用户从来没见过、也点不到。它是窗口级功能（把键盘焦点交给本窗口，
+        # 之后按键走 keyPressEvent 转发给手机），按用户要求收进顶栏。
+        self.kbd_btn = _FlatButton("⌨", self.focus_keyboard)
+        self.kbd_btn.setToolTip(
+            "键盘输入：把键盘焦点交给投屏窗口，之后直接打字 = 打到手机里")
+        bar_lay.addWidget(self.kbd_btn, 0)
+        # 📌 置顶：**全窗口唯一的一个**（#15 把底栏那个重复的合并进来了）
         self.pin_btn = _FlatButton("📌 置顶", self.toggle_topmost)
-        self.pin_btn.setObjectName("liveFlat")
+        self.pin_btn.setToolTip("置顶：窗口一直保持最前（再点一次取消，快捷键 t）")
         bar_lay.addWidget(self.pin_btn, 0)
         root.addWidget(bar_row, 0)
         # 贴条模式要把它藏起来 —— 用户只要**下面那两排按钮**
@@ -1140,7 +1416,7 @@ class LiveWindow(QWidget):
         self.scrcpy_host.setVisible(False)
         root.addWidget(self.scrcpy_host, 1)
 
-        # 底部两行：上行=试听开关 + 录制开关；下行=两点滑动
+        # 底部两行：上行=声音**状态文本** + 录制开关；下行=控制面板 + 两点滑动
         bottom = QFrame()
         bottom.setObjectName("liveBar")
         bl = QVBoxLayout(bottom)
@@ -1155,10 +1431,16 @@ class LiveWindow(QWidget):
         self._row1, self._row2 = row1, row2      # 贴条时要改成竖排
 
         self.audio = AudioMonitor(BASE, lambda t: self.audio_msg.emit(t))
-        self.audio_btn = _Button(
-            "🔊 声音:关" if sd is not None else "声音不可用(缺 sounddevice)",
-            self.toggle_audio)
-        self.audio_btn.setObjectName("liveAccent")
+        # #11（用户要求）：这里以前是个**按钮**，文案 `🔊 声音:试听中` ——
+        # 用户看不出这是状态，还以为是个开关。现在改成**纯状态文本**：
+        #   正在播 → 「🔊 正在播放手机声音」
+        #   仅画面 → 「🔇 仅画面下无法播放手机声音」（模式 2 本来就没声音可播）
+        # 属性名仍叫 `audio_btn`（_smoke_live_kb.py 和贴条面板都在引用它）。
+        self.audio_btn = _FitLabel(self.SOUND_IDLE)
+        self.audio_btn.setObjectName("liveSound")
+        self.audio_btn.setToolTip("手机声音的播放状态（由手机端投屏模式决定，不用手动开）")
+        self.audio_btn.setMinimumWidth(90)
+        self.audio_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         row1.addWidget(self.audio_btn, 1)
         self.rec_btn = _Button("● 开始录制", self.toggle_record)
         self.rec_btn.setObjectName("liveRec")
@@ -1173,25 +1455,31 @@ class LiveWindow(QWidget):
         self.swipe_btn = _Button(self.SWIPE_IDLE, self.toggle_swipe_mode)
         self.swipe_btn.setObjectName("liveBtn")
         row2.addWidget(self.swipe_btn, 1)
-        # 投屏B：scrcpy -m 1080 --video-codec=h265，窗口被收养进本窗口
+        # ── #12（用户要求）：窗口里不要「投屏B」按钮 ──────────────────────
+        # scrcpy 现在是**自动拉起**的（_poll_status 见 capture_video=False 就起，
+        # run() 里也会起），按钮纯属历史残留。
+        # ⚠️ 属性**必须保留**：scrcpy-bridge 的 _spawn_scrcpy / _stop_scrcpy /
+        #    _enter_original_chain 都会 setText() 它 → 做成隐藏零尺寸即可。
         self.scrcpy_btn = _Button("投屏B · scrcpy H.265", self.toggle_scrcpy)
-        row2.addWidget(self.scrcpy_btn, 0)
-        # 贴条模式的「置顶」按钮（2026-10-22：贴左侧后，全屏时靠它保持可见）
-        # ⌨ 键盘输入（2026-10-23 用户要求）：
-        # scrcpy 本身就把物理键盘映射进手机，但前提是 **scrcpy 窗口拿到焦点**。
-        # 竖条是独立窗口，点它一下焦点就跑竖条上来了，打字全被吞掉。
-        # 所以给一个按钮：点它 → 把 scrcpy 窗口提到前台并还原（若被最小化）→ 直接开打。
-        # ⌨ 键盘：把焦点交给**本窗口**，之后按键走原有的实体键盘转发
-        # （keyPressEvent → _main_cmd("key") → 手机 performKeyInput）。
-        # 注意不是把焦点给 scrcpy —— scrcpy 已经被 --keyboard=disabled 关掉键盘了。
-        self.kbd_btn = _Button("⌨ 键盘", self.focus_keyboard)
-        self.kbd_btn.setObjectName("liveFlat")
+        self.scrcpy_btn.setVisible(False)
+        self.scrcpy_btn.setFixedSize(0, 0)
+        # ── #15（用户要求）：底栏那个「📌 置顶」删掉（和顶栏重复、状态还各持一份）──
+        # 方法名 toggle_pin_stick 与属性名 pin_stick_btn 都保留给
+        # _build_stick_panel / 老调用点；真正的状态只有 `_topmost` 一份。
         self.pin_stick_btn = _Button("📌 置顶", self.toggle_pin_stick)
-        row2.addWidget(self.pin_stick_btn, 0)
+        self.pin_stick_btn.setVisible(False)
+        self.pin_stick_btn.setFixedSize(0, 0)
         root.addWidget(bottom, 0)
         # 存一下：投屏B 时要把它单独留着，其余隐藏（2026-10-22 用户要求
         # 「把原来的 pyqt5 窗口下面那些组件也弄到 scrcpy 的窗口上」）
         self.bottom_bar = bottom
+
+        # #18：启动就按设置决定顶栏显隐（默认开；关掉时只留底栏 61px）
+        try:
+            if not self._top_bar_enabled():
+                self.top_bar_row.setVisible(False)
+        except Exception:
+            pass
 
         self.setStyleSheet(_local_qss())     # 本窗口专用配色（色源 = 调色板）
 
@@ -1270,6 +1558,531 @@ class LiveWindow(QWidget):
 
     #: scrcpy 窗口标题（用来 FindWindow 找到它）
     SCRCPY_TITLE = "PhoneHubScrcpy"
+
+    # ── #13 清晰度档位：(key, 标签, -m 最大边长, -b 码率上限) ──────────────────
+    #  持久化在 ~/PhoneHub/data/scrcpy_prefs.json（兼容 settings.json 的 scrcpy_clarity），
+    #  跟随定时器每秒 stat 一次 → 设置页改完**不用重启桌面 app**，热重启 scrcpy 就生效。
+    SCRCPY_CLARITY_TIERS = (
+        ("low",    "流畅 720p",  720,  "3M"),
+        ("medium", "均衡 1080p", 1080, "8M"),
+        ("high",   "高清 1440p", 1440, "16M"),
+    )
+    SCRCPY_CLARITY_DEFAULT = "medium"
+
+    # ── #16 跟随定时器周期 ────────────────────────────────────────────────
+    #  原来写死 5ms = 200 次/秒唤醒，每一拍约 7 次 Win32 调用（最贵的是
+    #  FindWindowW，它会枚举全部顶层窗口逐个比标题）。本机 i5-4210U 只有 2C/4T，
+    #  这条 UI 线程定时器和 Python 音频线程、scrcpy 的解码/SDL 渲染抢同一批核，
+    #  用户感知就是"时卡时流畅"。现在：稳定态 20ms，检测到矩形变化后 0.5s 内
+    #  升到 8ms（跟手），窗口被藏/最小化时 100ms。
+    FOLLOW_MS = 20
+    FOLLOW_BURST_MS = 8
+    FOLLOW_BURST_SECS = 0.5
+    FOLLOW_HIDDEN_MS = 100
+
+    #: 清晰度改完 → 等旧 scrcpy 真退出后再起新的（避免两个 scrcpy 抢同一台手机）
+    _scrcpy_restart = pyqtSignal()
+
+    @classmethod
+    def _user32(cls):
+        """缓存的 user32（#16：热路径里不要再 `import ctypes` + 每次重设 restype）。"""
+        u = getattr(cls, "_u32_cache", None)
+        if u is not None:
+            return u
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        try:
+            # 64 位下不设 restype，HWND 会被截断成 int32 —— 这条以前每拍都设一遍
+            u.FindWindowW.restype = wintypes.HWND
+        except Exception:
+            pass
+        try:
+            cls._u32_cache = u
+        except Exception:
+            pass
+        return u
+
+    # ── #13 清晰度：持久化读写 ──
+
+    @staticmethod
+    def _data_dir():
+        """本程序与主程序共用的数据目录（~/PhoneHub/data，和 settings.json 同一处）。"""
+        return os.path.join(os.path.expanduser("~"), "PhoneHub", "data")
+
+    def _prefs_paths(self):
+        """清晰度设置可能落盘的位置。"""
+        d = self._data_dir()
+        return (os.path.join(d, "scrcpy_prefs.json"),
+                os.path.join(d, "settings.json"))
+
+    def _prefs_sig(self):
+        """两个设置文件的 (mtime, size) 签名 —— 只 stat 不读内容，1Hz 也几乎零成本。"""
+        sig = []
+        for p in self._prefs_paths():
+            try:
+                st = os.stat(p)
+                sig.append((int(st.st_mtime), int(st.st_size)))
+            except Exception:
+                sig.append(None)
+        return tuple(sig)
+
+    def _load_scrcpy_clarity(self):
+        """读清晰度档位：环境变量 > settings.json:scrcpy_clarity > scrcpy_prefs.json:clarity。"""
+        valid = [t[0] for t in self.SCRCPY_CLARITY_TIERS]
+        env = (os.environ.get("PHONEHUB_SCRCPY_CLARITY") or "").strip().lower()
+        if env in valid:
+            return env
+        prefs, settings = self._prefs_paths()
+        # settings.json 是设置页（ui-window #13 UI）写的主路径，优先读它；
+        # scrcpy_prefs.json 是本程序 set_scrcpy_clarity() 自己写的兜底。
+        for path, key in ((settings, "scrcpy_clarity"), (prefs, "clarity")):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+                v = str(data.get(key) or "").strip().lower()
+                if v in valid:
+                    return v
+            except Exception:
+                continue
+        return self.SCRCPY_CLARITY_DEFAULT
+
+    def scrcpy_clarity(self):
+        """当前清晰度档位 → (key, 标签, -m 最大边长, -b 码率)。"""
+        key = getattr(self, "_scrcpy_clarity", None) or self._load_scrcpy_clarity()
+        for t in self.SCRCPY_CLARITY_TIERS:
+            if t[0] == key:
+                return t
+        return self.SCRCPY_CLARITY_TIERS[1]
+
+    def set_scrcpy_clarity(self, key, restart=True):
+        """设置清晰度并持久化（#13）。restart=True 时立刻热重启 scrcpy 让它生效。
+
+        供设置页 / 任何 UI 调用；也可以直接改 JSON 文件 —— `_maybe_reload_scrcpy_clarity`
+        每秒 stat 一次，改完自动生效（不用重启桌面 app）。
+        """
+        key = str(key or "").strip().lower()
+        valid = [t[0] for t in self.SCRCPY_CLARITY_TIERS]
+        if key not in valid:
+            return False
+        self._save_scrcpy_prefs(key)
+        self._scrcpy_clarity = key
+        self._clarity_sig = self._prefs_sig()
+        try:
+            self._update_scrcpy_topbar(force=True)
+        except Exception:
+            pass
+        if restart:
+            self._restart_scrcpy_for_clarity()
+        return True
+
+    def _save_scrcpy_prefs(self, key):
+        """写 ~/PhoneHub/data/scrcpy_prefs.json（合并写，不覆盖别人的键）。
+
+        ⚠️ 这里**只写自己的 scrcpy_prefs.json**，绝不改写 settings.json ——
+        那个文件是设置页 + connection_manager 共用的，别人（ui-window）的键会被冲掉。
+        """
+        try:
+            d = self._data_dir()
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, "scrcpy_prefs.json")
+            data = {}
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            data["clarity"] = key
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception as e:
+            try:
+                _log("[投屏B] 保存清晰度失败: %r" % (e,))
+            except Exception:
+                pass
+            return False
+
+    def _maybe_reload_scrcpy_clarity(self):
+        """1Hz 检查清晰度设置文件（#13 热生效）：变了就热重启 scrcpy。"""
+        now = time.monotonic()
+        if now - getattr(self, "_clarity_poll_ts", 0.0) < 1.0:
+            return
+        self._clarity_poll_ts = now
+        sig = self._prefs_sig()
+        if sig == getattr(self, "_clarity_sig", None):
+            return
+        self._clarity_sig = sig
+        new = self._load_scrcpy_clarity()
+        if new == getattr(self, "_scrcpy_clarity", None):
+            return
+        self._scrcpy_clarity = new
+        try:
+            _log("[投屏B] 清晰度改为 %s，热重启 scrcpy 生效" % (self.scrcpy_clarity()[1],))
+        except Exception:
+            pass
+        self._restart_scrcpy_for_clarity()
+
+    def _restart_scrcpy_for_clarity(self):
+        """清晰度变了 → 静默重启 scrcpy（#13）。
+
+        quiet=True 收旧进程：**不发 mirror_stop**，手机端投屏不中断，音频链路不断。
+        旧进程真退出后才拉起新的（`_scrcpy_restart` 信号），避免两个 scrcpy 抢同一台手机。
+        """
+        if getattr(self, "_scrcpy_proc", None) is None:
+            try:
+                self._update_scrcpy_topbar(force=True)
+            except Exception:
+                pass
+            return
+        if getattr(self, "_clarity_restarting", False):
+            return
+        self._clarity_restarting = True
+        self._scrcpy_restart_wanted = True      # 收尾结束由 _resume_scrcpy_after_stop 补起
+        try:
+            self.toast_msg.emit("清晰度切换：%s（重启投屏，约 1 秒）"
+                                % (self.scrcpy_clarity()[1],), 3.0)
+        except Exception:
+            pass
+        self._stop_scrcpy(quiet=True)
+        # 兜底（ui-window P1-1）：万一收尾回调走不到（线程起不来 / 信号丢了），
+        # 5 秒后强行解闸并提示，否则用户看到的是"改清晰度完全没反应"。
+        try:
+            QTimer.singleShot(5000, self._clarity_watchdog)
+        except Exception:
+            pass
+
+    def _clarity_watchdog(self):
+        """看门狗：清晰度热重启若 5 秒后还卡在"重启中"，解闸并提示（ui-window P1-1）。"""
+        if not getattr(self, "_clarity_restarting", False):
+            return
+        self._clarity_restarting = False
+        self._scrcpy_stopping = False
+        try:
+            _log("[投屏B] 清晰度重启看门狗触发（5s 未完成）→ 强行解闸")
+        except Exception:
+            pass
+        try:
+            self.toast_msg.emit("清晰度重启没能完成，请重开一次投屏", 4.0)
+        except Exception:
+            pass
+
+    def _emit_scrcpy_restart(self):
+        """（保留兼容）后台线程用：只发信号，绝不在后台线程碰控件。
+
+        ⚠️ pyqtSignal 可以跨线程 emit（Qt 会排到接收者的线程），但**不能**在这里
+        直接调 _start_scrcpy —— 后台线程碰 Qt 控件是未定义行为。
+        """
+        try:
+            self._scrcpy_restart.emit()
+        except Exception:
+            pass
+
+    def _resume_scrcpy_after_stop(self):
+        """**UI 线程**：旧 scrcpy 收尾结束 → 解闸门，并补一次排队过的启动（Lead 裁决 P1-1）。
+
+        三种来源会走到这里：
+          · 用户手动关 / 进程异常退出后的收尾（通常没有排队请求 → 什么都不做）；
+          · 清晰度热重启（`_scrcpy_restart_wanted`）；
+          · 收尾期被挡下的 `_start_scrcpy` / `_spawn_scrcpy`（`_scrcpy_pending_start`）。
+        """
+        self._scrcpy_stopping = False
+        self._clarity_restarting = False
+        want = bool(getattr(self, "_scrcpy_restart_wanted", False)
+                    or getattr(self, "_scrcpy_pending_start", False))
+        serial = getattr(self, "_scrcpy_pending_serial", None)
+        self._scrcpy_restart_wanted = False
+        self._scrcpy_pending_start = False
+        self._scrcpy_pending_serial = None
+        if not want:
+            return
+        try:
+            _log("[投屏B] 收尾结束 → 补起 scrcpy（pending_start=%s serial=%s）"
+                 % (want, serial))
+        except Exception:
+            pass
+        if serial:
+            self._spawn_scrcpy(serial)
+        else:
+            self._start_scrcpy()
+
+    # ── #5 顶部条：只写"能验证的事实" ──
+
+    def _scrcpy_status_text(self):
+        """scrcpy 模式顶部条文本（#5）。
+
+        用户原话「信息确实拿不到就整条去掉」。scrcpy 不上报 fps / 帧大小 / 渲染耗时，
+        所以这三个字段**一个都不写** —— 以前它们显示的是自研链路残留的旧值，
+        正是用户说的"信息显示不对"。手机分辨率只有 adb `wm size` 真拿到时才写；
+        拿不到就整段省略（不猜、不填 0）。
+        """
+        _key, label, _msize, _br = self.scrcpy_clarity()
+        parts = ["scrcpy H.265", "清晰度:%s" % label]
+        res = getattr(self, "_phone_res", None)
+        if res:
+            parts.append("手机 %s" % res)
+        parts.append("投屏中")
+        parts.append("键盘:%s" % ("开" if getattr(self, "_kb_enabled", False) else "关"))
+        return " · ".join(parts)
+
+    def _update_scrcpy_topbar(self, force=False):
+        """scrcpy 模式刷新顶部条（#5）：1Hz + 文本不变不写（避免无意义重绘）。
+
+        ⚠️ 只 setText：**不碰 QSS、不改 top_bar_row 显隐** —— 那是 ui-window 的
+        #18「投屏顶部栏开关」区域，两边互不覆盖。退出 scrcpy 后由 update_bar() 接管。
+        """
+        # P2-3（ui-window 审查）：#18 把顶栏关掉时这里白写（且重开后会先看到 ≤1s 旧文案）
+        try:
+            if not self._top_bar_enabled():
+                return
+        except Exception:
+            pass
+        now = time.monotonic()
+        if not force and now - getattr(self, "_topbar_ts", 0.0) < 1.0:
+            return
+        self._topbar_ts = now
+        try:
+            text = self._scrcpy_status_text()
+        except Exception:
+            return
+        if text == getattr(self, "_topbar_last", None):
+            return
+        self._topbar_last = text
+        try:
+            self.bar.setText(text)
+        except Exception:
+            pass
+
+    # ── #17 scrcpy 模式下禁用「右击滑动 / 两点滑动」 ──
+
+    def _scrcpy_active(self):
+        """当前是否处于 scrcpy 模式（进程在跑 / 跟随中）。"""
+        return (getattr(self, "_scrcpy_proc", None) is not None
+                or bool(getattr(self, "_scrcpy_following", False)))
+
+    def _scrcpy_ui_lock(self, on):
+        """进出 scrcpy 时锁/解锁「只对自研画面链路才有意义」的控件（#17）。
+
+        scrcpy 模式下触摸由 scrcpy 自己注入手机，本窗口再发 /remote_swipe 就是
+        **重复注入**（用户看到的"右击滑动"乱跳/按钮没用）。所以按钮 setEnabled(False)
+        ＋ 事件入口全部拦掉 —— 双保险，任一失效都不会误发。
+        这里只禁用**不隐藏**：用户能看见按钮、也知道它为什么点不动。
+        """
+        on = bool(on)
+        self._scrcpy_ui_locked = on
+        btn = getattr(self, "swipe_btn", None)
+        if btn is not None:
+            try:
+                btn.setEnabled(not on)
+                btn.setToolTip(
+                    "scrcpy 模式下请在画面上直接操作：右击滑动 / 两点滑动已禁用" if on
+                    else "两点滑动：左键依次点起点/终点；右键点两个位置也能完成滑动")
+            except Exception:
+                pass
+            if on:
+                self.swipe_arm = 0
+                self.rclick_p1 = None
+                try:
+                    btn.setText(self.SWIPE_IDLE)
+                    btn.setObjectName("liveBtn")
+                    self._restyle(btn)
+                except Exception:
+                    pass
+        # 投屏B 按钮：ui-window (#12) 把它保留成隐藏控件，setText 安全
+        try:
+            self.scrcpy_btn.setText("■ 关闭投屏B" if on else "投屏B · scrcpy H.265")
+        except Exception:
+            pass
+
+    # ── #16 定时器节奏 / HWND 缓存 ──
+
+    def _set_main_tick_ms(self, ms):
+        """scrcpy 模式下把主 tick 放慢（#16），退出时恢复 8ms。
+
+        主 tick（run() 里的 self.timer）在 scrcpy 模式下是纯空转：tick() 走到
+        「scrcpy 跟随中 → return」之前只做三次时间比较。8ms → 30ms 少 100 次/秒唤醒。
+        ⚠️ 只改周期，**不 stop()** —— 链路切换检查必须继续跑。
+        """
+        t = getattr(self, "timer", None)
+        if t is None:
+            return
+        try:
+            if t.interval() != int(ms):
+                t.setInterval(int(ms))
+        except Exception:
+            pass
+
+    def _pace_follow(self, now, changed=False, hidden=False):
+        """按当前情况决定跟随定时器周期（#16）：稳定 20ms / 刚变化 8ms burst / 藏起来 100ms。"""
+        if hidden:
+            want = self.FOLLOW_HIDDEN_MS
+        elif changed:
+            self._burst_until = now + self.FOLLOW_BURST_SECS
+            want = self.FOLLOW_BURST_MS
+        elif now < getattr(self, "_burst_until", 0.0):
+            want = self.FOLLOW_BURST_MS
+        else:
+            want = self.FOLLOW_MS
+        if want != getattr(self, "_follow_ms", None):
+            self._follow_ms = want
+            t = getattr(self, "_follow_timer", None)
+            try:
+                if t is not None:
+                    t.setInterval(int(want))
+            except Exception:
+                pass
+
+    def _lookup_scrcpy_hwnd(self, u, now):
+        """带缓存的 scrcpy HWND 查找（#16）。
+
+        原来每 5ms 调一次 `FindWindowW` —— 它会枚举所有顶层窗口逐个比标题，
+        是这条热路径里最贵的调用。现在：缓存命中只花一次 IsWindow；每 1s 才重新
+        确认一次；找不到时 0.25s 再试（别在 scrcpy 还没起来时每拍枚举一遍）。
+        """
+        # Lead 裁决 ②：进程已经死了 → 缓存立刻作废，绝不把"快死的僵尸窗口"当成目标。
+        proc = getattr(self, "_scrcpy_proc", None)
+        try:
+            if proc is not None and proc.poll() is not None:
+                self._scrcpy_hwnd = None
+                return None
+        except Exception:
+            pass
+        hwnd = getattr(self, "_scrcpy_hwnd", None)
+        if hwnd:
+            alive = False
+            try:
+                alive = bool(u.IsWindow(int(hwnd)))
+                if alive:
+                    # "存在但不可见"多半就是我们刚 SetParent(None)+SW_HIDE 的僵尸窗口
+                    # （或已被别的逻辑藏掉）→ 也当失效，丢弃缓存重新按标题找。
+                    alive = bool(u.IsWindowVisible(int(hwnd)))
+            except Exception:
+                alive = True
+            if alive and now - getattr(self, "_hwnd_ts", 0.0) <= 1.0:
+                return int(hwnd)
+            if not alive:
+                self._scrcpy_hwnd = None
+        if now - getattr(self, "_hwnd_lookup_ts", 0.0) < 0.25:
+            return None
+        self._hwnd_lookup_ts = now
+        self._hwnd_ts = now
+        try:
+            found = int(u.FindWindowW(None, self.SCRCPY_TITLE) or 0)
+        except Exception:
+            found = 0
+        self._scrcpy_hwnd = found or None
+        return found or None
+
+    def _scrcpy_ratio(self, hwnd=None):
+        """scrcpy 视频宽高比（#6）：优先用接管时记下的**自然矩形**比例。"""
+        nat = getattr(self, "_scrcpy_nat_wh", None)
+        try:
+            if nat and nat[0] >= 40 and nat[1] >= 40:
+                return float(nat[0]) / float(nat[1])
+        except Exception:
+            pass
+        rc = self._win_rect(hwnd) if hwnd else None
+        try:
+            if rc and rc[2] >= 40 and rc[3] >= 40:
+                return float(rc[2]) / float(rc[3])
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _fit_center_in_rect(rc_view, aspect):
+        """把"aspect 比例的画面"塞进 rc_view 并**居中**，返回 (x, y, w, h)。纯函数，可离屏断言。
+
+        #6（2026-10-25）：以前直接拿画布矩形去 SetWindowPos scrcpy —— 画布比 ≈0.65、
+        竖屏视频比 0.4615，scrcpy 内部只能留黑边，而且内容贴着窗口左上角绘制，
+        用户看到的就是"竖屏后窗口贴在画布左侧"。现在按视频比例缩放 + 水平/垂直居中
+        （整数除法 → 左右边距最多差 1px）。aspect 未知（None/0）时退回旧行为"贴满画布"。
+        """
+        try:
+            vx, vy, vw, vh = [int(v) for v in rc_view]
+        except Exception:
+            return (0, 0, 0, 0)
+        if vw < 40 or vh < 40 or not aspect or aspect <= 0:
+            return (vx, vy, vw, vh)          # 比例未知 → 保持旧行为（贴满画布）
+        if vw / float(vh) > aspect:          # 画布比画面"胖" → 上下满、左右留对称边
+            h = vh
+            w = int(round(h * aspect))
+        else:                                # 画布比画面"瘦" → 左右满、上下留对称边
+            w = vw
+            h = int(round(w / aspect))
+        w = max(1, min(w, vw))
+        h = max(1, min(h, vh))
+        x = vx + (vw - w) // 2
+        y = vy + (vh - h) // 2
+        return (int(x), int(y), int(w), int(h))
+
+    @staticmethod
+    def _clamp_to_screen(x, y, w, h):
+        """把矩形夹进**屏幕可用区域**（不越出工作区，任务栏/多屏都算进去）。"""
+        try:
+            scr = QGuiApplication.primaryScreen()
+            if scr is None:
+                return (int(x), int(y), int(w), int(h))
+            g = scr.availableGeometry()
+            if g.width() < 200 or g.height() < 200:     # offscreen 等异常平台，别乱夹
+                return (int(x), int(y), int(w), int(h))
+            w = int(min(max(int(w), 1), g.width()))
+            h = int(min(max(int(h), 1), g.height()))
+            x = int(min(max(int(x), g.left()), max(g.right() - w + 1, g.left())))
+            y = int(min(max(int(y), g.top()), max(g.bottom() - h + 1, g.top())))
+            return (x, y, w, h)
+        except Exception:
+            return (int(x), int(y), int(w), int(h))
+
+    def _note_rotation(self, hwnd, rc_sw):
+        """手机横竖屏切换识别（#6）：scrcpy 自己 resize 后宽高比变了，返回 True。
+
+        以前这种变化被 `_decide_sync_src` 判成"scrcpy 驱动"→ 本窗口去迎合 scrcpy
+        的左上角坐标 → 竖屏画面就贴在画布左侧。现在：把它的新比例记成**自然比例**，
+        由本窗口按新比例重新居中摆放它。
+        """
+        if not rc_sw or rc_sw[2] < 40 or rc_sw[3] < 40:
+            return False
+        cur = float(rc_sw[2]) / float(rc_sw[3])
+        prev = getattr(self, "_scrcpy_nat_wh", None)
+        if not prev or prev[0] < 40 or prev[1] < 40:
+            self._scrcpy_nat_wh = (int(rc_sw[2]), int(rc_sw[3]))
+            return False
+        prev_ratio = float(prev[0]) / float(prev[1])
+        # 我们自己摆出来的矩形比例就是 prev_ratio（摆的时候按它算），
+        # 所以"当前比例与它差 >3%"基本只可能是 scrcpy 按新方向重算过窗口。
+        if abs(cur - prev_ratio) / max(prev_ratio, 1e-6) > 0.03:
+            self._scrcpy_nat_wh = (int(rc_sw[2]), int(rc_sw[3]))
+            try:
+                _log("[投屏B] 画面比例 %.3f → %.3f（手机横竖屏切换），重新居中摆放"
+                     % (prev_ratio, cur))
+            except Exception:
+                pass
+            return True
+        return False
+
+    def _probe_phone_res(self, serial):
+        """后台线程：adb `wm size` 取手机分辨率（#5 顶部条只显示真信息）。"""
+        adb = self._adb_exe()
+        if not adb or not serial:
+            return None
+        try:
+            out = subprocess.run([str(adb), "-s", str(serial), "shell", "wm", "size"],
+                                 capture_output=True, text=True, timeout=8).stdout or ""
+        except Exception:
+            return None
+        m = re.search(r"Override size:\s*(\d+)x(\d+)", out) or \
+            re.search(r"Physical size:\s*(\d+)x(\d+)", out)
+        if not m:
+            return None
+        self._phone_res = "%sx%s" % (m.group(1), m.group(2))
+        try:
+            _log("[投屏B] 手机分辨率：%s" % self._phone_res)
+        except Exception:
+            pass
+        return self._phone_res
 
     def _scrcpy_exe(self):
         """找 scrcpy.exe。
@@ -1412,6 +2225,24 @@ class LiveWindow(QWidget):
         """UI 线程：只做**不阻塞**的判断，然后交给后台线程去探测 adb。"""
         if getattr(self, "_scrcpy_proc", None) is not None:
             return
+        # P0（P3 预审，2026-10-25）：audio-chain 把"自动拉起 scrcpy"从 `_poll_status`
+        # （每秒一次）搬到了 `tick()`（8ms）→ 没有这个闸门时，在"已决定起、但 scrcpy
+        # 进程还没创建"的 1~3 秒里会**每 8ms 起一个探测线程**，每个都发
+        # `requests.get(/status)` + `adb devices`（必要时 `adb connect`）→ 线程风暴 +
+        # adb 争用，还会把正在跑的投屏连接搞乱。探测结束（成功/失败/走原始链路）由
+        # `_probe_and_spawn()` 的 finally 清掉。
+        if getattr(self, "_scrcpy_probing", False):
+            return
+        # P1-1（Lead 裁决 2026-10-25）：上一个 scrcpy 还在收尾 → **只挂 pending 标记**，
+        # 由收尾结束的回调（`_resume_scrcpy_after_stop`，经 `_scrcpy_restart` 信号回 UI 线程）
+        # 补**一次**。绝不并行起第二个（会两个同名窗口并存、FindWindowW 抓到快死的旧窗口）。
+        if getattr(self, "_scrcpy_stopping", False):
+            self._scrcpy_pending_start = True
+            try:
+                _log("[投屏B] 上一个 scrcpy 还在收尾 → 已排队，收尾结束补起一次")
+            except Exception:
+                pass
+            return
         # 投屏方式：0 音视频 / 2 仅画面 → 跑 scrcpy；1 仅音频 → 不跑（只传声音）
         if str(getattr(self, "_mirror_mode", "0")) == "1":
             try:
@@ -1437,10 +2268,26 @@ class LiveWindow(QWidget):
             return
         # ⚠️ 探测 adb 可能要十几秒（没有设备时尤其慢），**绝不能放在 UI 线程**，
         #    否则窗口不显示、8 秒兜底定时器也一起被卡住（2026-10-24 实测）。
-        threading.Thread(target=self._probe_and_spawn, daemon=True,
-                         name="scrcpy-probe").start()
+        self._scrcpy_probing = True
+        try:
+            threading.Thread(target=self._probe_and_spawn, daemon=True,
+                             name="scrcpy-probe").start()
+        except Exception:
+            # 连线程都起不来（极罕见）→ 别把闸门焊死，否则永远起不了 scrcpy
+            self._scrcpy_probing = False
+            try:
+                self._show_now("起探测线程失败")
+            except Exception:
+                pass
 
     def _probe_and_spawn(self):
+        """后台线程入口：跑一次探测，**无论结果如何都清掉"正在探测"闸门**（P0 防线程风暴）。"""
+        try:
+            self._do_probe_and_spawn()
+        finally:
+            self._scrcpy_probing = False
+
+    def _do_probe_and_spawn(self):
         """后台线程：找设备（必要时 adb connect），然后回 UI 线程真正拉起 scrcpy。"""
         # ★ 问题A：先**现问一次**服务端手机走哪条链路。
         #   启动瞬间 _poll_status 还没跑过（_capture_video 是 None），只看内存值会误起 scrcpy。
@@ -1456,6 +2303,15 @@ class LiveWindow(QWidget):
         if not serial:
             self._probe_fail.emit()
             return
+        # #5：顺手把手机分辨率问出来（顶部条只显示能验证的信息）。
+        #   本函数本来就在后台线程，adb 多一次 shell 调用 (~100ms) 不阻塞 UI。
+        # ⚠️ 2026-10-25：**只问一次并缓存** —— 分辨率不随横竖屏变化（wm size 报的是物理尺寸），
+        #   而 scrcpy 正走同一条 adb 通道，每起一次 scrcpy 就多插一条 `adb shell` 是白扰流。
+        try:
+            if not getattr(self, "_phone_res", None):
+                self._probe_phone_res(serial)
+        except Exception:
+            pass
         self._probe_ok.emit(str(serial))
 
     def _fetch_capture_video(self):
@@ -1487,13 +2343,27 @@ class LiveWindow(QWidget):
         """UI 线程：真正启动 scrcpy，并开始竖条跟随。"""
         if getattr(self, "_scrcpy_proc", None) is not None:
             return
+        # P1-1（Lead 裁决）：收尾期不允许起新的 → 挂 pending，收尾结束补起一次。
+        if getattr(self, "_scrcpy_stopping", False):
+            self._scrcpy_pending_start = True
+            self._scrcpy_pending_serial = serial
+            try:
+                _log("[投屏B] 上一个 scrcpy 还在收尾 → 已排队（serial=%s），收尾结束补起"
+                     % (serial,))
+            except Exception:
+                pass
+            return
         exe = self._scrcpy_exe()
         if not exe:
             self._show_now("没找到 scrcpy.exe")
             return
+        # #13：清晰度档位（用户可调，持久化在 ~/PhoneHub/data/，改完热重启生效）
+        self._scrcpy_clarity = self._load_scrcpy_clarity()
+        self._clarity_sig = self._prefs_sig()
+        _ckey, _clabel, _cmax, _cbr = self.scrcpy_clarity()
         args = [
             exe, "-s", serial,
-            "-m", "1080",                       # 最大边长 1080
+            "-m", str(_cmax),                   # 最大边长（清晰度档位，见 SCRCPY_CLARITY_TIERS）
             "--video-codec=h265",               # 用户指定 H.265
             "--no-audio",                       # Android 10 上 scrcpy 给不了音频
             # ★ 2026-10-23（解决高负载下延迟无上限）：
@@ -1501,7 +2371,7 @@ class LiveWindow(QWidget):
             #   码率一高，WiFi 上行堵住，延迟就只增不减堆到 10 秒以上。
             #   码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
             "--max-fps=60",
-            "-b", "8M",
+            "-b", str(_cbr),                    # 码率上限（清晰度档位，见 SCRCPY_CLARITY_TIERS）
             # ★★ 2026-10-23：键盘**一律交给本程序自己转发**，scrcpy 不接管。
             #   --keyboard=sdk 会让 Android 认为接了物理键盘 → 手机软键盘 +
             #   键盘切换器里那条一起消失（用户实测反馈）。
@@ -1533,8 +2403,8 @@ class LiveWindow(QWidget):
         except Exception:
             pass
         try:
-            self.scrcpy_btn.setText("■ 关闭投屏B")
-            self.swipe_btn.setVisible(False)   # 两点滑动属于自研画面链路，scrcpy 下没有
+            # #17：swipe_btn 禁用（不隐藏），投屏B 按钮文案一并更新
+            self._scrcpy_ui_lock(True)
         except Exception:
             pass
         # 画面由 scrcpy 负责，手机端只需要把**声音**传过来
@@ -1556,10 +2426,29 @@ class LiveWindow(QWidget):
         self._sync_last_shell = None
         self._sync_last_scrcpy = None
         self._last_sync_src = None
+        # #6：自然宽高比 / HWND 缓存 / 旋转基准全部清零，等接管那一拍重新采样
+        self._scrcpy_nat_wh = None
+        self._scrcpy_hwnd = None
+        self._hwnd_ts = 0.0
+        self._hwnd_lookup_ts = 0.0
+        self._topbar_last = None
+        self._clarity_poll_ts = 0.0
+        # #16：scrcpy 模式下主 tick 是纯空转 → 8ms 放慢到 30ms（退出时恢复）
+        self._set_main_tick_ms(30)
+        # #13：清晰度热生效靠这颗信号（旧进程退出后由后台线程 emit）
+        if not getattr(self, "_scrcpy_restart_wired", False):
+            try:
+                self._scrcpy_restart.connect(self._resume_scrcpy_after_stop)
+                self._scrcpy_restart_wired = True
+            except Exception:
+                pass
         if not hasattr(self, "_follow_timer"):
             self._follow_timer = QTimer(self)
             self._follow_timer.timeout.connect(self._follow_scrcpy)
-        self._follow_timer.start(5)
+        # #16：5ms(200Hz) → 接管瞬间用 burst 周期（8ms），稳定后自动降到 20ms
+        self._follow_ms = None
+        self._pace_follow(time.monotonic(), changed=True)
+        self._follow_timer.start(int(getattr(self, "_follow_ms", self.FOLLOW_BURST_MS)))
         self._follow_scrcpy()
 
     #: 贴条模式下本窗口的高度
@@ -1756,7 +2645,9 @@ class LiveWindow(QWidget):
         """
         proc = getattr(self, "_scrcpy_proc", None)
         if proc is None or proc.poll() is not None:
-            self.toast_msg.emit("投屏B 没在跑，先点「投屏B」", 3.0)
+            # ui-window #12 已删掉「投屏B」按钮 → 文案不能再让用户去点它
+            self.toast_msg.emit(
+                "scrcpy 投屏没在跑：请在手机上开始投屏（电脑端会自动拉起）", 4.0)
             return
         try:
             import ctypes
@@ -1775,27 +2666,21 @@ class LiveWindow(QWidget):
             self.toast_msg.emit("切换键盘焦点失败: %s" % e, 3.0)
 
     def toggle_pin_stick(self):
-        """贴条「置顶」开关：置顶后 scrcpy 全屏时也一直显示。"""
-        self._pin_on = not getattr(self, "_pin_on", False)
-        try:
-            # 2026-10-23：贴条状态下 setWindowFlag 会把 Tool/Frameless 一起冲掉，
-            # 任务栏图标就又回来了。所以贴条时整组标志重设一遍。
-            if getattr(self, "_scrcpy_docked", False):
-                on_top = Qt.WindowStaysOnTopHint if self._pin_on else Qt.Widget
-                self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | on_top)
-            else:
-                self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pin_on)
-            self.show()          # 改 window flag 后必须重新 show 才生效
-        except Exception:
-            pass
-        try:
-            self.pin_stick_btn.setText("📌 已置顶" if self._pin_on else "📌 置顶")
-        except Exception:
-            pass
+        """贴条老的「置顶」开关 —— 2026-10-25（#15）已**合并**到唯一那个置顶按钮。
+
+        保留方法名/入口只为兼容老调用点（`_build_stick_panel` 手里还捏着
+        pin_stick_btn）：真正的状态只有 `_topmost` 一份，贴条下改窗口标志的分支
+        也已经并入 `toggle_topmost()`。**不要再在这里单独翻转状态**。
+        """
+        self.toggle_topmost()
 
     #: 贴条用的竖排按钮列表（顺序即显示顺序）
     def _build_stick_panel(self):
         """把底部按钮改成**竖排**，用于贴左侧的窄条。
+
+        ⛔ DEAD CODE：**不要调用**。2026-10-24 起已不再做竖条贴条形态（`_dock_to_scrcpy`
+        也没有调用点）；本函数内部会 `bottom_bar.setVisible(False)` —— 直接撞用户铁律
+        「顶部状态条 + 底部按钮栏永远保留」。留着只为历史可读性。
 
         ⚠️ 贴左边时宽度只有 240px，横排两列按钮根本挤不下，所以搬到一个
         QVBoxLayout 里竖向排。退出投屏B 时再搬回原来的两排。
@@ -1811,9 +2696,11 @@ class LiveWindow(QWidget):
         #   · 去掉「关闭投屏B」按钮（要关 scrcpy 直接关它自己的窗口就行）
         #   · 按钮全部做成正方形，文字允许换行（多行显示）
         col.setSpacing(8)
+        # ⚠️ 2026-10-25（ui-window #12/#15）：kbd_btn 已移进顶栏、pin_stick_btn / scrcpy_btn
+        #   已从底栏删除。贴条时**只能搬这四个**，否则 kbd_btn 会被搬进
+        #   _unbuild_stick_panel 时 deleteLater() 的面板里（顶栏按钮永久消失）。
         btns = [getattr(self, n, None) for n in
-                ("audio_btn", "rec_btn", "kbd_btn", "ctrl_btn", "swipe_btn",
-                 "pin_stick_btn")]
+                ("audio_btn", "rec_btn", "ctrl_btn", "swipe_btn")]
         for b in btns:
             if b is None:
                 continue
@@ -1832,13 +2719,18 @@ class LiveWindow(QWidget):
         panel.setVisible(True)
 
     def _unbuild_stick_panel(self):
-        """退出投屏B：把按钮搬回原来的两排横排。"""
+        """退出投屏B：把按钮搬回原来的两排横排。
+
+        ⛔ DEAD CODE：**不要调用**（与 `_build_stick_panel` 成对，两者当前都没有调用点）。
+        它会 `bottom_bar.setVisible(True)` / 把控件搬回去 —— 只在"真的做竖条贴条形态"
+        时才需要，而 2026-10-24 起已经没有那个形态了。
+        """
         panel = getattr(self, "_stick_panel", None)
         if panel is None:
             return
         back1 = [getattr(self, n, None) for n in ("audio_btn", "rec_btn")]
-        back2 = [getattr(self, n, None) for n in
-                 ("ctrl_btn", "swipe_btn", "scrcpy_btn", "pin_stick_btn")]
+        # 与 _build_stick_panel 严格对称：只搬回这四个（见那边的说明）
+        back2 = [getattr(self, n, None) for n in ("ctrl_btn", "swipe_btn")]
         for b in back1:
             if b is not None:
                 self._row1.addWidget(b)
@@ -1856,7 +2748,10 @@ class LiveWindow(QWidget):
     def _dock_to_scrcpy(self):
         """把本窗口压缩成只剩底部控制条，并贴在 scrcpy 窗口正下方跟随。
 
-        为什么这么做（2026-10-22 用户要求）：
+        ⛔ DEAD CODE：**不要调用**（2026-10-24 起改为"scrcpy 窗口居中摆进画布区"，
+        见 `_sync_scrcpy_to_shell`）。本函数会藏 `top_bar_row`，撞用户铁律「两栏永在」。
+
+        历史原因（2026-10-22 用户要求）：
           scrcpy 的窗口是 SDL2/GL 自己渲染的，**不能**把 Qt 控件塞进去。
           但用户希望「投屏B 时也能用原来那些按钮」——
           所以让本窗口只保留底部控制条，像一条"播放器控制栏"贴在 scrcpy 窗口下方，
@@ -2156,16 +3051,35 @@ class LiveWindow(QWidget):
                          max(int(want_cw), 1), max(int(want_ch), 1))
 
     def _sync_scrcpy_to_shell(self, u, hwnd):
-        """**本窗口驱动**：把 scrcpy 窗口摆到本窗口画布区的屏幕矩形上。"""
+        """**本窗口驱动**：把 scrcpy 窗口按**画面宽高比居中**摆进本窗口画布区。
+
+        #6（2026-10-25）：以前是直接把 scrcpy 设成 view 的矩形。但画布比（420x~660
+        ≈0.64）和竖屏视频比（1080x2340≈0.46）对不上，scrcpy 内部只能留黑边，而且
+        内容贴窗口左上角绘制 → 用户看到"竖屏后 scrcpy 窗口贴在左侧"。
+        现在：按视频比例缩放 + 水平/垂直居中（左右边距最多差 1px），再夹进屏幕可用区域。
+
+        ⚠️ 用 SetWindowPos 直接设**外层矩形**：Qt 的 setGeometry 换算会差一个边框，
+           和 GetWindowRect 比就永远"对不齐"（之前踩过）——这个约定保持不变。
+        """
         view_tl = self.view.mapToGlobal(self.view.rect().topLeft())
-        x, y = int(view_tl.x()), int(view_tl.y())
-        w, h = int(self.view.width()), int(self.view.height())
-        if w < 40 or h < 40:          # 还没完成布局，别拿假尺寸去摆人家
+        rc_view = (int(view_tl.x()), int(view_tl.y()),
+                   int(self.view.width()), int(self.view.height()))
+        if rc_view[2] < 40 or rc_view[3] < 40:   # 还没完成布局，别拿假尺寸去摆人家
             return
-        # ⚠️ 用 SetWindowPos 直接设**外层矩形**：Qt 的 setGeometry 换算会差一个边框，
-        #    和 GetWindowRect 比就永远"对不齐"（之前踩过）。
+        # 画布本身可能超出屏幕可用区（窗口比屏幕高/宽）→ 先夹一次，再在夹后的矩形里居中
+        cx, cy, cw, ch = self._clamp_to_screen(*rc_view)
+        # qa-harness P2（2026-10-25，was D6）：原来只比**尺寸**有没有被夹 —— 画布有一部分在
+        # 屏幕可用区外时 `_clamp_to_screen` 可能**只挪位置不改尺寸**，这里就会把"挪动"丢掉，
+        # 于是 `_fit_center_in_rect` 按屏幕外那份画布算居中、最后再被夹一次 → 结果变成
+        # "贴屏幕边"而不是"在可见画布内居中"（极端情况左右边距 -359 / 359）。
+        # 现在：位置或尺寸**任一**变化都采纳夹后的矩形。
+        rc_fit = (cx, cy, cw, ch) if (cx, cy, cw, ch) != tuple(rc_view) else rc_view
+        aspect = self._scrcpy_ratio(hwnd)
+        tx, ty, tw, th = self._fit_center_in_rect(rc_fit, aspect)
+        # 居中结果再兜一次底（理论上是 no-op，防止未来有人改坏 _fit_center_in_rect）
+        tx, ty, tw, th = self._clamp_to_screen(tx, ty, tw, th)
         SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
-        u.SetWindowPos(int(hwnd), None, x, y, w, h,
+        u.SetWindowPos(int(hwnd), None, int(tx), int(ty), int(tw), int(th),
                        SWP_NOZORDER | SWP_NOACTIVATE)
 
     def _rearm_owner(self, hwnd):
@@ -2225,7 +3139,19 @@ class LiveWindow(QWidget):
         "我自己刚做的改动"误判成"用户又拖了另一边"，否则两边会来回互相顶、窗口狂抖。
 
         Z 序交给 owner 关系（见 _follow_attach）；矩形没变就什么都不做，
-        不再每 5ms 无脑 SetWindowPos（那会让 SDL 窗口反复处理 WM_WINDOWPOSCHANGED → 卡）。
+        不再无脑 SetWindowPos（那会让 SDL 窗口反复处理 WM_WINDOWPOSCHANGED → 卡）。
+
+        ── #16（2026-10-25）性能约束 ──
+         · 周期由 `_pace_follow()` 决定：稳定态 20ms、刚变化后 0.5s 内 8ms、藏起来 100ms
+           （原来是写死 5ms = 200 次/秒唤醒，把 UI 线程和音频/scrcpy 抢同一批核）；
+         · HWND 走 `_lookup_scrcpy_hwnd()` 缓存：FindWindowW 会枚举全部顶层窗口，
+           原来每 5ms 调一次，现在每 1s 一次；
+         · user32 走 `_user32()` 缓存，热路径里不再 `import ctypes`；
+         · 稳定态**不调 SetWindowPos**，只做矩形比较 + 1s 一次的 owner 补挂。
+        ── #6（2026-10-25）居中 ──
+         · 首次接管：先记下 scrcpy 的**自然矩形**（= 视频真实宽高比），再按比例居中摆放；
+         · 手机转屏时 scrcpy 会自己 resize（比例变了）→ `_note_rotation()` 认出它，
+           这一拍强制由本窗口重新居中摆放，**不让本窗口去迎合 scrcpy 的左上角**。
         """
         proc = getattr(self, "_scrcpy_proc", None)
         if proc is None:
@@ -2248,13 +3174,17 @@ class LiveWindow(QWidget):
                 return
             self._stop_scrcpy()
             return
+        now = time.monotonic()
+        # #13：清晰度设置变了 → 热重启（内部 1s 节流，只 stat 文件）
         try:
-            import ctypes
-            from ctypes import wintypes
-            u = ctypes.windll.user32
-            u.FindWindowW.restype = wintypes.HWND
-            hwnd = u.FindWindowW(None, self.SCRCPY_TITLE)
+            self._maybe_reload_scrcpy_clarity()
+        except Exception:
+            pass
+        try:
+            u = self._user32()
+            hwnd = self._lookup_scrcpy_hwnd(u, now)
             if not hwnd:
+                self._pace_follow(now)
                 return
             if not getattr(self, "_follow_ready", False):
                 self._follow_attach(hwnd)
@@ -2268,6 +3198,13 @@ class LiveWindow(QWidget):
                         self.layout().activate()
                 except Exception:
                     pass
+                # #6：**在第一次 SetWindowPos 之前**记下自然宽高比（这就是视频比）
+                try:
+                    nat = self._win_rect(hwnd)
+                    if nat and nat[2] >= 40 and nat[3] >= 40:
+                        self._scrcpy_nat_wh = (int(nat[2]), int(nat[3]))
+                except Exception:
+                    self._scrcpy_nat_wh = None
                 try:
                     self._sync_scrcpy_to_shell(u, hwnd)
                 except Exception:
@@ -2275,31 +3212,52 @@ class LiveWindow(QWidget):
                 self._sync_last_shell = self._win_rect(int(self.winId()))
                 self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
                 self._last_sync_src = "shell"
-                _log("[投屏B] scrcpy 窗口已接管：首次由本窗口定尺寸，之后双向跟随")
+                self._update_scrcpy_topbar(force=True)
+                _log("[投屏B] scrcpy 窗口已接管：首次由本窗口定尺寸并按画面比例居中，之后双向跟随")
+                self._pace_follow(now, changed=True)
+                return
             # scrcpy 被最小化 → 本窗口跟着藏（恢复可见后自动补对齐）
             if bool(u.IsIconic(int(hwnd))):
                 if self.isVisible():
                     self.setVisible(False)
+                self._pace_follow(now, hidden=True)
                 return
             rc_sw = self._scrcpy_rect(hwnd)
             if not rc_sw:
+                self._pace_follow(now)
                 return
             if rc_sw[2] < 40 or rc_sw[3] < 40:
+                self._pace_follow(now)
                 return
             if not self.isVisible():
                 self.setVisible(True)
             self_hwnd = int(self.winId())
             # 本窗口被最小化时别参与：最小化后 GetWindowRect 是 (-32000,-32000) 的假值
             if bool(u.IsIconic(self_hwnd)):
+                self._pace_follow(now)
                 return
             rc_sh = self._win_rect(self_hwnd)
             if not rc_sh:
+                self._pace_follow(now)
+                return
+
+            # #6：手机转屏 → 更新自然比例并**强制由本窗口重新居中摆放**
+            if self._note_rotation(hwnd, rc_sw):
+                self._sync_scrcpy_to_shell(u, hwnd)
+                self._sync_last_shell = self._win_rect(self_hwnd)
+                self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
+                self._last_sync_src = "shell"
+                self._rearm_owner(hwnd)
+                self._update_scrcpy_topbar()
+                self._pace_follow(now, changed=True)
                 return
 
             drv = self._decide_sync_src(rc_sh, rc_sw)
+            self._update_scrcpy_topbar()
             if drv is None:
-                # 两边都没动 → 只补 owner，收工
+                # 两边都没动 → 只补 owner，收工（#16：这一拍不碰 scrcpy 窗口）
                 self._rearm_owner(hwnd)
+                self._pace_follow(now)
                 return
 
             if drv == "shell":
@@ -2311,12 +3269,13 @@ class LiveWindow(QWidget):
             self._sync_last_shell = self._win_rect(self_hwnd)
             self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
             self._rearm_owner(hwnd)
+            self._pace_follow(now, changed=True)
         except Exception as e:
             if not getattr(self, "_follow_err_logged", False):
                 self._follow_err_logged = True
                 _log("[投屏B] 跟随失败: %r" % (e,))
 
-    def _stop_scrcpy(self, quiet=False):
+    def _stop_scrcpy(self, quiet=False, on_exit=None, expect_proc=None):
         """关掉投屏B：结束 scrcpy 进程，并**通知手机停止投屏**（用户 2026-10-24 要求双向）。
 
         注意：scrcpy 正常退出（用户关窗）也走这里，所以"电脑端停 → 手机停"自动成立。
@@ -2324,14 +3283,38 @@ class LiveWindow(QWidget):
         quiet=True：**不通知手机**停投屏，只把 scrcpy 收掉。
                    用于「手机改走原始投屏链路，画面改由手机采集」——
                    那条链路下手机必须继续投屏，发 mirror_stop 会把它掐掉。
+        on_exit：旧进程**真退出后**的回调（在后台收尾线程里执行）。
+                   清晰度热重启用它（#13）：必须等旧 scrcpy 真的没了才起新的，
+                   否则两个 scrcpy 会抢同一台手机。
+
+        #16：收进程改成**非阻塞**（terminate → 后台线程最多等 2.5s → 没死再 kill）。
+        以前这里是 `proc.wait(timeout=3)`：一旦被 UI 线程调到（`_apply_media_panel`
+        里就会调它）就是最长 3 秒的硬卡。
         """
+        # P1-2（media-panel 交叉审查）：调用方可能"预约收尾"（例如 audio-chain 的
+        # `_stop_scrcpy_async` 是后台 terminate → 600ms 后才回 UI 线程调本函数）。
+        # 这 600ms 内如果已经起了新的 scrcpy，再按"当前进程"收就会**误杀新进程**。
+        # 传了 expect_proc 就严格比对：不是同一个进程 → 什么都不做。
+        if expect_proc is not None:
+            if getattr(self, "_scrcpy_proc", None) is not expect_proc:
+                try:
+                    _log("[投屏B] 收尾目标已不是当前进程，跳过（避免误杀新 scrcpy）")
+                except Exception:
+                    pass
+                return
         if not quiet and (getattr(self, "_scrcpy_following", False)
                           or getattr(self, "_selfbuilt", False)):
-            try:
-                self._main_cmd("mirror_stop")
-                _log("[投屏B] 已通知手机停止投屏")
-            except Exception:
-                pass
+            # 幂等（Lead 裁决 ③）：服务端 `/stop` 的 `_close_scrcpy_window()`（发 WM_CLOSE）
+            # 与客户端这里的 `_stop_scrcpy()` 会同时走到这条收尾路径 → 1 秒内不重复发。
+            _mst = time.monotonic()
+            if _mst - getattr(self, "_mirror_stop_sent_ts", 0.0) >= 1.0:
+                self._mirror_stop_sent_ts = _mst
+                try:
+                    self._main_cmd("mirror_stop")
+                    _log("[投屏B] 已通知手机停止投屏")
+                except Exception:
+                    pass
+
         self._scrcpy_following = False
         try:
             if getattr(self, "_follow_timer", None):
@@ -2341,8 +3324,11 @@ class LiveWindow(QWidget):
         hwnd = getattr(self, "_scrcpy_hwnd", None)
         if hwnd:
             try:
-                import ctypes
-                ctypes.windll.user32.SetParent(hwnd, None)
+                self._user32().SetParent(int(hwnd), None)
+                # P2-1（media-panel 交叉审查）：摘掉宿主后它就是一个**普通顶层窗口**，
+                # 进程还要 ≤3.5s 才死 → 用户会看到"投屏窗口闪一下"。
+                # 先 SW_HIDE 藏起来（0 = SW_HIDE），死之前绝对看不见。
+                self._user32().ShowWindow(int(hwnd), 0)
             except Exception:
                 pass
             self._scrcpy_hwnd = None
@@ -2352,23 +3338,76 @@ class LiveWindow(QWidget):
         except Exception:
             pass
         proc = getattr(self, "_scrcpy_proc", None)
+        # P1-1（media-panel 交叉审查）：摘引用后旧进程还要活最多 ~3.5s
+        # （terminate → 2.5s → kill → 1s）。这期间 `_start_scrcpy/_spawn_scrcpy`
+        # 的守卫只看 `_scrcpy_proc is not None`，任何路径都能再起第二个 scrcpy
+        # → 两个同名窗口并存，`FindWindowW(None, SCRCPY_TITLE)` 可能抓到快死的旧窗口。
+        # 所以置一个"收尾中"闸门，spawn 侧排队重试；reaper 结束时清掉。
+        # P2（ui-window 审查）：proc 为 None 时**不要动闸门** —— 上一次的 reaper 可能还在跑，
+        # 这里无条件置 False 会把它提前打开，导致"两个 scrcpy 短暂并存"。
+        if proc is not None:
+            self._scrcpy_stopping = True
         self._scrcpy_proc = None
         if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
+            def _reap(p, cb):
                 try:
-                    proc.kill()
+                    p.terminate()
                 except Exception:
                     pass
+                deadline = time.monotonic() + 2.5
+                while p.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if p.poll() is None:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    deadline = time.monotonic() + 1.0
+                    while p.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                # P1-3（ui-window 审查）：**先解闸门再回调**。信号虽然会排队回 UI 线程，
+                # 但若 UI 线程正好在 cb() 之前跑到 `_start_scrcpy`，就会白吃一次"收尾中"
+                # 排队（清晰度重启的黑屏从 ~1s 变成 ~1.4s）。
+                self._scrcpy_stopping = False
+                if cb is not None:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+                try:
+                    self._scrcpy_restart.emit()     # 跨线程 emit → Qt 排队回 UI 线程
+                except Exception:
+                    pass
+            try:
+                threading.Thread(target=_reap, args=(proc, on_exit), daemon=True,
+                                 name="scrcpy-reap").start()
+            except Exception:
+                # 连收尾线程都起不来 → 别把闸门焊死（宁可多起一个，也不能永远起不来）
+                self._scrcpy_stopping = False
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                # P1-1（ui-window 审查）：这条路径原来不调 on_exit → 清晰度热重启会永久卡在
+                # `_clarity_restarting=True`（之后改清晰度完全没反应、也没有任何提示）。
+                if on_exit is not None:
+                    try:
+                        on_exit()
+                    except Exception:
+                        pass
         try:
             self._undock_from_scrcpy()
             # 由统一入口决定显示画面还是媒体面板（仅音频时必须是面板）
             self._show_chain_content("view")
-            self.scrcpy_btn.setText("投屏B · scrcpy H.265")
+            # #17：退出 scrcpy → 恢复「两点滑动 / 右击滑动」
+            self._scrcpy_ui_lock(False)
         except Exception:
             pass
+        # #16：恢复主 tick（run() 里的 8ms —— 自研画面要重新渲染了）
+        self._set_main_tick_ms(8)
+        # #6：自然宽高比作废，下次起 scrcpy 重新采样
+        self._scrcpy_nat_wh = None
+        self._topbar_last = None
         # 双向跟随的基准清零：下次起 scrcpy 重新对齐（见 _follow_scrcpy）
         self._sync_last_shell = None
         self._sync_last_scrcpy = None
@@ -2380,12 +3419,44 @@ class LiveWindow(QWidget):
         except Exception:
             return default
 
+    def moveEvent(self, ev):
+        """#16（media-panel 建议）：拖动第一帧不必等 20ms —— 任何移动立刻进 8ms burst。
+
+        没有这个钩子时，稳定态 20ms 周期意味着"用户开始拖动的第一拍"最晚要等 20ms 才被发现；
+        加这两行后拖动瞬间就进 8ms 跟随，体感与原来 5ms 版本基本一致。
+        """
+        try:
+            self._burst_until = time.monotonic() + self.FOLLOW_BURST_SECS
+        except Exception:
+            pass
+        super().moveEvent(ev)
+
+    def resizeEvent(self, ev):
+        """#16：同 moveEvent —— 缩放时立刻进 burst 跟随（LiveWindow 原来没有 resizeEvent）。
+
+        顺手作废 chrome 高度缓存：窗口一缩放，两栏的实测高度/是否换行都可能变。
+        """
+        try:
+            self._burst_until = time.monotonic() + self.FOLLOW_BURST_SECS
+        except Exception:
+            pass
+        try:
+            self._invalidate_chrome()
+        except Exception:
+            pass
+        super().resizeEvent(ev)
+
     def showEvent(self, ev):
         super().showEvent(ev)
         # 系统标题栏不吃 QSS，必须单独走 DWM（深色主题下否则是白底黑字）。
         # 每次显示都重设一遍：主题可能在窗口隐藏期间被改过。
         try:
             apply_dark_title_bar(self)
+        except Exception:
+            pass
+        # 第一次显示后布局才有真实高度 → 把 chrome 常量同步成**本平台实测值**
+        try:
+            self._sync_chrome_constants()
         except Exception:
             pass
 
@@ -2442,35 +3513,238 @@ class LiveWindow(QWidget):
             return
         self._kb_enabled = bool(on)
 
-    #: 顶部状态条 26 + 底部按钮栏 61 = 87（2026-10-25 实测）
+    #: 上下两栏的**标称**高度（2026-10-25 实测 26 / 61；合计 = CHROME_H）
+    CHROME_TOP_H = 26
+    CHROME_BOTTOM_H = 61
+    #: chrome 总高常量 —— scrcpy 摆位注释、测试脚本还在用，**保持 87 不变**。
+    #: ⚠️ 内部计算请用 _chrome_height()：它按**当前实际可见**的栏算，
+    #:    #18 关掉顶栏时返回 61 而不是 87（否则会多留 26px 黑边）。
     CHROME_H = 87
+    #: 客户区 → 窗口外层的兜底边框高（真机 100% DPI 实测 32~39；离屏平台 frame==geometry）
+    _FRAME_H_FALLBACK = 39
+
+    #: #11：底部声音状态的三句文案（前两句是用户指定的原话，一字不改）
+    SOUND_PLAYING = "🔊 正在播放手机声音"
+    SOUND_NO_VIDEO = "🔇 仅画面下无法播放手机声音"
+    SOUND_IDLE = "🔇 手机声音未开启"
+
+    #: #18：用户设置键名（写在 ~/PhoneHub/data/settings.json）
+    CFG_TOP_BAR = "mirror_top_bar"
+
+    def _frame_extra(self):
+        """客户区 → 窗口外层多出来的 (宽, 高)：标题栏 + 边框。
+
+        ⚠️ #0 的根因就在这：`setGeometry()` 设的是**客户区**，而
+        `availableGeometry()` 给的是**外层**可用区，真机上两者差 32~39px。
+        用户机器 1366x768、工作区只有 1366x728 —— 老代码按客户区 727 摆窗口，
+        外层就是 760+，底栏 61px 被屏幕切掉一大半（用户："窗口太长屏幕显示不下"）。
+        没 show 过 / 离屏平台上拿到的是 0~4，这时用真机兜底值（宁可多留几 px 也不越界）。
+        """
+        try:
+            fr, ge = self.frameGeometry(), self.geometry()
+            fh = int(fr.height() - ge.height())
+            fw = max(int(fr.width() - ge.width()), 0)
+        except Exception:
+            fh, fw = 0, 0
+        if fh < 8:
+            fh = self._FRAME_H_FALLBACK
+        return fw, fh
+
+    def _sync_chrome_constants(self):
+        """把本实例的 `CHROME_TOP_H / CHROME_BOTTOM_H / CHROME_H` 同步成**本平台实测值**。
+
+        为什么需要（qa-harness A1/A3 + video-chain 都报到这条）：
+        `CHROME_H` 原来写死 87（= 26 + 61），那两个数是**离屏**量的；真机 windows
+        平台字体下底栏是 **63** → 实际 89。窗口几何早就用动态 `_chrome_height()`
+        所以画面对、不越界，但"常量 vs 实际"差 2px 会让所有断言/别的模块困惑。
+        legacy 副本更不一样（qfluentwidgets 全局 QSS → 底栏 55），所以**不能**把类
+        常量改成某个固定数，只能在实例上按实测同步（类常量保持设计标称 26/61/87）。
+
+        ⚠️ 只写实例属性，不影响 `type(self).CHROME_H`，也不影响新开的窗口。
+        """
+        try:
+            top = getattr(self, "top_bar_row", None)
+            bottom = getattr(self, "bottom_bar", None)
+            if top is None or bottom is None:
+                return
+            th = int(top.height())
+            bh = int(bottom.height())
+            if th < 8 or bh < 8:          # 布局还没跑过 → 别用假值覆盖
+                return
+            self.CHROME_TOP_H = th
+            self.CHROME_BOTTOM_H = bh
+            self.CHROME_H = th + bh
+        except Exception:
+            pass
+
+    def _chrome_height(self):
+        """上下两栏**当前实际**占用的客户区高度（顶栏可见则 +顶栏实测，底栏恒 +实测）。
+
+        口径（Lead + qa-harness A3/B2）：`(top.isVisible() ? top.height() : 0) + bottom.height()`。
+        `CHROME_TOP_H/CHROME_BOTTOM_H` 只是布局还没跑过（height() < 8）时的兜底。
+
+        ## 为什么缓存要带"显隐 + 高度"做 key（而不是一个 bool 失效标志）
+        qa-harness 的 B2 就是被"单值缓存"坑红的：关掉顶栏后 `_chrome_height()` 还返回
+        89（含顶栏），画面区/窗口高度就会多算 26px → 下方空一条黑边。
+        别人可能**直接** `top_bar_row.setVisible(False)`（不经过 `_apply_top_bar_setting`），
+        这种路径没法逐个挂 `_invalidate_chrome()`。所以缓存 key 直接取两栏的
+        (isVisible, height) —— 任何一个变了就自动重算，**不需要任何人记得失效**。
+        现算本身只有两次 `isVisible()/height()`，成本可忽略。
+        """
+        try:
+            top = getattr(self, "top_bar_row", None)
+            bottom = getattr(self, "bottom_bar", None)
+            key = (bool(top is not None and top.isVisible()), int(top.height() if top else 0),
+                   bool(bottom is not None and bottom.isVisible()),
+                   int(bottom.height() if bottom else 0))
+        except Exception:
+            key = None
+        if key is not None and key == getattr(self, "_chrome_key", None):
+            return int(getattr(self, "_chrome_cache", 0))
+        h = 0
+        for name, nominal in (("top_bar_row", self.CHROME_TOP_H),
+                              ("bottom_bar", self.CHROME_BOTTOM_H)):
+            w = getattr(self, name, None)
+            try:
+                if w is None or not w.isVisible():
+                    continue
+                _h = int(w.height())
+                # 布局还没跑过时 height() 是默认值/0 → 用标称高度兜底
+                h += _h if _h >= 8 else nominal
+            except Exception:
+                pass
+        if key is not None:
+            self._chrome_key = key
+            self._chrome_cache = int(h)
+        return h
+
+    def _invalidate_chrome(self):
+        """作废 `_chrome_height()` 的缓存。
+
+        ⚠️ 现在缓存 key 自带"两栏显隐 + 高度"，理论上不调也行；保留这个入口是给
+        "控件被替换/重排但 isVisible/height 恰好没变"的极端情况，以及老调用点兼容。
+        """
+        self._chrome_key = None
+        self._chrome_cache = None
 
     def _chrome_visible(self):
-        """chrome 是否真的占着空间（P1-4：_fit_window_to 据此决定要不要加高度）。"""
+        """chrome 是否占着空间（兼容老调用点；要具体高度请看 _chrome_height()）。"""
+        return self._chrome_height() > 0
+
+    # ── #18：顶部状态栏开关（桌面设置页写 ~/PhoneHub/data/settings.json）──
+
+    def _top_bar_enabled(self):
+        """#18：顶部状态栏是否显示（默认**开**）。启动读一次，之后 _poll_cfg 热更新。"""
+        v = getattr(self, "_cfg_top_bar", None)
+        if v is None:
+            v = bool(_read_ui_settings().get(self.CFG_TOP_BAR, True))
+            self._cfg_top_bar = v
+        return bool(v)
+
+    def _poll_cfg(self):
+        """盯 ~/PhoneHub/data/settings.json 的 mtime（2s 一次，只在变了才真读）。
+
+        live_window 是**独立进程**，主程序改设置它收不到信号 —— 和 _poll_theme 同一套路。
+        顺手每 2s 做一次「chrome 自愈」：退出贴条形态后上下两栏可能还藏着
+        （scrcpy-bridge 的 _undock_from_scrcpy 里 `_show_chain_content()` 排在
+        `_scrcpy_docked = False` 之前，会被 _ensure_chrome_visible 的贴条守卫挡掉，
+        而 scrcpy 链路下 tick 不会每拍再调它）——用户就会看到两栏都没了。
+        用户铁律：**底部按钮栏永远在**，顶部状态条按 #18 设置。
+        """
         try:
-            return bool(self.top_bar_row.isVisible() and self.bottom_bar.isVisible())
+            if not getattr(self, "_scrcpy_docked", False) and self.isVisible():
+                _want_top = self._top_bar_enabled()
+                if (not self.bottom_bar.isVisible()
+                        or self.top_bar_row.isVisible() != _want_top):
+                    self._ensure_chrome_visible()
         except Exception:
-            return False
+            pass
+        try:
+            st = os.stat(UI_SETTINGS_FILE)
+            sig = (st.st_mtime, st.st_size)
+        except Exception:
+            return
+        if sig == getattr(self, "_cfg_sig", None):
+            return
+        self._cfg_sig = sig
+        d = _read_ui_settings()
+        if not d:
+            return
+        want = bool(d.get(self.CFG_TOP_BAR, True))
+        if want != bool(getattr(self, "_cfg_top_bar", True)):
+            self._cfg_top_bar = want
+            self._apply_top_bar_setting()
+
+    def _apply_top_bar_setting(self):
+        """#18 落地：按设置显隐顶部状态条，并重算窗口高度（chrome 87 ↔ 61）。"""
+        if getattr(self, "_scrcpy_docked", False):
+            return                      # 贴条形态归 scrcpy-bridge，别抢
+        top = getattr(self, "top_bar_row", None)
+        if top is None:
+            return
+        want = self._top_bar_enabled()
+        try:
+            if top.isVisible() == want:
+                return
+            top.setVisible(want)
+            if want:
+                self._ensure_title_bar_buttons()
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+            # 栏的显隐变了 → 实测高度/缓存都要重算（#18 让 chrome 在两栏和单栏之间跳）
+            self._invalidate_chrome()
+            self._sync_chrome_constants()
+            _log("[界面] 顶部状态栏%s（设置 %s）"
+                 % ("显示" if want else "隐藏", self.CFG_TOP_BAR))
+            if self.frame_size[0]:
+                self._fit_window_to(self.frame_size[0], self.frame_size[1], force=True)
+        except Exception:
+            pass
+
+    def _ensure_title_bar_buttons(self):
+        """把 ⌨/📌 放回顶栏（贴条面板会把控件搬走，退出时不一定还回来）。"""
+        lay = getattr(self, "_bar_lay", None)
+        if lay is None:
+            return
+        for name in ("kbd_btn", "pin_btn"):
+            b = getattr(self, name, None)
+            if b is None:
+                continue
+            try:
+                if lay.indexOf(b) >= 0:
+                    continue
+                b.setParent(self.top_bar_row)
+                lay.addWidget(b, 0)
+                b.setVisible(True)
+            except Exception:
+                pass
 
     def _ensure_chrome_visible(self):
-        """确保顶部状态条 / 底部按钮栏**可见**，并按新的画布高度重算窗口。
+        """确保**底部按钮栏**（永远）和**顶部状态条**（按 #18 设置）可见，并按新高度重算窗口。
 
         2026-10-25 用户第二次纠正（原话）：「我要的占满是占满除了顶部和底部栏的
         其余中间位置，而不是现在这样顶部底部栏都没了」——
         所以 chrome **永远保留**：scrcpy / 原始画面 / 仅音频的媒体面板
         都只占**中间画布区**，上下两栏一直在。
         原先那套"画面类形态一律把 chrome 收掉"的做法作废。
+        #18 之后唯一的例外：用户自己在设置里关掉顶栏（默认**开**）。
+        贴条形态（_scrcpy_docked）两栏归 scrcpy-bridge 管，这里不干预。
         """
+        if getattr(self, "_scrcpy_docked", False):
+            return
+        want_top = self._top_bar_enabled()
         changed = False
-        for n in ("top_bar_row", "bottom_bar"):
+        for n, want in (("top_bar_row", want_top), ("bottom_bar", True)):
             w = getattr(self, n, None)
             try:
-                if w is not None:
-                    if not w.isVisible():
-                        changed = True
-                    w.setVisible(True)
+                if w is not None and w.isVisible() != bool(want):
+                    changed = True
+                    w.setVisible(bool(want))
             except Exception:
                 pass
+        if want_top:
+            self._ensure_title_bar_buttons()
         if not changed:
             return
         # P1-5（审核实测）：setVisible 之后**布局还没激活**，此刻读 _canvas_offsets()
@@ -2491,6 +3765,24 @@ class LiveWindow(QWidget):
             pass
 
 
+    #: 画面区（view）两种底色（问题#8）
+    #: 「仅音频 → 音视频」切回来时，scrcpy 窗口只盖住它自己那一块；画布上没被盖住的
+    #: 区域原来露的是**窗口调色板底色**（浅色主题 = 白），用户看到的就是"一块白"。
+    #: 画面链路下把 view 强制刷黑，未覆盖区就永远黑（和 scrcpy 自己的信箱边同色）。
+    _VIEW_BG_VIDEO = "background:#000;"
+    _VIEW_BG_PANEL = "background:transparent;"
+
+    def _set_view_video_bg(self, video):
+        """切画面区底色：video=True 纯黑（画面链路）/ False 透明（仅音频面板）。"""
+        want = self._VIEW_BG_VIDEO if video else self._VIEW_BG_PANEL
+        if getattr(self, "_view_bg_now", None) == want:
+            return
+        self._view_bg_now = want
+        try:
+            self.view.setStyleSheet(want)
+        except Exception:
+            pass
+
     def _show_chain_content(self, chain):
         """按**当前模式**决定画面区显示什么内容（2026-10-25 修）。
 
@@ -2509,6 +3801,7 @@ class LiveWindow(QWidget):
                 self.scrcpy_host.setVisible(False)
                 p.setVisible(True)
                 self._media_panel_on = True
+                self._set_view_video_bg(False)      # 面板态不需要黑底（盖住了）
                 self._ensure_chrome_visible()
                 try:
                     self._refresh_media_now_playing()
@@ -2525,10 +3818,12 @@ class LiveWindow(QWidget):
                 # 一整块 #000（黑块）+ 坐标源陈旧 → 窗口过高/摆错。
                 self.scrcpy_host.setVisible(False)
                 self.view.setVisible(True)
+                self._set_view_video_bg(True)       # #8：未覆盖区必须黑，不能露主题白
                 self._ensure_chrome_visible()
             else:
                 self.scrcpy_host.setVisible(False)
                 self.view.setVisible(True)
+                self._set_view_video_bg(True)       # #8：同上
                 self._ensure_chrome_visible()
         except Exception:
             pass
@@ -2548,79 +3843,232 @@ class LiveWindow(QWidget):
             self.scrcpy_host.setVisible(not on)
             if on:
                 # 仅音频：面板只占中间画布区，上下两栏照旧留着
+                self._set_view_video_bg(False)
                 self._ensure_chrome_visible()
-                # 用户要求：切了仅音频就不该再有画面 → 把 scrcpy 停掉
+                # 用户要求：切了仅音频就不该再有画面 → 把 scrcpy 停掉。
+                # ⚠️ 必须**异步**停：`_stop_scrcpy()` 里要 terminate + 等子进程退出，
+                #    历史上那个 `proc.wait(timeout=3)` 一旦发生在 UI 线程就是最长 3 秒硬卡
+                #    （scrcpy-bridge 已改成非阻塞，但这里仍然不该赌人家实现细节）。
+                #    `_stop_scrcpy_async` 只把"杀进程"放后台线程，Qt 收尾仍回 UI 线程。
                 if getattr(self, "_scrcpy_proc", None) is not None:
-                    try:
-                        self._stop_scrcpy(quiet=True)
-                        _log("[投屏B] 仅音频：已停止 scrcpy")
-                    except Exception:
-                        pass
+                    self._stop_scrcpy_async("切到仅音频（#10：只停画面）")
             else:
-                # 从仅音频切回来：把画面区**恢复显示**（否则 view 还藏着，一片黑）
+                # 从仅音频切回来（#8）：面板 → 画面，四步都不能省：
+                #   ① 显示画面区（含黑底）；② 强制布局激活（setVisible 之后几何还是旧的）；
+                #   ③ 按已知画面尺寸**重算窗口**；
+                #   ④ 把 scrcpy 的"已接管"标记清掉，让（重新起来的）scrcpy 重新走
+                #      "首次由壳定尺寸"—— 否则它按自己的自然尺寸摆，
+                #      用户看到的就是"小窗 + 露白"（#8 的根因）。
                 self._show_chain_content(
                     "scrcpy" if getattr(self, "_scrcpy_proc", None) is not None else "view")
+                self._force_canvas_relayout("离开仅音频 → 画面")
+                self._reset_scrcpy_follow_state()
         except Exception:
             pass
         if on:
+            # 面板要立刻有内容：先踢一次后台抓取，UI 侧用缓存值（不阻塞）
+            self._kick_now_playing_fetch()
             self._refresh_media_now_playing()
 
+    def _force_canvas_relayout(self, reason=""):
+        """面板 ↔ 画面互换后**强制**重算画布几何（问题#8）。
+
+        `setVisible()` 之后布局还没激活，此刻读 `view` 的几何拿到的仍是"上一形态"
+        的值（P1-5 踩过同一个坑：scrcpy 首拍少算 87px 且之后永不自纠）。
+        所以这里先 `layout().activate()`，再按已知画面尺寸 `_fit_window_to(force=True)`。
+        """
+        try:
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+        except Exception:
+            pass
+        try:
+            fw, fh = getattr(self, "frame_size", (0, 0))
+            if fw and fh:
+                self._fit_window_to(fw, fh, force=True)
+                _log("[布局] 已按 %dx%d 重算窗口（%s）" % (fw, fh, reason))
+        except Exception:
+            pass
+        # 尺寸可能变了 → scrcpy 需要重新对齐（scrcpy-bridge 的 _sync_scrcpy_to_shell
+        # 会按视频宽高比居中摆；拿不到比例时退回贴满画布）。
+        try:
+            hwnd = getattr(self, "_scrcpy_hwnd", None)
+            proc = getattr(self, "_scrcpy_proc", None)
+            if hwnd and proc is not None:
+                u = getattr(self, "_user32", None)
+                u = u() if callable(u) else None
+                if u is not None:
+                    self._sync_scrcpy_to_shell(u, hwnd)
+                    self._sync_last_shell = self._win_rect(int(self.winId()))
+                    self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
+        except Exception:
+            pass
+
+    def _stop_scrcpy_async(self, why=""):
+        """**异步**收 scrcpy：杀进程在后台线程，Qt 收尾回 UI 线程（#16/#10）。
+
+        `_stop_scrcpy()` 里既有 `proc.terminate()/wait()`（阻塞，不能放 UI 线程），
+        又有 `setWindowFlags/show/_show_chain_content`（Qt，不能放后台线程）——
+        所以只能拆两步：
+          ① 后台线程 terminate → 最多等 0.5s → 不行就 kill（纯 process 操作，不碰 Qt）；
+          ② `QTimer.singleShot` 回 UI 线程调 `_stop_scrcpy(quiet=True)` 收尾
+             （此时子进程已经死了，里面的 wait 立刻返回）。
+        收尾后把双向跟随的"已接管"标记清掉 —— 这是 #8「scrcpy 变小窗」的真因：
+        `_stop_scrcpy` 自己不复位 `_follow_ready`，第二次起来的 scrcpy 会以为已经
+        接管过，于是跳过"首次由本窗口定尺寸"，壳反而跟着 scrcpy 的自然尺寸缩小。
+
+        ## ⚠️ 竞态防护（media-panel 审核 P0，2026-10-25）
+        这 600ms 的 `_finish` 里**不能用"当前 `self._scrcpy_proc`"当收尾目标**：
+        用户可能在 600ms 内又切回音视频 → `_start_scrcpy()` 起了**新**进程，
+        而 `_stop_scrcpy()` 收的是"当前"进程 → 会把刚起的新 scrcpy 误杀，
+        用户看到"scrcpy 闪一下就没 / 画面退回黑底"。
+        所以：**把要收的进程对象钉住**（闭包里的 `proc`），收尾时校验
+        `self._scrcpy_proc is proc` 才真收；不是就跳过（新 scrcpy 已经接管，
+        `_reset_scrcpy_follow_state()` 也不该做 —— 那会让它重新走"首次接管定尺寸"，
+        把已经摆好的窗口又挪一次）。
+        """
+        proc = getattr(self, "_scrcpy_proc", None)
+        if proc is None:
+            return
+        if getattr(self, "_scrcpy_stop_pending", False):
+            return
+        self._scrcpy_stop_pending = True
+        _log("[投屏B] 异步收 scrcpy：%s" % why)
+
+        def _kill():
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                for _ in range(17):          # 最多 ~0.5s 等它自己退
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.03)
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+
+        def _finish():
+            try:
+                if getattr(self, "_scrcpy_proc", None) is not proc:
+                    # 期间起了新 scrcpy（用户又切回音视频 / 清晰度热重启）→ 绝不误杀
+                    _log("[投屏B] 收尾目标已换成新 scrcpy，跳过收尾（避免误杀）")
+                    return
+                # 统一口径（Lead + scrcpy-bridge）：把"要收的是谁"作为 expect_proc 传下去，
+                # 由 `_stop_scrcpy` 自己再校验一次。scrcpy-bridge 的签名还没落地时
+                # 退化成普通调用（我上面已经校验过同一个对象），不会崩。
+                try:
+                    self._stop_scrcpy(quiet=True, expect_proc=proc)
+                except TypeError:
+                    if getattr(self, "_scrcpy_proc", None) is proc:
+                        self._stop_scrcpy(quiet=True)
+            except Exception as e:
+                _log("[投屏B] 异步收 scrcpy 失败: %r" % (e,))
+            finally:
+                self._scrcpy_stop_pending = False
+            # 只有"真的收掉了"才复位跟随标记（见上面的竞态说明）
+            if getattr(self, "_scrcpy_proc", None) is None:
+                self._reset_scrcpy_follow_state()
+            try:
+                _log("[投屏B] 仅音频：已停止 scrcpy（%s）" % why)
+            except Exception:
+                pass
+
+        threading.Thread(target=_kill, daemon=True, name="scrcpy-stop").start()
+        try:
+            QTimer.singleShot(600, _finish)
+        except Exception:
+            _finish()
+
+    def _reset_scrcpy_follow_state(self):
+        """复位"双向跟随已经接管过"的标记 → 下一次 scrcpy 重新由本窗口定尺寸（#8）。
+
+        ⚠️ 这段是我这边（模式切换）**必须**做的防御性复位：`_stop_scrcpy()` 里
+        只清了 `_sync_last_*`/`_last_sync_src`，没清 `_follow_ready`。
+        已在 CROSS.md 请 scrcpy-bridge 在 `_stop_scrcpy()` 里也复位（双保险）。
+        """
+        self._follow_ready = False
+        self._sync_last_shell = None
+        self._sync_last_scrcpy = None
+        self._last_sync_src = None
+        self._scrcpy_fail_notified = False
+
+    def _kick_now_playing_fetch(self):
+        """后台线程抓一次"当前播放"（网络请求绝不能在 UI 线程做）。"""
+        def _work():
+            try:
+                r = requests.get(MAIN_BASE + "/api/now_playing", timeout=2,
+                                 headers=AUTH_HDR)
+                info = r.json() if r.status_code == 200 else {}
+            except Exception:
+                info = {}
+            self._now_playing = info or {}
+            self._now_playing_fresh = True
+        try:
+            threading.Thread(target=_work, daemon=True, name="now-playing").start()
+        except Exception:
+            pass
+
     def _refresh_media_now_playing(self):
-        """从主程序 58627 取当前播放（含完整封面 base64）喂给面板。"""
+        """把**已抓到的**当前播放喂给面板（纯 UI 线程操作，不发网络请求）。
+
+        2026-10-25（scrcpy-bridge 报的 #16 卡顿源）：这里原来自己
+        `requests.get(timeout=2)`，而它的调用方里有后台线程（`_poll_status`）——
+        等于在非 GUI 线程里既阻塞网络又建 QPixmap。现在网络抓取全在
+        `_kick_now_playing_fetch()`（后台线程），本函数只 `set_now_playing`。
+        """
         p = getattr(self, "media_panel", None)
         if p is None:
             return
+        info = getattr(self, "_now_playing", None)
+        if info is None:
+            # 还没抓过 → 踢一次后台抓取（tick 下一拍会用上新值），窗口先空着
+            self._kick_now_playing_fetch()
+            return
         try:
-            r = requests.get(MAIN_BASE + "/api/now_playing", timeout=2, headers=AUTH_HDR)
-            info = r.json() if r.status_code == 200 else {}
-        except Exception:
-            info = {}
-        try:
-            p.set_now_playing(info or {}, )
+            p.set_now_playing(info or {})
         except Exception:
             pass
 
     def _poll_status(self):
+        """**后台线程的采样器**：只读网络 + 只写普通属性，绝不碰任何 Qt 控件。
+
+        ## 为什么必须这样（2026-10-25，scrcpy-bridge 报的 #16 卡顿源）
+
+        本函数由 `tick()` 通过 `threading.Thread(target=self._poll_status)` 拉起。
+        改造前它直接：
+          · 读 `self.view.isVisible()`（读控件）；
+          · 调 `_apply_media_panel()` → `setVisible/setGeometry` / `_ensure_chrome_visible`；
+          · 调 `_refresh_media_now_playing()` → `requests.get(timeout=2)` + 建 QPixmap；
+          · 甚至在里面调 `_stop_scrcpy()`（历史实现里含 `proc.wait(timeout=3)`）。
+        Qt 控件只能在 GUI 线程碰，网络/进程等待更会把 UI 拖住 —— 用户看到的
+        「scrcpy 时卡时流畅」就有这一份。
+
+        现在：**这里只采样**（`_mirror_mode` / `_capture_video` / `_cv_true_hits` /
+        `_frame_quiet` / `_audio_gen` / `_want_media_panel` / `_now_playing`），
+        真正动控件的活全部交给 `tick()` → `_apply_status_ui()`（UI 线程，8ms 一拍）。
+        """
         try:
             d = requests.get(BASE + "/status", timeout=3, headers=AUTH_HDR).json()
-            self.ctrl_ready = bool((d.get("live") or {}).get("ctrl"))
+        except Exception:
+            return
+        try:
+            live = d.get("live") or {}
+            au = d.get("audio") or {}
+            # ── 纯属性采样（后台线程安全）──
+            self.ctrl_ready = bool(live.get("ctrl"))
             self.rec_state = bool(d.get("recording"))
             self._mirror_mode = str(d.get("mirror_mode", "0"))
-            _nowdiag = time.monotonic()
-            if _nowdiag - getattr(self, "_diag_ts", 0.0) > 10.0:
-                self._diag_ts = _nowdiag
-                _log("[诊断] mode=%s capture_video=%s panel=%s scrcpy=%s view可见=%s"
-                     % (self._mirror_mode, d.get("capture_video"),
-                        "有" if getattr(self, "media_panel", None) else "无",
-                        "跑" if getattr(self, "_scrcpy_proc", None) else "停",
-                        self.view.isVisible()))
-            # 仅音频(mode=1) → 显示媒体控制面板，隐藏两块画面区
-            try:
-                self._apply_media_panel(self._mirror_mode == "1")
-                if self._mirror_mode == "1":
-                    self._refresh_media_now_playing()  # 每秒刷一次曲目/封面
-            except Exception:
-                pass
-            # ★ 2026-10-24（用户要求）：链路切到 scrcpy 时，scrcpy 必须跟着起来 ——
-            #   否则"原始投屏中开 scrcpy"会切过去了但没有画面来源。
-            #   防误启：用户主动关掉 scrcpy 时 _scrcpy_user_closed=True，此处不再拉起；
-            #   链路一旦回到原始（capture_video=True）就复位该标记。
-            try:
-                cv = getattr(self, "_capture_video", None)
-                if cv is True:
-                    self._scrcpy_user_closed = False
-                elif cv is False and getattr(self, "_scrcpy_proc", None) is None \
-                        and not getattr(self, "_selfbuilt", False) \
-                        and not getattr(self, "_scrcpy_user_closed", False) \
-                        and self._mirror_mode in ("0", "2"):
-                    _log("[投屏B] 链路切到 scrcpy，自动拉起")
-                    self._start_scrcpy()
-            except Exception:
-                pass
+            # 真实画面帧静默秒数（问题#7 的清帧判据；= 服务端 /status 的 live.rx_age）
+            self._frame_quiet = live.get("rx_age")
+            # 音频源代次 / 队列丢块（问题#1/#10；AudioMonitor 自己也轮询，这里给状态栏和自测用）
+            self._audio_gen = au.get("gen")
+            self._audio_stream_dropped = au.get("stream_dropped")
+            self._status_snapshot = d          # 给 UI 线程写诊断日志用
+            self._status_polls = getattr(self, "_status_polls", 0) + 1
             # ★ 问题A（2026-10-24）：手机当前**链路**（true=原始投屏 / false=scrcpy）。
-            #   这里只记录（本函数跑在后台线程，**不能**碰控件）；
-            #   真正的动作在 UI 线程 tick() → _check_chain_switch()。
-            #   用「连续 2 次轮询都是 True」做防抖 —— 注意计数**在这里**按轮询累加，
+            #   用「连续 2 次轮询都是 True」做防抖 —— 计数必须**在这里**按轮询累加，
             #   不能在 tick() 里按 8ms 累加（那样一个采样就够 2 次，等于没防抖）。
             _cv = d.get("capture_video")
             self._capture_video = None if _cv is None else bool(_cv)
@@ -2628,18 +4076,202 @@ class LiveWindow(QWidget):
                 self._cv_true_hits = getattr(self, "_cv_true_hits", 0) + 1
             else:
                 self._cv_true_hits = 0
-            session = bool(d.get("session"))
-            # 键盘转发启用条件（用户要求）：投屏进行中 且 模式为 音视频(0)/仅画面(2)。
-            # 仅音频(1)没有画面、通常没有输入场景，不启用。
-            # 「焦点在投屏窗口」由 Qt 的 keyPressEvent 天然满足（无全局钩子）。
-            # 2026-10-23：贴条（投屏B）期间也必须开键盘转发 ——
-            # 画面在 scrcpy 那扇窗口里，键盘是我们自己转发的（scrcpy --keyboard=disabled）。
-            kb_on = bool(session and self._mirror_mode in ("0", "2"))
+            self._status_session = bool(d.get("session"))
+            # 目标 UI 形态：仅音频(mode=1) → 媒体面板
+            self._want_media_panel = (self._mirror_mode == "1")
+            # 仅音频时顺手在**后台**把"当前播放"抓下来（绝不能在 UI 线程发请求）
+            if self._want_media_panel:
+                self._kick_now_playing_fetch()
+        except Exception:
+            pass
+
+    def _apply_status_ui(self):
+        """把 `_poll_status` 采到的属性落到控件上（**只能在 UI 线程调**，见 tick）。"""
+        # ① 媒体面板 ↔ 画面 形态
+        try:
+            want = getattr(self, "_want_media_panel", None)
+            if want is not None:
+                self._apply_media_panel(bool(want))
+        except Exception:
+            pass
+        # ② 仅音频：把刚抓到的曲目/封面刷进面板（纯 UI 操作，不阻塞）
+        if getattr(self, "_want_media_panel", False):
+            try:
+                if getattr(self, "_now_playing_fresh", False):
+                    self._now_playing_fresh = False
+                    self._refresh_media_now_playing()
+            except Exception:
+                pass
+        # ③ 自动拉起 scrcpy —— **边沿触发 + 冷却**（scrcpy-bridge / Lead 审出的 P0）
+        #
+        # ⚠️ 这段是从 `_poll_status`（**每秒 1 次**）搬过来的，但搬进 tick() 之后
+        #    这里每秒跑 125 次（scrcpy 模式下 33 次）。如果还像原来那样"条件成立就调
+        #    `_start_scrcpy()`"，在"已决定要起、进程还没创建"的 1~3 秒里每一拍都会
+        #    新起一个探测线程（每个都发 HTTP + 跑 adb devices）→ 线程风暴 + adb 争用,
+        #    表现为"投屏卡一下/掉线"。所以：
+        #      · `_last_chain_state` 记住上一次判定，只在**状态跳变**时动作；
+        #      · 再加 5 秒冷却（失败也要冷却，不许每 8ms 重试）。
+        try:
+            cv = getattr(self, "_capture_video", None)
+            if cv is True:
+                self._scrcpy_user_closed = False
+            want_start = (cv is False
+                          and getattr(self, "_scrcpy_proc", None) is None
+                          and not getattr(self, "_selfbuilt", False)
+                          and not getattr(self, "_scrcpy_user_closed", False)
+                          and str(getattr(self, "_mirror_mode", "0")) in ("0", "2"))
+            prev_state = getattr(self, "_last_chain_state", "init")
+            self._last_chain_state = cv
+            now_m = time.monotonic()
+            edge = (prev_state is not cv)                 # None/True → False 的跳变
+            cooled = (now_m - getattr(self, "_scrcpy_autostart_ts", 0.0) > 5.0)
+            if want_start and (edge or cooled):
+                self._scrcpy_autostart_ts = now_m
+                _log("[投屏B] 链路切到 scrcpy（%s），自动拉起"
+                     % ("边沿" if edge else "冷却到期"))
+                self._start_scrcpy()
+        except Exception:
+            pass
+        # ④ 键盘转发启用条件：投屏中 且 模式为 音视频(0)/仅画面(2)
+        try:
+            kb_on = bool(getattr(self, "_status_session", False)
+                         and str(getattr(self, "_mirror_mode", "0")) in ("0", "2"))
             if getattr(self, "_scrcpy_docked", False) or getattr(self, "_scrcpy_following", False):
                 kb_on = True
             self._set_kb_enabled(kb_on)
         except Exception:
             pass
+        # ⑤ 10 秒一次诊断日志（只在 UI 线程读 view.isVisible()）
+        try:
+            _nowdiag = time.monotonic()
+            if _nowdiag - getattr(self, "_diag_ts", 0.0) > 10.0:
+                self._diag_ts = _nowdiag
+                snap = getattr(self, "_status_snapshot", None) or {}
+                _log("[诊断] mode=%s capture_video=%s panel=%s scrcpy=%s "
+                     "view可见=%s 帧静默=%s 音频gen=%s 丢块=%s"
+                     % (getattr(self, "_mirror_mode", "?"),
+                        snap.get("capture_video"),
+                        "有" if getattr(self, "media_panel", None) else "无",
+                        "跑" if getattr(self, "_scrcpy_proc", None) else "停",
+                        self.view.isVisible(),
+                        getattr(self, "_frame_quiet", None),
+                        getattr(self, "_audio_gen", None),
+                        getattr(self, "_audio_stream_dropped", None)))
+        except Exception:
+            pass
+
+    # ── 问题#7：清掉"原始投屏 → scrcpy"之后 view 里残留的最后一帧 ─────────
+    #: 服务端"真实画面帧静默 ≥ 这么久"才允许清（秒）。必须与 mirror_server 的
+    #: `CLEAR_FRAME_MIN_SILENCE` 同量级；qa-harness 的断言是「150ms 不许清 /
+    #: ≥400ms 必须清」，300ms 正好落在中间。
+    CLEAR_FRAME_MIN_SILENCE = 0.3
+    #: 等待清帧的总超时（秒）。超时就放弃并记日志，绝不无限重试。
+    CLEAR_FRAME_TIMEOUT = 10.0
+
+    def _arm_clear_last_frame(self, reason=""):
+        """排队一个"清最后一帧"请求（问题#7）。
+
+        触发点：`_check_chain_switch()` 发现手机从**原始投屏链路**切到 scrcpy。
+        ⚠️ 只排队、不立刻清：清帧的前置条件是"手机已不再发新帧"，而这件事只有
+        服务端知道（`/status.live.rx_age` = 真实画面帧静默秒数），必须等 ≥300ms。
+        """
+        if getattr(self, "_clear_frame_pending", None) is not None:
+            return
+        self._clear_frame_pending = time.monotonic()
+        _log("[清帧] 已排队：等手机停止发画面帧 ≥%.0fms 再清（%s）"
+             % (self.CLEAR_FRAME_MIN_SILENCE * 1000, reason or "切到 scrcpy 链路"))
+
+    def _maybe_clear_last_frame(self):
+        """**UI 线程**：把"清帧"请求推进/落地（问题#7）。
+
+        推进条件（缺一不可）：
+          ① `_capture_video is False`（链路确实已不是原始投屏 —— 用链路判据，
+             不用 `_discard_video()` 那种会被"30 帧自愈"翻转的服务端内部状态）；
+          ② 服务端报告真实画面帧静默 ≥ 300ms（`_frame_quiet`，来自 /status.live.rx_age）。
+        满足后：POST `/clear_frame`（服务端清 `_live_jpeg/_live_tiles`，否则 `/stream`
+        的 1s 保活复读会让窗口 1 秒后又把旧帧画回去）→ 再清本窗口的缓冲。
+        """
+        t0 = getattr(self, "_clear_frame_pending", None)
+        if t0 is None:
+            return
+        # ⓪ 后台线程把结果投回来了 → 落地（清本地 view/基线）
+        if getattr(self, "_clear_frame_ok", False):
+            self._clear_frame_ok = False
+            self._clear_frame_pending = None
+            _q = getattr(self, "_clear_frame_quiet", None)
+            self._blank_view("已清掉原始投屏的最后一帧" +
+                             ("（手机帧静默 %.2fs）" % float(_q) if _q is not None else ""))
+            return
+        if time.monotonic() - t0 > self.CLEAR_FRAME_TIMEOUT:
+            self._clear_frame_pending = None
+            _log("[清帧] 超时放弃（%.0fs 内手机一直在发帧）" % self.CLEAR_FRAME_TIMEOUT)
+            return
+        if getattr(self, "_capture_video", None) is not False:
+            return                     # 手机又回到原始链路 → 不清（清正常画面是事故）
+        quiet = getattr(self, "_frame_quiet", None)
+        if quiet is None or float(quiet) < self.CLEAR_FRAME_MIN_SILENCE:
+            return                     # 还在发帧（或还不知道）→ 等下一拍
+        # 单飞 + 退避：同一时刻最多一个在飞；失败后至少隔 1s 再试
+        # （绝不在 UI 线程发 HTTP —— 见 docstring 的 P1 说明）
+        if getattr(self, "_clear_frame_inflight", False):
+            return
+        _now = time.monotonic()
+        if _now - getattr(self, "_clear_frame_try_ts", 0.0) < 1.0:
+            return
+        self._clear_frame_try_ts = _now
+        self._clear_frame_inflight = True
+        _min_sil = self.CLEAR_FRAME_MIN_SILENCE
+
+        def _work():
+            ok = False
+            try:
+                r = requests.post(BASE + "/clear_frame",
+                                  params={"min_silence": _min_sil},
+                                  timeout=(2, 3), headers=AUTH_HDR)
+                ok = (r.status_code == 200)
+            except Exception:
+                ok = False
+            self._clear_frame_quiet = quiet
+            self._clear_frame_ok = ok
+            self._clear_frame_inflight = False
+
+        try:
+            threading.Thread(target=_work, daemon=True, name="clear-frame").start()
+        except Exception:
+            self._clear_frame_inflight = False
+
+    def _blank_view(self, reason=""):
+        """把**窗口侧**的画面缓存放空（问题#7 的另一半）。
+
+        四个地方都要清，少一个都"复活"：
+          ① `view` 的 pixmap（`set_pixmap(QPixmap())` → `_pix` null、`pix_size()`=0）；
+          ② `_TileAssembler` 的缩尺基线（否则下一包增量会贴到旧底图上）；
+          ③ SHARED 的 `jpeg/tiles` + `last_seq`（否则 tick 下一拍又把旧帧画上去）；
+          ④ `frame_size/first_frame`（让下一张真帧重新走"首帧定位 + 定窗口"）。
+        """
+        try:
+            from PyQt5.QtGui import QPixmap as _QPixmap
+            self.view.set_pixmap(_QPixmap())     # 空 pixmap → _pix 为 null、pix_size()=0
+        except Exception:
+            pass
+        try:
+            self.assembler.reset()
+        except Exception:
+            pass
+        try:
+            set_shared(jpeg=None, tiles=None, kind=None)
+        except Exception:
+            pass
+        self.last_seq = snapshot().get("seq", self.last_seq)
+        self.frame_size = (0, 0)
+        self.frame_kb = 0.0
+        self.first_frame = True
+        self.blank_since = time.time()
+        try:
+            _log("[清帧] %s" % (reason or "已清空画面缓存"))
+        except Exception:
+            pass
+
 
     def _check_chain_switch(self):
         """按服务端 `/status` 的 capture_video 决定用哪条链路（**问题A 的核心**）。
@@ -2671,6 +4303,11 @@ class LiveWindow(QWidget):
         if getattr(self, "_orig_chain", False):
             # 手机切回 scrcpy 链路：复位标记，让 _start_scrcpy / 按钮能正常拉 scrcpy
             self._orig_chain = False
+            # ★ 问题#7：刚刚离开"原始投屏链路" → 排一个清帧请求。
+            #   注意**只是排队**：真正的清帧要等服务端报告"真实画面帧静默 ≥300ms"
+            #   （`_maybe_clear_last_frame()` 在 tick 里推进），因为手机可能还在把
+            #   在途的几帧发上来 —— 那几帧是活画面，绝不能被我们清掉。
+            self._arm_clear_last_frame("手机从原始投屏切到 scrcpy 链路")
 
     # ── 坐标换算 ──
     def _norm(self, x, y):
@@ -2688,6 +4325,9 @@ class LiveWindow(QWidget):
 
     # ── 鼠标（由 MirrorView 转发进来）──
     def on_release(self, p, ex, ey):
+        # #17：scrcpy 模式下本窗口不再注入任何点击/滑动（画面区根本不显示手机画面）
+        if self._scrcpy_active():
+            return
         end = self._norm(ex, ey)
         if p is None or end is None:
             return
@@ -2715,6 +4355,10 @@ class LiveWindow(QWidget):
 
     def on_right_press(self, x, y):
         """右键：第一次记起点，第二次直接滑动（等于按钮+两次左键，但不用按按钮）"""
+        # #17：scrcpy 模式下禁用（否则会重复注入一次滑动，用户看到"乱滑"）
+        if self._scrcpy_active():
+            self._show_toast("scrcpy 模式下请直接在画面上操作（右击滑动已禁用）", 3.0)
+            return
         pt = self._norm(x, y)
         if pt is None:
             return
@@ -2735,6 +4379,10 @@ class LiveWindow(QWidget):
     SWIPE_IDLE = "⟺ 两点滑动（按钮 或 右键点两个位置）"
 
     def toggle_swipe_mode(self):
+        # #17：scrcpy 模式下触摸由 scrcpy 直接注入手机，两点滑动/右击滑动没有意义
+        if self._scrcpy_active():
+            self._show_toast("scrcpy 模式下请直接在画面上操作（两点滑动已禁用）", 3.0)
+            return
         if self.swipe_arm == 0:
             self.swipe_arm = 1
             self.swipe_btn.setText("⟺ 点起点（左键）")
@@ -2900,20 +4548,51 @@ class LiveWindow(QWidget):
             pass
 
     def _place_right(self):
-        """默认贴在屏幕右侧，像个立在旁边的手机"""
+        """默认贴在屏幕右侧，像个立在旁边的手机（#0：必须扣掉标题栏/边框，首屏就进屏内）"""
         geo = QGuiApplication.primaryScreen().availableGeometry()
         sw, sh = geo.width(), geo.height()
-        w, h = 420, min(920, int(sh * 0.88))
-        self.setGeometry(QRect(max(sw - w - 40, 0), max((sh - h) // 2, 0), w, h))
+        frame_w, frame_h = self._frame_extra()
+        max_client_h = max(int(sh) - frame_h, 160)
+        w = 420
+        # 老实现是 0.88×可用高，但那算出来的是**客户区**高 → 真机再加 32~39 的边框就贴边。
+        # 现在按"扣掉边框后的客户区"算，并且至少给画布留 CHROME + 180 的余量。
+        h = min(920, max(int(max_client_h * 0.88), self._chrome_height() + 180))
+        self.setGeometry(QRect(max(int(sw) - w - 40 + geo.left(), geo.left()),
+                               max(geo.top() + (max_client_h - h) // 2, geo.top()),
+                               w, h))
 
     def toggle_topmost(self):
-        """📌 置顶开关：点击永久置顶，再次点击取消（t 快捷键同走这里）。"""
+        """📌 置顶开关（**全窗口唯一的一个**，#15）：点一次置顶，再点取消（t 快捷键同走这里）。
+
+        ⚠️ 2026-10-25（#15）：以前顶栏和底栏各有一个「📌 置顶」，各持一份状态
+        （`_topmost` / `_pin_on`），功能完全一样 —— 点其中一个，另一个的文案不变；
+        再点另一个两份状态各自翻转，"最后一次点击谁赢"。用户问的「为什么出现了
+        两个置顶的按钮」就是这段历史。现在只保留这一个，`_pin_on` 退化成同一份
+        状态的别名（贴条分支和 _build_stick_panel 还在读它）。
+        """
         self._topmost = not self._topmost
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, self._topmost)
-        # setWindowFlag 会把窗口隐藏掉（Qt 内部重建 native handle），必须重新 show
-        self.show()
-        self.raise_()
-        self.pin_btn.setText("📌 已置顶" if self._topmost else "📌 置顶")
+        self._pin_on = self._topmost          # 贴条分支/老代码还读它，写同一个值
+        try:
+            if getattr(self, "_scrcpy_docked", False):
+                # 贴条状态：setWindowFlag 会把 Tool/Frameless 一起冲掉（任务栏图标会回来），
+                # 所以整组标志重设一遍（原 toggle_pin_stick 的逻辑，合并进来）。
+                on_top = Qt.WindowStaysOnTopHint if self._topmost else Qt.Widget
+                self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | on_top)
+            else:
+                self.setWindowFlag(Qt.WindowStaysOnTopHint, self._topmost)
+            # setWindowFlag 会把窗口隐藏掉（Qt 内部重建 native handle），必须重新 show
+            self.show()
+            self.raise_()
+        except Exception:
+            pass
+        txt = "📌 已置顶" if self._topmost else "📌 置顶"
+        for _n in ("pin_btn", "pin_stick_btn"):
+            try:
+                _b = getattr(self, _n, None)
+                if _b is not None:
+                    _b.setText(txt)
+            except Exception:
+                pass
         if self._topmost:
             self._show_toast("窗口已置顶", 1.5)
 
@@ -2996,9 +4675,20 @@ class LiveWindow(QWidget):
             self.audio.start()
 
     def _audio_state(self, txt):
-        """音频状态落地（信号在主线程触发，可直接改控件）。"""
+        """音频状态落地 → 底部那行**状态文本**（#11；信号在主线程触发，可直接改控件）。"""
+        raw = (txt or "").strip()
+        self._last_audio_state = raw          # 模式切换时要按新模式重算文案
         try:
-            self.audio_btn.setText("🔊 声音:" + txt)
+            if str(getattr(self, "_mirror_mode", "0")) == "2":
+                show = self.SOUND_NO_VIDEO     # 仅画面：本来就没有声音可播
+            elif raw == "试听中":
+                show = self.SOUND_PLAYING
+            elif raw in ("", "关"):
+                show = self.SOUND_IDLE
+            else:
+                show = "🔇 手机声音未播放（%s）" % raw
+            if self.audio_btn.text() != show:
+                self.audio_btn.setText(show)
         except Exception:
             pass
 
@@ -3081,6 +4771,17 @@ class LiveWindow(QWidget):
     def tick(self):
         if not RUNNING:
             return
+        # ★ 2026-10-25（audio-chain）：把 /status 采样落到控件上。
+        #   `_poll_status` 跑在后台线程、**只写属性**；所有 setVisible/setGeometry/
+        #   requests 都收敛到这里（UI 线程）。这就是 scrcpy-bridge 报的 #16
+        #   「后台线程碰控件 + 3 秒阻塞」的修法。
+        #   ⚠️ 位置很关键：必须在下面「scrcpy 跟随模式整段 return」**之前** ——
+        #   否则 scrcpy 模式下模式切换（→仅音频/→仅画面）就再也不会被处理了
+        #   （P0-2 踩过同一类坑）。
+        self._apply_status_ui()
+        # ★ 问题#7：清掉"原始投屏 → scrcpy"残留的最后一帧，条件是手机帧静默 ≥300ms。
+        #   同样必须在早退之前（切到 scrcpy 后 scrcpy_following=True 会整段 return）。
+        self._maybe_clear_last_frame()
         # ★ 问题A（2026-10-24）：链路检查必须放在**最前面** ——
         #   下面的「scrcpy 跟随模式跳过渲染」会整段 return，
         #   而"手机改走原始投屏 → 收掉 scrcpy 显示画面区"正是发生在这个状态下。
@@ -3097,6 +4798,8 @@ class LiveWindow(QWidget):
         if _now_poll - self._last_theme_poll > 2.0:
             self._last_theme_poll = _now_poll
             self._poll_theme()
+            # #18：投屏窗口的用户设置（顶部状态栏开关）—— 同一节拍、只在 mtime 变时读
+            self._poll_cfg()
         # ★ 2026-10-24（用户反馈"音频传输很卡"）：
         #   scrcpy 在跑时，本窗口的画面区被 scrcpy 完全覆盖，这里再每 8ms 解一帧
         #   自研画面纯属白烧 CPU —— 而音频播放/采集线程和 UI 线程抢的就是这些 CPU。
@@ -3317,31 +5020,52 @@ class LiveWindow(QWidget):
         self._fitted_ratio = ratio
 
         geo = QGuiApplication.primaryScreen().availableGeometry()
-        sh, sw = geo.height(), geo.width()
-        max_h = min(int(sh * 0.88), 1000)
-        max_w = int(sw * 0.6)
-        target_h = max_h
+        avail_w, avail_h = int(geo.width()), int(geo.height())
+        # ★ #0（2026-10-25 修）：`setGeometry()` 设的是**客户区**，而
+        #   `availableGeometry()` 给的是**外层**可用区 —— 真机上差一个标题栏+边框
+        #   （实测 32~39px）。老代码把 0.88×可用高 当画布高、再 +CHROME_H(87) 得到
+        #   客户区 727（可用高才 728），再加边框就是 760~766 → 底栏 61px 被屏幕
+        #   切掉一大半（用户："窗口太长屏幕显示不下"）。
+        frame_w, frame_h = self._frame_extra()
+        chrome_h = self._chrome_height()
+        max_client_h = max(avail_h - frame_h, 160)
+        max_client_w = max(avail_w - frame_w, 120)
+        # 画布可用高 = 客户区高 − 上下两栏；再留 2% 呼吸（贴边时底栏容易被任务栏/边框吃掉）
+        max_canvas_h = max(int((max_client_h - chrome_h) * 0.98), 120)
+        target_h = min(max_canvas_h, 1000)
+        max_w = int(max_client_w * 0.6)
         target_w = int(target_h * fw / float(fh)) + 2
         if target_w > max_w:                 # 横屏：受屏幕宽度限制，按宽度反算高度
             target_w = max_w
             target_h = max(int(target_w * fh / float(fw)), 200)
         target_w = max(target_w, 240)
-        # P1-4（审核确认）：原写死 +46 跟真实 chrome 高度（87）不符，会多算/少算黑边。
-        # 现在按 _chrome_visible() 加真实值 —— 2026-10-25 二次纠正后 chrome 恒可见 → 恒 +87。
-        target_h = target_h + (self.CHROME_H if self._chrome_visible() else 0)
+        # chrome 按**当前真实可见**的两栏算（#18 关掉顶栏时是 61，不再是常量 87）
+        target_h = target_h + chrome_h
+        target_h = min(target_h, max_client_h)   # 再夹一次：客户区绝不能比可用区还高
 
         if first or not self.isVisible():
             # 首帧：放到右侧、垂直居中（老行为）
-            x = max(sw - target_w - 40, 0)
-            y = max((sh - target_h - 30) // 2, 0)
+            x = geo.left() + max(avail_w - target_w - 40, 0)
+            y = geo.top() + max((max_client_h - target_h) // 2, 0)
         else:
             # 后续：**保持用户当前的位置**，别把窗口搬走
             cur = self.geometry()
             x, y = cur.x(), cur.y()
-            # 只在窗口被顶出屏幕时才拉回来
-            x = min(max(x, geo.left()), max(geo.right() - target_w, geo.left()))
-            y = min(max(y, geo.top()), max(geo.bottom() - target_h, geo.top()))
+        # 统一夹进屏幕：**外层**（客户区 + 边框）必须完整落在可用区内
+        x = min(max(x, geo.left()),
+                max(geo.left() + avail_w - frame_w - target_w, geo.left()))
+        y = min(max(y, geo.top()),
+                max(geo.top() + max_client_h - target_h, geo.top()))
         self.setGeometry(QRect(x, y, target_w, target_h))
+        # 兜底自纠：高 DPI 下真机边框可能比兜底值更大 → 外层真的越界就再压一点高度。
+        try:
+            _fh = self.frameGeometry().height() - self.geometry().height()
+            _over = (y + target_h + max(int(_fh), frame_h)) - (geo.top() + avail_h)
+            if _over > 0:
+                target_h = max(target_h - _over, chrome_h + 120)
+                self.setGeometry(QRect(x, y, target_w, target_h))
+        except Exception:
+            pass
 
     def update_bar(self, snap):
         parts = []
@@ -3372,6 +5096,14 @@ class LiveWindow(QWidget):
             status, color = "画面静止", dim_c
         else:
             status, color = "接收中", ok_c
+
+        # #11：投屏模式变了要重算底部声音文案（仅画面模式播不了声音，文案不一样）
+        try:
+            if self._mirror_mode != getattr(self, "_shown_mirror_mode", None):
+                self._shown_mirror_mode = self._mirror_mode
+                self._audio_state(getattr(self, "_last_audio_state", ""))
+        except Exception:
+            pass
 
         text = "  ".join(parts + [status])
         if self.rec_state and not self.ctrl_ready and self.frame_size[0]:

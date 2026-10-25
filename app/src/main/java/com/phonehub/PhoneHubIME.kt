@@ -1,6 +1,8 @@
 package com.phonehub
 
+import android.content.Context
 import android.inputmethodservice.InputMethodService
+import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
@@ -55,6 +57,98 @@ class PhoneHubIME : InputMethodService() {
             "right" to KeyEvent.KEYCODE_DPAD_RIGHT,
             "delete" to KeyEvent.KEYCODE_FORWARD_DEL,
         )
+
+        /**
+         * 本输入法在系统里的完整 id（`包名/完整类名`）。
+         * ⚠️ 必须与 AndroidManifest.xml 里 `<service android:name=".PhoneHubIME">` 一致，
+         *    写错会导致 `ime set` / `settings put` 后系统找不到输入法、静默回退到别的 IME。
+         */
+        const val IME_ID = "com.phonehub/.PhoneHubIME"
+
+        /** 输入法是否已**绑定到当前输入框**（= commitText 可用）。无输入框/未选中本输入法时为 false。 */
+        fun isBound(): Boolean = instance?.currentInputConnection != null
+
+        /** 当前系统默认输入法是不是 PhoneHubIME。 */
+        fun isDefault(ctx: Context): Boolean = try {
+            Settings.Secure.getString(
+                ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
+            ) == IME_ID
+        } catch (_: Throwable) {
+            false
+        }
+
+        /** [ensureDefault] 的结果，调用方据此决定"回执 ok / 弹选择器 / 提示用户"。 */
+        enum class EnsureResult {
+            /** 本来就是默认输入法（幂等路径，最常见）。 */
+            ALREADY,
+            /** 刚切过去，InputConnection 需要一拍才重新绑定。 */
+            SWITCHED,
+            /** 没有 WRITE_SECURE_SETTINGS（未执行过 adb shell pm grant）→ 只能弹系统选择器。 */
+            NO_PERMISSION,
+            /** 有权限但写设置失败（个别 ROM 加固）。 */
+            FAILED
+        }
+
+        /**
+         * **幂等**：确保 PhoneHub 输入法是系统默认输入法（2026-10-25，#19 的核心）。
+         *
+         * 为什么必须由本应用来切：切换默认输入法要 `WRITE_SECURE_SETTINGS`（signature 级），
+         * 普通应用拿不到；但**装机后执行一次** `adb shell pm grant <pkg> android.permission.WRITE_SECURE_SETTINGS`
+         * 就能拿到，之后 `Settings.Secure.putString` 直接生效（不需要 adb 常驻、也不限 scrcpy 模式）。
+         *
+         * 幂等语义（Lead 定案）：已经是默认 → 立刻返回 [EnsureResult.ALREADY]，
+         * 不弹任何 UI、不打断用户正在用的输入法（本输入法自己就是默认时无需动作）。
+         *
+         * @return 见 [EnsureResult]；**无权限时不抛异常**，由调用方降级为弹选择器 + 提示。
+         */
+        fun ensureDefault(ctx: Context): EnsureResult {
+            if (isDefault(ctx)) {
+                Log.i(TAG, "ensureDefault: 已经是默认输入法（幂等，无动作）")
+                return EnsureResult.ALREADY
+            }
+            return try {
+                val cr = ctx.contentResolver
+                // ① 先确保它在"已启用输入法"列表里：只设 default 但没 enable 的话，
+                //    系统会拒绝加载（表现为切完没反应、仍然用旧输入法）。
+                val enabled = Settings.Secure.getString(
+                    cr, Settings.Secure.ENABLED_INPUT_METHODS
+                ) ?: ""
+                val list = enabled.split(":").map { it.trim() }.filter { it.isNotEmpty() }
+                if (list.none { it == IME_ID }) {
+                    Settings.Secure.putString(
+                        cr, Settings.Secure.ENABLED_INPUT_METHODS,
+                        (list + IME_ID).joinToString(":")
+                    )
+                    Log.i(TAG, "ensureDefault: 已把 $IME_ID 补进 enabled_input_methods")
+                }
+                // ② 设为默认
+                val written = Settings.Secure.putString(
+                    cr, Settings.Secure.DEFAULT_INPUT_METHOD, IME_ID
+                )
+                // ③ 回读校验：putString 返回 true 也不代表 ROM 真的接受了
+                val nowDefault = isDefault(ctx)
+                Log.i(TAG, "ensureDefault: put=$written 回读已生效=$nowDefault")
+                if (written && nowDefault) EnsureResult.SWITCHED else EnsureResult.FAILED
+            } catch (e: SecurityException) {
+                Log.w(TAG, "ensureDefault 缺少 WRITE_SECURE_SETTINGS: ${e.message}")
+                EnsureResult.NO_PERMISSION
+            } catch (e: Throwable) {
+                Log.w(TAG, "ensureDefault 失败: ${e.javaClass.simpleName}: ${e.message}")
+                EnsureResult.FAILED
+            }
+        }
+
+        /** 弹系统输入法选择器（无权限时的保底路径；不会崩，最多是系统页没弹出来）。 */
+        fun showPicker(ctx: Context): Boolean {
+            return try {
+                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                imm?.showInputMethodPicker()
+                imm != null
+            } catch (e: Throwable) {
+                Log.w(TAG, "showInputMethodPicker 失败: ${e.message}")
+                false
+            }
+        }
 
         /**
          * 切回另一个输入法（电脑端「切换输入法」按钮的兜底路径用）。

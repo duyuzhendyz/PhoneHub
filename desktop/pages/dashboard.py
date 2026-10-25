@@ -283,7 +283,8 @@ class DashboardPage(QWidget):
             self.conn_status_label.setText("已连接")
             self.conn_status_label.setStyleSheet(f"color:{c['success']};font-weight:500;")
             self.conn_dot.setConnected(True)
-            names = {"wifi": "WiFi 直连", "cloudflare": "Cloudflare 隧道", "adb": "USB 数据线"}
+            # 用户 #14：通道显示一律「adb通道」（也可能是无线 adb，叫 USB 会误导）
+            names = {"wifi": "WiFi 直连", "cloudflare": "Cloudflare 隧道", "adb": "adb通道"}
             self.channel_label.setText(names.get(channel, channel))
         else:
             self.conn_status_label.setText("未连接")
