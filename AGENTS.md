@@ -1,245 +1,304 @@
-# AGENTS.md — PhoneHub
+# AGENTS.md — PhoneHub 开发指南
 
-## Project Overview
-
-PhoneHub is a phone-PC management suite with two components:
-- **Android App** (`app/`): Kotlin source in `app/src/main/java/com/phonehub/`. Package `com.phonehub`. AGP 8.5.2, compile/target SDK 36, min SDK 24, JDK 17.
-- **Desktop App** (`desktop/`): Python 3.8+ with PyQt5. Widgets are **native Qt** (the theme layer lives in
-  `desktop/ui/`: global QSS + `ui/compat.py` shims the qfluentwidgets names onto native widgets).
-  Flask + waitress HTTP backend on port **58627**. qfluentwidgets is still a runtime dep, but only for its
-  `FluentIcon` icon engine.
-
-The project bundles its own JDK 17 (`jdk17/`), Android SDK (`android-sdk/`), and Gradle 8.9 (`gradle-dist/`). No external toolchain needed.
-
-History of changes: `HISTORY.md`. Working notes and pitfalls: `.workbuddy/memory/`.
+> 本文件写给 AI 代理和新加入的人。**约定优先于直觉**：下面每一条几乎都对应一次真实的踩坑。
 
 ---
 
-## ⚠️ There Are TWO Desktop Versions — change BOTH
+## 项目总览
 
-| Version | Path | UI layer |
+PhoneHub 是手机-电脑互联管理套件，两个组件：
+
+- **Android App**（`app/`）：Kotlin 源码在 `app/src/main/java/com/phonehub/`，包名 `com.phonehub`。
+  AGP 8.5.2，compile/target SDK 36，min SDK 24，JDK 17，versionName `2.0` / versionCode `2`。
+  **Kotlin 文件共 37 个**：25 个顶层 + `livemap/`(4) + `toolbox/`(8)。
+- **桌面 App**（`desktop/`）：Python 3.8+ / PyQt5。控件是**原生 Qt**（主题层在 `desktop/ui/`：
+  全局 QSS + `ui/compat.py` 把 qfluentwidgets 的名字转发到原生控件）。
+  Flask + waitress HTTP 后端，端口 **58627**。qfluentwidgets 仍是运行期依赖，
+  但**只为它的 `FluentIcon` 图标引擎**。
+
+工程自带全套工具链：JDK 17（`jdk17/`）、Android SDK（`android-sdk/`）、Gradle 8.9（`gradle-dist/`）。
+
+改动历史见 `HISTORY.md`；工作笔记与踩坑见 `.workbuddy/memory/`（每日日志 + `MEMORY.md` + `PITFALLS.md`）；
+工具箱（`.ptim` 插件系统）需求见根目录 `news.md`。
+
+---
+
+## ⛔ 硬规矩：每轮对话结束必须 git 提交并 push 到云端
+
+用户原话："每次一轮对话完成时必读要git到云端"
+
+- 每一轮工作收尾时，**必须** `git add -A` → `git commit` → `git push origin master`
+- 提交前先逐文件 `py_compile` / 构建验证，**绝不允许把编译不过的代码推上去**
+- 2026-10-22 教训：批量脚本改 Python 时连续两次改出 `IndentationError`，三份 `live_window.py`
+  同时坏掉，用户被吓到。**批量改完必须立刻逐文件编译**，不能用一次编译结果代表全部文件。
+- push 需要 GitHub PAT；凭据过期时要**明确告知用户**，不能默默失败。
+- 远端 `https://github.com/duyuzhendyz/PhoneHub.git`，主分支 `master`，无 CI/CD。
+- ⚠️ `git add -A` 之前确认没有把录制/构建产物 staged：`desktop/output/`、`cs_apps/**/output/`、
+  `*.hprof`、`cs_apps/**/decompiled/` 已在 `.gitignore` 里
+  （历史上曾因提交一个 177 MB 的 `.pcm` 被 GitHub 以 GH001 拒绝）。
+
+---
+
+## ⚠️ 桌面端有**两个版本** —— 改逻辑必须同步两份
+
+| 版本 | 路径 | UI 层 |
 |---|---|---|
-| **Main project** | `F:\PhoneHub\desktop` | Native Qt widgets + the self-written `ui/` theme layer (`ui/palette.py` QSS template, `ui/compat.py` forwarding to the real qfluentwidgets controls, `ui/window_shell.py` hand-drawn sidebar) + `control_panel.py` three-pane panel |
-| **Legacy copy** | `F:\PhoneHub_backups\PhoneHub_legacy\desktop` | **Plain qfluentwidgets**, no `ui/` directory. Comes from the 2026-10-04 20:32 backup (git HEAD `0d040d9`). See its `README_移植说明.md` for which commit each port came from |
+| **主工程** | `F:\PhoneHub\desktop` | 原生 Qt 控件 + 自写 `ui/` 主题层（`ui/palette.py` QSS 模板、`ui/compat.py` 转发、`ui/window_shell.py` 手绘侧栏）+ `control_panel.py` 三栏面板 |
+| **旧版副本** | `F:\PhoneHub_backups\PhoneHub_legacy\desktop` | **纯 qfluentwidgets**，没有 `ui/` 目录。来自 2026-10-04 20:32 备份（git HEAD `0d040d9`），见其 `README_移植说明.md` |
 
-The 2026-10-04 rewrite of the main project's UI layer was not what the user wanted, so the original UI was kept side by side. **Rules:**
+2026-10-04 对主工程 UI 层的重写不是用户想要的，所以原始 UI 被保留并行存在。**规则：**
 
-- **Any desktop logic / bug fix must be applied to BOTH copies.** Fixing only the main project means "the bug is still there" when the user switches — that's on me, not the user.
-- **Verify by launching both** (`main.py` in each dir; check the logs for exceptions).
-- **Port logic only — never the UI layer.** Do not copy `ui/` or `control_panel.py` into the legacy copy; it uses qfluentwidgets natively and must not have them.
-- Shared modules (`media_library.py`, `win_priority.py`) → just copy the file to both.
-- The legacy version has no permissive constructor signatures (`PushButton(text='', parent)` doesn't exist there). Any `super().__init__("", parent)` must become `super().__init__(parent)`.
-- **The two `main.py` files cannot run at the same time** — they bind the same ports (58627 / 5423 / 5678). Exit the current one from the tray first.
+- **任何桌面端逻辑 / bug 修复都必须同时应用到两份。** 只改主工程 = 用户切过去会说"bug 还在"，
+  这是我们的责任，不是用户的。
+- **靠启动两份来验证**（各自目录下的 `main.py`，检查日志有无异常）。
+- **只移植逻辑，绝不移植 UI 层。** 不要把 `ui/` 或 `control_panel.py` 拷进旧版副本 ——
+  它原生用 qfluentwidgets，不能有这些文件。
+- 共享模块（`media_library.py`、`win_priority.py`）→ 直接整份拷贝到两边。
+- 旧版没有宽松构造函数签名（`PushButton(text='', parent)` 在那里不存在）。
+  `super().__init__("", parent)` 必须改成 `super().__init__(parent)`。
+- **两份 `main.py` 不能同时运行** —— 它们抢同一批端口（58627 / 5423 / 5678）。先从托盘退出当前那个。
 
-`desktop/_port_to_legacy.py` is the reusable porting script: `patch()` does old→new snippet replacement, tags each hunk with its source commit, and **reports anything that doesn't match instead of skipping silently**.
+> ⚠️ 旧文档提到的 `desktop/_port_to_legacy.py`（自动移植脚本）**当前不存在**，
+> 别再照着它找。移植现在靠手工 + 逐文件编译验证。
 
 ---
 
-## Build & Run Commands
+## 构建与运行
 
-### Android App
+### Android
 
 ```batch
-:: Full build (uses bundled gradle + JDK, offline mode)
+:: 完整构建（用自带 gradle + JDK，离线）
 run_gradlew.bat
-:: or equivalently (use the F: path — see the note below):
+:: 等价于（注意用 F: 路径）：
 call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" assembleDebug --no-daemon --console=plain --offline
 
-:: Build output: app\build\outputs\apk\debug\app-debug.apk
+:: 产物
+app\build\outputs\apk\debug\app-debug.apk
 
-:: Open APK output directory
+:: 打开产物目录
 start.bat
 ```
 
-**Note:** `gradlew.bat` is a wrapper stub. Always use `run_gradlew.bat` or the bundled Gradle directly. Standard AGP compile/kotlin tasks are available. APK is signed with `jarsigner` using `phonehub.keystore` (password: `phonehub123`).
+**注意：**
 
-**⚠️ Run Gradle from `F:\PhoneHub`, not `C:\PhoneHub`.** `C:\PhoneHub` is a directory junction to
-`F:\PhoneHub`; building through the C: path makes the incremental cache's root path mismatch and fails with
-`Task 'assembleDebug' not found`.
+- `gradlew.bat` 是个**桩**，别用。一律用 `run_gradlew.bat` 或上面那条自带 gradle 的命令。
+- APK 用 `phonehub.keystore` 签名（密码 `phonehub123`）。**debug 和 release 都用它**
+  （2026-10-23 起）—— 之前 debug 走 `~/.android/debug.keystore`，与手机里已装的包签名对不上，
+  每次 install 都 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`，只能 uninstall（用户设置全丢）。
+- ⚠️ **在 `F:\PhoneHub` 下跑 Gradle，不要在 `C:\PhoneHub`。** 后者是指向 F: 的目录联接
+  （junction），经 C: 构建会让增量缓存的根路径不匹配，报 `Task 'assembleDebug' not found`。
+- ⚠️ **增删 `public.xml` 里的 id 后必须 `clean assembleDebug`。** 增量编译缓存 `R` 类，
+  不 clean 会运行时 `NoSuchFieldError`。新 id 要追加在**实际最后一个 id 之后**，
+  并保持字母序与数字序**双双连续** —— 动这个文件前先读 `.workbuddy/memory/` 里的笔记。
 
-**⚠️ If you add/remove an id in `public.xml`, you MUST `clean assembleDebug`.** Incremental compilation caches
-the `R` class, so without a clean the app crashes at runtime with `NoSuchFieldError`. New ids must be appended
-after the *actual* last id and keep both alphabetical and numeric ordering continuous — see the memory notes
-in `.workbuddy/memory/` before touching that file.
-
-### Desktop App (Python)
+### 桌面端
 
 ```batch
-:: Install dependencies (venv recommended)
+:: 安装依赖（建议虚拟环境）
 pip install -r desktop\requirements.txt
 
-:: Run the desktop app
+:: 运行
 python desktop\main.py
 ```
 
-**✅ 外置程序已随工程走（2026-10-10）。** 桌面端过去依赖三个**外部**程序——系统 Python、
-adb、ffmpeg——都要靠 `PATH`/环境变量找到。现在它们都复制进了工程，代码统一通过
-`desktop/toolpaths.py` 取**绝对路径**（工程内优先，`PATH` 仅作最后兜底）：
+⚠️ **代码改动后必须重启程序才生效。**
 
-| 外置程序 | 工程内位置 | 谁在用 |
+### 测试（Android）
+
+**16 个纯 JVM 用例**（JUnit 4.13.2 + Robolectric 4.16）：
+
+| 文件 | 用例 | 覆盖 |
 |---|---|---|
-| adb | `desktop/adb/adb.exe`（+ 2 个配套 DLL） | `connection_manager.py`（`_ADB`）、`live_window.py` |
-| ffmpeg | `desktop/ffmpeg/bin/ffmpeg.exe`（+ av*/sw* DLL） | `mirror_server.py`（`FFMPEG`，转 mp3 / 合 mp4 音轨） |
-| Python | `desktop/python/python.exe` | `start_desktop.bat`、`toolpaths.pythonw()` 拉起「手机屏幕」窗口 |
-
-- ⛔ **系统 PATH 环境变量一个字都不能动。** 本改造的目标只是"程序不依赖 PATH"，
-  不是"清掉 PATH"。验证时的隔离手段是：在**自己起的子进程里**临时设
-  `$env:PATH='C:\Windows\System32'`（只影响那一个测试进程），绝不写注册表、
-  绝不调用 `[Environment]::SetEnvironmentVariable`。
-- 这**三个目录都不入 git**（`.gitignore` 已忽略，合计约 840 MB）；重建说明见
-  `desktop/python_requirements.txt`，依赖扫描工具 `desktop/_scan_deps.py`。
-- `toolpaths` 也**优先用工程内 Python**；找不到才退回 `sys.executable`。
-- **不复制 Windows 自带组件**（`shutdown`/`taskkill`/`rundll32`/`explorer`/`osk`/`TabTip`）——
-  它们是操作系统的一部分，按名字调用即可。**cloudflared 不由代码拉起**（仅设置页提示用户自填地址），也不纳入。
-- ⚠️ 新增调用 adb/ffmpeg 的代码，**必须**从 `toolpaths` 取路径，不要再写裸 `'adb'` / `'ffmpeg'`。
-
-**⚠️ PyQt5 现在有两处：`F:/Program Files/python38/` 和工程内 `desktop/python/`。** 代码写好后
-两边都测一遍（`desktop/python/python.exe desktop/toolpaths.py` 可确认解析到了哪一份）。
-调试时仍以系统那份为准（依赖最全）；工程内那份是「没装 Python 的机器也能跑」的保底。
-
-**⚠️ 解释器 a bare `python` resolves to depends on *whose* shell you are in**（corrected 2026-10-07 after the user pushed back）:
-- **In the user's own cmd / PowerShell**, a bare `python` **is** that 3.8 install (it's registered in
-  `HKLM\SOFTWARE\Python\PythonCore\3.8\InstallPath`). `python desktop\main.py` just works — write
-  user-facing instructions that way, don't litter them with absolute paths.
-- **In an agent sandbox**, the managed runtime is prepended to `PATH`, so a bare `python` resolves to a
-  3.13 build with no PyQt5 → GUI self-checks die with `ModuleNotFoundError: No module named 'PyQt5'`.
-  **When you run scripts yourself, always use the absolute path.**
-- ⚠️ **Agent sandbox 的另一个坑（2026-10-10 实测）**：沙箱会限制**工作区内**的可执行文件写工作区
-  **外**的路径。表现是 `desktop/ffmpeg/bin/ffmpeg.exe` 写 `%TEMP%` 报 `Permission denied`、
-  `desktop/python/python.exe` 写 `C:\Users\...\PhoneHub\` 报 `Permission denied`，而**同一份文件复制到
-  工作区外就一切正常**。这不是程序缺陷——别为此改代码。验证时把输出目录指到工程内即可。
-
-Also note the desktop app must be **restarted** for code changes to take effect, and its embedded web
-views target **Chromium 83** — avoid `inset:0` (87+) and `flex gap` (84+).
-
-**⛔ QtWebEngine 默认完全不自动加载（2026-10-10，用户拍板）。** 部分机器上 Chromium 初始化会
-**原生崩溃整个进程**（`0xC0000005`，try/except 拦不住）；实测另一台电脑：启动后约 3 秒闪退、日志停在
-「开始预热内嵌浏览器…」，且带 `--no-sandbox` 保守标志仍崩。因此现在**两条自动路径都关死了**：
-- `main.py` 不再调度预热（除非设 `PHONEHUB_MAP_WARMUP=1`）；
-- `location_map.showEvent` 进页面不再自动创建视图（除非设 `PHONEHUB_MAP_EMBED=1`），
-  页面上是手动按钮「加载内嵌地图」＋「在浏览器中打开」。
-想看地图一律走用户点击；别再加任何"自动拉起 Chromium"的路径。main.py 里保留了一套
-崩溃记账/降级状态机（`~/PhoneHub/data/map_warmup.marker` / `webengine_crashes.txt` /
-`webengine_warmed_up.txt`：预热前落标记、稳定 60 秒解除、下次启动据此计数并升 flags 档位），
-只在手动开启时生效——改这块前先读 main.py 的注释。
-
-### Tests
-
-**Android** — 15 pure-JVM unit tests (JUnit 4.13.2 + Robolectric 4.16) in `app/src/test/java/com/phonehub/`:
-`PublicXmlTest` (8), `ThemeColorTest` (5), `SmokeTest` (2). They cover the `public.xml` fixed-ID table
-and dark-theme color values. `DemoShotTest` renders real screens to PNG for docs/videos — it is **not** a
-regression test and is excluded by `filter { excludeTestsMatching("*DemoShotTest*") }` in `app/build.gradle.kts`.
+| `PublicXmlTest.kt` | 8 | `public.xml` 固定 ID 表 |
+| `ThemeColorTest.kt` | 5 | 深色主题关键取值 |
+| `SmokeTest.kt` | 2 | 冒烟 |
+| `MirrorFullscreenLayoutTest.kt` | 1 | 投屏全屏进出后底栏仍贴底 |
 
 ```batch
 call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" :app:testDebugUnitTest --offline -Pkotlin.compiler.execution.strategy=in-process
-:: report: app\build\reports\tests\testDebugUnitTest\index.html
+:: 报告：app\build\reports\tests\testDebugUnitTest\index.html
 ```
 
-- Run this **instead of** `clean assembleDebug` when you only changed resources/themes (~2 min vs ~30 min).
-- ⚠️ The **first** run must be online (junit/robolectric are not in the offline cache); after that `--offline` works.
-- ⚠️ **This machine has no hardware virtualization** (i5-4210U, no VT-x) — official AVD, LDPlayer and NoxPlayer
-  all fail to start. Do not try to install an emulator; test through pure JVM only.
-- ⚠️ If a test **reads source files directly** (e.g. parsing `public.xml`), Gradle cannot see that dependency and
-  will wrongly report `UP-TO-DATE` while the test never runs. `build.gradle.kts` declares them via
-  `tasks.withType<Test>().configureEach { inputs.files(...) }` — **add any new such test to that list.**
+- 只改资源/主题时**跑这个而不是 `clean assembleDebug`**（约 2 分钟 vs 约 30 分钟）。
+- ⚠️ **第一次跑必须联网**（junit/robolectric 不在离线缓存里），之后 `--offline` 才行。
+- `DemoShotTest` 渲染真实界面成 PNG 供文档/演示视频用，**不是回归测试**，
+  被 `build.gradle.kts` 的 `excludeTestsMatching("*DemoShotTest*")` 排除。
+  需要重新生成素材时注释掉那行，再 `--tests "com.phonehub.DemoShotTest"`。
+- ⚠️ **本机没有硬件虚拟化**（i5-4210U，无 VT-x）——官方 AVD、雷电、夜神全部起不来。
+  **不要尝试装模拟器**，只能走纯 JVM。
+- ⚠️ 若测试**直接读源文件**（如解析 `public.xml`），Gradle 看不见这个依赖，
+  会错误地报 `UP-TO-DATE` 而测试根本没跑。`build.gradle.kts` 用
+  `tasks.withType<Test>().configureEach { inputs.files(...) }` 声明了这些文件 ——
+  **新增此类测试必须加进那个列表。**
 
-**Python** — no tests are configured. If you add them, use `pytest`: `pytest desktop/tests/`.
+### 测试（桌面端）
 
-### Linting / Formatting
+**没有配置测试框架。** 若新增，用 `pytest desktop/tests/`。
 
-No linting or formatting tools are configured (no `.editorconfig`, `ruff`, `black`, `ktlint`, or `detekt`). Follow the style guidelines below manually.
+⚠️ `desktop/` 下大量 `test_*.py` / `_smoke_*.py` 是**手工探针脚本**（各自 `__main__` 跑），
+不是 pytest 用例，别指望 `pytest desktop/` 直接全绿。
 
----
+### 代码风格检查
 
-## Code Style Guidelines
-
-### Python Desktop (`desktop/`)
-
-- **Framework:** PyQt5 with **native Qt widgets**. Import widgets from `ui.compat`, **not** `qfluentwidgets` — `ui/compat.py` re-exports the same names (`PushButton`, `BodyLabel`, `InfoBar`, `FluentIcon`, …) backed by native Qt, so page code is unchanged. Flask + waitress HTTP backend for phone communication.
-- **Naming:** `snake_case` for functions/methods/variables, `PascalCase` for classes, `UPPER_SNAKE_CASE` for constants.
-- **Imports:** Standard library first, then third-party (PyQt5, flask, requests, psutil, PIL, etc.), then local modules (`styles`, `connection_manager`, `ui.*`, `pages.*`). No enforced import sorter. Group imports with blank lines between sections.
-- **Threading:** Use `threading.Thread(daemon=True)` for background tasks. Use PyQt5 `pyqtSignal` + `QObject` for cross-thread UI updates.
-- **Error handling:** Prefer specific exception catches (e.g., `except FileNotFoundError:`). Bare `except Exception:` blocks exist in legacy code — avoid adding new ones.
-- **Logging:** Use the project's `log()` function from `connection_manager.py`. For new modules, use the `logging` module with the `"phonehub"` logger.
-- **Comments/docstrings:** Written in Chinese (中文). Follow this convention. Module-level docstrings use the `"""..."""` format.
-- **Encoding:** UTF-8 throughout. Entry point uses `.pyw` extension (windowless), but `main.py` is the actual runner.
-- **Data persistence:** JSON files in `~/PhoneHub/data/` (settings, theme).
-- **UI styling:** Colors via `_c()` from `styles.py` (which reads `ui/palette.py`). The app ships **2 themes** — `ttk-light` and `ttk-dark` (real-machine ttk measurements); switch with `styles.set_theme(name)` or `palette.set_palette(name)`. The other 9 modern styles live in `ui/designs.py` but are **no longer registered in `palette.THEMES`** — they are exposed only as `palette.SHOWCASE` for the standalone `ui_showcase.py` preview tool, and never appear in the settings dropdown.
-- **⚠️ Light/dark detection has exactly one entry point:** `ui.palette.is_dark(pal=None)` (compares the `window` background luma against 140). **Never write `current_name() == 'dark'` or `'light' in get_theme()`** — the real keys are `ttk-light`/`ttk-dark`, so those checks are silently always false and cause white-on-dark title bars. Offscreen self-check: `desktop/ui/_smoke_titlebar.py`.
-
-### Kotlin Android (`app/src/main/java/com/phonehub/`)
-
-- **Package:** `com.phonehub`
-- **Naming:** `PascalCase` classes, `camelCase` methods/properties, `SCREAMING_SNAKE_CASE` constants.
-- **Architecture:** Singleton via `companion object` (e.g., `ConnectionManager.INSTANCE`). `AppCompatActivity` for UI activities.
-- **State:** Kotlin `StateFlow`/`MutableStateFlow` for reactive state. `CoroutineScope` + `launch`/`async` for async work.
-- **Coroutines:** Heavy use of `suspend` functions and coroutine builders (`launch`, `async`, `runBlocking`).
-- **Networking:** Ktor client (`io.ktor`) with JSON serialization via `kotlinx-serialization`. OkHttp as engine.
-- **Camera/Media:** CameraX (`camera-core`, `camera-view`, `camera-camera2`). MediaProjection for screen capture.
-- **Error handling:** `try/catch` with minimal logging. `Log.e()` for error output. Empty catch blocks exist in legacy code — avoid adding new ones.
-- **Strings:** Chinese (中文) for UI strings.
-- **Dependencies:** Kotlin 1.9.23, Coroutines 1.7.3, Ktor 2.3.7, Coil 2.5.0, Material 1.12.0.
+**没有配置任何 lint / format 工具**（无 `.editorconfig`、`ruff`、`black`、`ktlint`、`detekt`）。
+请手工遵守下面的风格约定。
 
 ---
 
-## Architecture Notes
+## 代码风格
 
-### Communication Protocol
+### Python 桌面端（`desktop/`）
 
-Phone connects to PC via HTTP (Flask server). Channels are an enum with explicit priorities —
-`ChannelType(val priority: Int) { NONE(0), ADB(30), WIFI(20), PAW(10) }` in `connectionmanager.kt`:
-1. **ADB** (USB, priority 30) — highest, uses `adb forward`
-2. **WiFi** (direct LAN, priority 20)
-3. **PAW** (Cloudflare tunnel, priority 10) — remote access; the key is `paw`, not `tunnel`
-4. **NONE** (disconnected)
+- **框架**：PyQt5 + **原生 Qt 控件**。控件一律从 `ui.compat` 导入，**不要**从 `qfluentwidgets` 导入 ——
+  `ui/compat.py` 用原生 Qt 顶替了同名导出（`PushButton`、`BodyLabel`、`InfoBar`、`FluentIcon`…），
+  所以页面代码不用改。Flask + waitress 负责与手机通信。
+- **命名**：函数/方法/变量 `snake_case`，类 `PascalCase`，常量 `UPPER_SNAKE_CASE`。
+- **导入顺序**：标准库 → 第三方（PyQt5、flask、requests、psutil、PIL 等）→ 本地模块
+  （`styles`、`connection_manager`、`ui.*`、`pages.*`），各段之间空行。不强制排序工具。
+- **线程**：后台任务用 `threading.Thread(daemon=True)`；跨线程更新 UI 用 `pyqtSignal` + `QObject`。
+- **异常**：优先捕获具体异常（如 `except FileNotFoundError:`）。遗留代码里有裸 `except Exception:`，
+  **不要新增**。
+- **日志**：用 `connection_manager.py` 的 `log()`。新模块用 `logging` 的 `"phonehub"` logger。
+- **注释/文档字符串用中文**（中文约定）。模块级文档字符串用 `"""..."""`。
+- **编码**：全程 UTF-8。入口是 `.pyw`（无控制台），但实际 runner 是 `main.py`。
+- **数据持久化**：JSON 文件存 `~/PhoneHub/data/`（设置、主题）。
+- **取色**：颜色一律经 `styles.py` 的 `_c()`（它读 `ui/palette.py`）。
+  软件只有 **2 套主题**：`ttk-light` / `ttk-dark`，用 `styles.set_theme(name)` 或
+  `palette.set_palette(name)` 切换。另外 9 套现代风格在 `ui/designs.py`，
+  **已不再注册进 `palette.THEMES`**，只作为 `palette.SHOWCASE` 供
+  `ui_showcase.py` 预览工具用，**从不出现在设置下拉里**。
+- ⚠️ **明暗判定只有一个入口**：`ui.palette.is_dark(pal=None)`（把 `window` 背景亮度与 140 比较）。
+  **绝对不要写 `current_name() == 'dark'` 或 `'light' in get_theme()`** ——
+  真实键名是 `ttk-light`/`ttk-dark`，这类判断**恒为假**，会导致深色下的白字标题栏。
+  离屏自检：`desktop/ui/_smoke_titlebar.py`。
 
-Connection falls back down this list: ADB fails → WiFi → PAW.
+### Kotlin Android（`app/src/main/java/com/phonehub/`）
 
-API endpoints: `/api/poll`, file upload/download, clipboard sync, remote command execution, screen capture stream.
+- **包名**：`com.phonehub`（子包 `livemap`、`toolbox`）。
+- **命名**：类 `PascalCase`，方法/属性 `camelCase`，常量 `SCREAMING_SNAKE_CASE`。
+- **架构**：单例用 `companion object`（如 `ConnectionManager.INSTANCE`）。UI 用 `AppCompatActivity`。
+  **没有 ViewModel 层** —— 状态活在 companion object + `StateFlow` 里。
+- **状态**：Kotlin `StateFlow` / `MutableStateFlow`。异步用 `CoroutineScope` + `launch`/`async`。
+- **协程**：大量 `suspend` 函数与协程构造器。
+- **网络**：Ktor client（`io.ktor`），JSON 走 `kotlinx-serialization`，引擎 OkHttp。
+- **相机/媒体**：CameraX（`camera-core`/`camera-view`/`camera-camera2`）；录屏用 MediaProjection。
+- **异常**：`try/catch` + 最少日志，错误用 `Log.e()`。遗留代码有空的 catch 块，**不要新增**。
+- **字符串**：UI 文案用中文。
+- ⚠️ **`viewBinding`/`dataBinding`/`buildConfig` 全关**，界面一律手工 `findViewById`。
+- ⚠️ **`MainActivity` 是 9001 行的巨型类**，`connectionmanager.kt` 6528 行、
+  `phonemirrorservice.kt` 3219 行。**不要整文件读取** —— 用 grep + 分段 read。
 
-### Key Python Files
+---
 
-| File | Purpose |
-|------|---------|
-| `main.py` | Entry point, system tray, QApplication setup |
-| `toolpaths.py` | **外置工具路径的唯一入口**：解析工程内 `adb/`、`ffmpeg/`、`python/` 的绝对路径（`ADB`/`FFMPEG`/`PYTHON`/`pythonw()`/`adb_argv()`/`ffmpeg_argv()`）。新增调用一律从这里取，别写裸 `'adb'`/`'ffmpeg'` |
+## 架构说明
+
+### 通信协议
+
+手机通过 HTTP（Flask 服务）连电脑。通道是带显式优先级的 enum ——
+`ChannelType(val priority: Int) { NONE(0), ADB(30), WIFI(20), PAW(10) }`（`connectionmanager.kt`）：
+
+1. **ADB**（优先级 30）—— 最高，用 `adb forward` 转发端口
+2. **WiFi**（优先级 20）—— 局域网直连
+3. **PAW**（优先级 10）—— Cloudflare 隧道，远程访问；**配置键是 `paw`，不是 `tunnel`**
+4. **NONE**（断开）
+
+连接沿此列表降级：ADB 失败 → WiFi → PAW。
+
+**没有 WebSocket / 服务端推送** —— 手机端轮询 `/api/poll` 取指令。
+
+主要 API：`/api/poll`、`/api/status`、`/api/cmd`、文件上传/下载（含分块
+`/api/upload_chunk/<file_id>/<part_num>`、`/api/download_chunk/...`）、剪贴板同步、远程命令、
+截屏流（`/api/frame`、`/api/camera_frame`、`/api/phone_frame`）、PC 文件操作
+（`/api/pc_drives`、`/api/pc_files`、`/api/pc_file_download|info|delete|rename|copy`）。
+
+**方向不对称（重要）**：电脑端可下发约 **65** 条 action，手机端只能主动发约 **8** 条
+（`camera_stop`、`open_keyboard`、`screen_click`、`pc_audio_listen`、`get_volume`、
+`app_uninstall_result`、`app_apk_result` 等）。加功能时留意这个落差。
+
+### 关键 Python 文件
+
+| 文件 | 用途 |
+|------|------|
+| `main.py` | 入口、系统托盘、QApplication |
+| `toolpaths.py` | **外置工具路径的唯一入口**：解析工程内 `adb/`、`ffmpeg/`、`python/` 的绝对路径（`ADB`/`FFMPEG`/`PYTHON`/`pythonw()`/`adb_argv()`/`ffmpeg_argv()`）。**新增调用一律从这里取，别写裸 `'adb'`/`'ffmpeg'`** |
 | `python_requirements.txt` | 工程内置 Python 运行时（`desktop/python/`，不入库）的说明与重建清单 |
-| `_scan_deps.py` | 依赖扫描：列出运行时真正加载的第三方包（重建内置运行时用） |
-| `main_window.py` | `MainWindow(PhoneHubWindow)` — navigation, **13 pages**, status bar |
-| `connection_manager.py` | Flask server (58627), channel mgmt, file/clipboard/screen operations, `log()` utility |
-| `styles.py` | `set_theme()` / `get_theme()`, color constants `_c()`, Windows dark title bar |
-| `ui/palette.py` | Theme registry (**2 themes**) + `is_dark()` — the **only** light/dark check. Also exposes `SHOWCASE` / `SHOWCASE_LABELS` / `SHOWCASE_ORDER` for the preview tool |
-| `ui/designs.py` | Color data for the 9 modern styles — **preview only**, not in `THEMES` |
-| `ui_showcase.py` | Standalone tool: shows the 9 modern styles side by side (not a product feature) |
-| `theme_demo.py` | Standalone tool: ttk light vs dark side by side |
-| `ui/compat.py` | Native-Qt replacements exported under qfluentwidgets' names |
-| `ui/window_shell.py` | `PhoneHubWindow` — replaces qfluentwidgets' `FluentWindow`, uses the native title bar |
-| `web_pcscreen.py` | Standalone web app: streams the PC screen to the phone browser (1845) |
-| `livemap/` · `audio_web_player/` | Standalone web apps: live route map (5678), PC audio player (4598/4599) |
-| `pages/screen_mirror.py` | 投屏与反向控制页面：5423 投屏服务的控制台（启停服务/打开「手机屏幕」窗口/轮询 `/status`/录制开关）+ 手机遥控与「推流电脑画面到手机」 |
-| `mirror_server.py` | **照搬自 `cs_apps/Screen_mirroring/pc/server.py`**：监听 5423，收手机 JPEG/PCM、录制 mp4+mp3、反控命令下行、`/live` 网页；桌面 app 用 `start_server_thread()`/`stop_server()` 启停 |
+| `_scan_deps.py` | 依赖扫描：列出运行期真正加载的第三方包（重建内置运行时用） |
+| `main_window.py` | `MainWindow(PhoneHubWindow)` —— 导航、**13 个页面**、状态栏、电源倒计时弹窗 |
+| `connection_manager.py` | Flask 服务器（58627）、通道管理、文件/剪贴板/截屏操作、`log()` |
+| `styles.py` | `set_theme()`/`get_theme()`、颜色常量 `_c()`、Windows 深色标题栏 |
+| `ui/palette.py` | 主题注册表（**2 套**）+ `is_dark()` —— **唯一的明暗判定入口**。另暴露 `SHOWCASE`/`SHOWCASE_LABELS`/`SHOWCASE_ORDER` 供预览工具 |
+| `ui/designs.py` | 9 套现代风格的配色数据 —— **仅供预览**，不在 `THEMES` 里 |
+| `ui_showcase.py` | 独立工具：9 套现代风格并排预览（非产品功能） |
+| `theme_demo.py` | 独立工具：ttk 浅色 vs 深色并排 |
+| `ui/compat.py` | 原生 Qt 版控件，以 qfluentwidgets 的名字导出 |
+| `ui/window_shell.py` | `PhoneHubWindow` —— 替代 qfluentwidgets 的 `FluentWindow`，用原生标题栏 |
+| `control_panel.py` | Qt 三栏控制面板（单例）：快捷操作 / 正在播放 + 通知 / 应用启动器 |
+| `media_panel.py` | 音频模式面板：手机报告「仅音频」时显示在投屏窗口**内部**，不能独立打开 |
+| `transfer_toast.py` | 文件传输角落提示窗（接收→右下，发送→左下），主窗口在托盘时也可见 |
+| `web_pcscreen.py` | 独立 web app：把电脑画面推给手机浏览器（1845） |
+| `livemap/` · `audio_web_player/` | 独立 web app：实时路线图（5678）、电脑声音播放器（4598/4599） |
+| `pages/screen_mirror.py` | 投屏与反向控制页：5423 服务控制台（启停/打开「手机屏幕」窗口/轮询 `/status`/录制）+ 手机遥控 + 电脑画面推流 |
+| `mirror_server.py` | **照搬自 `cs_apps/Screen_mirroring/pc/server.py`**：监听 5423，收帧/音频、录制 mp4+mp3、反控命令下行。桌面端用 `start_server_thread()`/`stop_server()` 启停 |
 | `live_window.py` | **照搬自参考工程**：tkinter「手机屏幕」窗口（画面/声音/录制/两点滑动/方向键校准），由上面那个服务拉起 |
-| `pages/*.py` | **13 navigation pages** (dashboard, file_transfer, clipboard_sync, text_share, screen_mirror, camera, notifications, location_map, file_manager, apk_install, app_manager, push_web, settings) plus two non-nav modules: `remote_control.py`, `receive_popup.py` |
+| `pages/*.py` | **13 个导航页** + 两个非导航模块 `remote_control.py`、`receive_popup.py` |
+
+### Android 关键文件
+
+| 文件 | 用途 |
+|---|---|
+| `mainactivity.kt`（9001 行） | 主界面 + 全部页面工厂 `getPageView(index)` |
+| `connectionmanager.kt`（6528 行） | 通道管理、轮询、全部 action 分发 |
+| `phonemirrorservice.kt`（3219 行） | 投屏引擎（MediaProjection） |
+| `h264encoder.kt` | H.264 硬编码（VirtualDisplay → MediaCodec） |
+| `screencaptureservice.kt` | 截图用 MediaProjection，引用计数式共享 |
+| `phonehubaccessibilityservice.kt` | `performTap`/`performSwipe` 反向控制 |
+| `PhoneHubIME.kt` | 输入法，`commitText` 通用文本注入 |
+| `notificationlistener.kt` | 通知转发 + 黑名单 + 历史 |
+| `sharednotificationhelper.kt` | **所有前台服务共用的通知 ID 1001** |
+| `livemap/` | GPS 轨迹：`TrackService`、`TrackDb`、`TrackViewActivity`、`SyncApi` |
+| `toolbox/` | **`.ptim` 插件宿主**：`ToolboxCore`（模型+34 条权限白名单）、`ToolboxBridge`（`window.DyuzNative` JS Bridge）、`ToolboxRunner`（WebView 运行器）、`ToolboxInstaller`、`ToolboxDb`、`ToolboxPage`、`ToolboxMessageBus`、`ToolboxRuntime` |
 
 ---
 
-## Screen Mirroring Module（投屏与反向控制）
+## 投屏模块（Screen Mirroring）
 
-**整段照搬自 `cs_apps/Screen_mirroring/`**：除了"嵌进两端的界面"，**端口与协议一律不变**。
+**整段照搬自 `cs_apps/Screen_mirroring/`**：除了"嵌进两端界面"，**端口与协议一律不变**。
 手机端引擎 = `app/src/main/java/com/phonehub/phonemirrorservice.kt`（≈参考工程 `MirrorService.kt`）；
-PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考工程 `pc/server.py`、`pc/live_window.py`）。
+PC 端 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考工程 `pc/server.py`、`pc/live_window.py`）。
+
+### 🔴 现状：投屏只走 scrcpy（2026-10-23 用户拍板）
+
+自研投屏链路（JPEG 瓦片 / H.264 硬编 → ffmpeg 解码 → `/stream`）**已停用**：
+
+- **电脑端画面 = 直接跑 scrcpy**（`-m 1080 --video-codec=h265 --no-audio --window-title=PhoneHubScrcpy`）；
+  控制条（「竖条」）是 `live_window.py` 自己，贴左侧、`SetWindowPos` 原生对齐、5ms 跟随。
+- **手机端**只剩「授予权限」「连接」两个按钮，`getMirrorMode()` **恒为仅音频**，只上传内录 PCM。
+- `mirror_server.py` 的 **`SCRCPY_ONLY = True`** 让 `/upload`、`/frame.jpg` 直接返回 204；
+  音频（`/audio*`）与录制（`/record*`）**不受影响**。改 `False` 即可整条回滚。
+- 手机端开关 `mirror_prefs` 的 `capture_video`（默认 **false**）控制是否走自研采集；
+  置 true 时完整的 VirtualDisplay → H.264/JPEG → `/upload` 链路**仍然存在且可用**，
+  由 PC 的 `mirror_set_video on=1` 触发。
+- ⚠️ 被隐藏的手机端控件 id **一个都不能删**（`public.xml` 固定 ID 表 + `findViewById` 都在用）。
+
+**取舍点**：scrcpy **强依赖 adb**，adb 一断就完全无法投屏，此时自研链路是唯一退路。
+所以别急着删掉那条"死"链路 —— 它实质上是**故障降级通道**。
 
 ### 端口与进程模型
-- 手机→电脑投屏走 **5423**（`PHONEHUB_MIRROR_PORT` 可覆盖），由 `mirror_server.py` 在桌面 app 进程内以
-  线程方式启停（`start_server_thread()` / `stop_server()` / `open_live_window()`）。
-- 桌面 app 自有的手机连接通道仍是 **58627**（`connection_manager.py`；另有 `web_pcscreen.py` 的 1845）。
+
+- 手机→电脑投屏走 **5423**（`PHONEHUB_MIRROR_PORT` 可覆盖），由 `mirror_server.py` 在桌面 app 进程内
+  以线程方式启停（`start_server_thread()` / `stop_server()` / `open_live_window()`）。
+  ⚠️ **`main.py` 不会自动拉起 5423** —— 由投屏页 `_ensure_service()` 按需启动。
+  （`pages/screen_mirror.py` 里有句注释说"开机时 main.py 会自动拉起 5423"，**那是过期的**，别信。）
+- 桌面 app 自有的手机连接通道仍是 **58627**；另有 `web_pcscreen.py` 的 1845。
   **投屏不再经过 58627** 的帧/音频接口。
-- `live_window.py` 是独立 tkinter 进程（"手机屏幕"窗口）：画面 `/stream`、声音 `/audio_stream`、录制开关、
-  两点滑动、方向键校准都在它里面；服务开始录制时会自动拉起，投屏页也能手动打开。
-- 手机端 `PhoneHubMirrorService` 自带 MediaProjection 管理（`mirror_prefs` 存授权/档位/电脑列表），
-  与截图用的 `ScreenCaptureService` 并存互不干扰。
+- **5423 已加 Bearer 鉴权**（原来零鉴权），token 与主服务同源，读 `desktop/settings.json`
+  的 `secret_token`（读盘失败回退默认值）。
+- `live_window.py` 是独立 tkinter 进程（"手机屏幕"窗口）：画面 `/stream`、声音 `/audio_stream`、
+  录制开关、两点滑动、方向键校准都在它里面；服务开始录制时会自动拉起，投屏页也能手动打开。
 
 ### 协议（与参考工程一字不改）
+
 - 手机 → PC：`POST /upload`（jpeg，头 `X-Capture-Ts`/`X-Seq`/`X-Ctrl`）、`POST /audio_start?rate=&ch=&bits=`、
   `POST /audio`（PCM，头 `X-Audio-Seq`）、`POST /stop`。
 - PC 路由全集：`/start /stop /audio_start /audio /audio_stop /audio_stream /remote_tap /remote_swipe
@@ -251,30 +310,33 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
 - 电脑端发起投屏：`send_action("mirror_start", {mirror_ip, mirror_port})`（58627 通道，只传地址），
   手机端收到后走和手机页按钮同一条路（没有授权就先弹系统授权框）。
 
-**2026-10-18 新增的 H.264 路径头**（手机端 `uploadFrame()` 带，服务端 `/upload` 据此分流）：
+**H.264 路径头**（手机端 `uploadFrame()` 带，服务端 `/upload` 据此分流）：
 `Content-Type: application/x-ph-h264`、`X-H264: 1`、`X-Key: 0|1`（是否关键帧）、
 `X-Frame-W` / `X-Frame-H`（**编码器实际输出尺寸，已按 4 对齐**，如 540×**1168** 而非采集的 540×1170）。
 
 ### 两端界面挂载点
+
 - **手机**：`res/layout/page_screen_mirror.xml`（MainActivity 页面 index 8）= 参考工程 MainActivity 的控件
   （清晰度/音质/模式下拉、开始/停止投屏、无障碍设置/清除授权、状态、FPS）；
   状态与帧率通过 `PhoneHubMirrorService.resultFlow` / `fpsFlow` 回传（取代参考工程的 LocalBroadcastManager）。
   ⚠️ 手机端**无手填 IP/端口**（2026-10-06 删），地址一律由当前连接方式推导。
-- **电脑**：`pages/screen_mirror.py` = 5423 服务控制台（打开「手机屏幕」窗口、控制面板、轮询 `/status` 显示
-  录制/帧率/连接态、录制开关），并保留原有手机遥控（音量/静音/锁屏/返回/主屏/最近/通知栏/控制中心/截图）
-  与「推流电脑画面到手机」。原先那套 PyQt 投屏窗口（`MirrorWindow`/`MirrorCanvas`）已删除。
+- **电脑**：`pages/screen_mirror.py` = 5423 服务控制台（打开「手机屏幕」窗口、控制面板、轮询 `/status`
+  显示录制/帧率/连接态、录制开关），并保留手机遥控（音量/静音/锁屏/返回/主屏/最近/通知栏/控制中心/截图）
+  与「推流电脑画面到手机」。原先那套 PyQt 投屏窗口（`MirrorWindow`/`MirrorCanvas`）**已删除**。
 
 ### 录制输出
+
 - 目录：`desktop/output/`（`mirror_server.OUTPUT_DIR`，跟着脚本目录走）。
 - 产物：`mirror_YYYYMMDD_HHMMSS.mp4`（定 60fps 节拍器铺帧 + 内录音轨）、`audio_*.pcm/wav/mp3`。
 - 默认**不录制**：手机只管推流，录不录由 PC 的 `/record/start|stop`（窗口按钮或投屏页按钮）决定。
 
-### 🔴 H.264 硬编码路径（2026-10-18 起，投屏默认走这条）
+### 🔴 H.264 硬编码路径（自研链路，当前默认不走）
 
 **链路**：手机 `VirtualDisplay` → `MediaCodec` input Surface → H.264 裸流（多帧合并成一批 POST）
 → PC 常驻 ffmpeg 子进程解码成 MJPEG → `_live_jpeg` → `/stream` → 「手机屏幕」窗口。
 
-**手机端**：`app/src/main/java/com/phonehub/h264encoder.kt`（新建，`com.phonehub` 包）。
+**手机端**：`app/src/main/java/com/phonehub/h264encoder.kt`。
+
 - `setupDisplay()` **H.264 优先**，失败自动回退 ImageReader/JPEG 路径（`usingH264=false`）。
 - 开关：`PhoneHubMirrorService.isH264Enabled(context)` / `setH264Enabled()`，默认**开**。
 - 参数**只留最基础 4 个**：`KEY_COLOR_FORMAT` + `KEY_BIT_RATE` + `KEY_FRAME_RATE` + `KEY_I_FRAME_INTERVAL`。
@@ -284,6 +346,7 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
   对齐后的值由 `H264Encoder.alignedW()/alignedH()` 暴露，**上报 `X-Frame-W/H` 必须用对齐值**。
 
 **PC 端**：`mirror_server.py` 的 `_h264_*` 一族 + `_h264_reader_loop()`（独立线程）。
+
 - ffmpeg 命令是**定死的，别乱调**（细节 `PITFALLS.md` §T2）：
   `-probesize 200000 -analyzeduration 200000 -vsync passthrough -f mjpeg -q:v 2 -huffman optimal -flush_packets 1`
 - ⛔ **不能加 `-fflags nobuffer`**（管道解码直接 0 帧，文件解码却正常，极具误导性）
@@ -291,46 +354,50 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
 - ⛔ **`-q:v` 是 qscale：2=最好、31=最差**。写 5 会明显块噪（"糊成屎"）
 - 读取必须 `read1(n)` 不能 `read(n)`；切帧必须 `while` 不能 `if`（一次 read 可能带回多帧）
 
-**三项流畅度优化**（都在 `phonemirrorservice.kt` / `mirror_server.py`）：
+**三项流畅度优化**（`phonemirrorservice.kt` / `mirror_server.py`）：
+
 | 优化 | 入口 |
 |---|---|
 | 自适应码率 ABR | `measureRtt()` + `maybeAdaptBitrate()`；RTT<25ms 好 / >45ms 差；降 ×0.8 立即、升 ×1.1 需连续 12 次好样本 |
 | 省带宽档「抗抖动 · 720x1560」| `isEcoTier()` / `setEcoTier()`，`mirror_eco_tier`，默认**关**；码率硬压 `ECO_MAX_BPS=800_000` |
-| 抗抖动（服务端）| `/stream` 用 **`_live_jpeg` 覆盖模型**，**不要**做队列+节拍器（实测会延迟 3-4 秒）|
+| 抗抖动（服务端）| `/stream` 用 **`_live_jpeg` 覆盖模型**，**不要**做队列+节拍器（实测会延迟 3-4 秒） |
 
-**⚠️ 遗留未解决**：`/stream` 目前只到 **28fps**（目标 60）。已排除 9 个因素，
+**⚠️ 遗留未解决**：`/stream` 只到 **28fps**（目标 60）。已排除 9 个因素，
 但真实 `mirror_server.stream` 比结构完全相同的复刻版慢一半（23~28 vs 54.5）。
 动这块前先读 `PITFALLS.md` §T3/T4 与 `.workbuddy/memory/2026-10-18.md` §六。
 
 ### ⚠️ 「手机屏幕」窗口的显示性能（live_window.py）
+
 - `tick()`（QTimer **8ms**）**在 UI 线程里同步跑 `render()`**，Qt 不会排队过期帧。
-  **禁止给 tick() 加"跳过一帧"式的背压丢帧**——2026-10-10 加过一次，实测最高 30~40fps 掉到 ≤10fps，
-  已删除并在代码里留注释。要提速只能让 `render()` 本身更快（`draft()` 降采样 + 缩小用 BOX、
-  放大用 BILINEAR、尺寸差 <3% 不缩），不能主动丢帧。
+  **禁止给 `tick()` 加"跳过一帧"式的背压丢帧** —— 2026-10-10 加过一次，
+  实测最高 30~40fps 掉到 ≤10fps，已删除并在代码里留注释。
+  要提速只能让 `render()` 本身更快（`draft()` 降采样 + 缩小用 BOX、放大用 BILINEAR、尺寸差 <3% 不缩），
+  **不能主动丢帧**。
 - 唯一允许的"不渲染"是**窗口最小化 / 显式隐藏**时（只推进 `last_seq`，恢复可见自动补最新帧）。
   判断必须用 `self.window().isMinimized()` + `self.isVisible()`；中央控件自己的 `isVisible()`
   在最小化时仍为 True，用错等于没生效。
-- `_pil_to_pixmap` 的 `tobytes("raw","RGB", width*3)` **必须显式传 stride**：默认按 4 字节行对齐补零，
-  宽非 4 的倍数（draft 1/2 后的奇数宽）会整幅逐行错位。
+- `_pil_to_pixmap` 的 `tobytes("raw","RGB", width*3)` **必须显式传 stride**：
+  默认按 4 字节行对齐补零，宽非 4 的倍数（draft 1/2 后的奇数宽）会整幅逐行错位。
 - `run()` 里调 `winmm.timeBeginPeriod(1)`：Windows coarse timer ~15.6ms 粒度会把 20ms 轮询合并成
   ~31ms，把显示帧率钉死在 30fps 以下。
-  ⚠️ **`mirror_server.py` 也必须调**（`_raise_timer_resolution()`，2026-10-18 补）——
+  ⚠️ **`mirror_server.py` 也必须调**（`_raise_timer_resolution()`）——
   **两处是两个独立进程，各调一次**。服务端漏调会让 `/stream` 的 `sleep(1/60)` 被量化成 31.2ms，
   帧率钉死在 32fps 以下（这就是"帧率比一开始还低"的真因）。
-- **tick 周期本身就是显示帧率上限**：`render_ms` 明显小于它时，实测 fps 却卡在 30 上下，
+- **tick 周期本身就是显示帧率上限**：`render_ms` 明显小于它时实测 fps 却卡在 30 上下，
   说明是定时器粒度而不是渲染慢 —— 先确认 `timeBeginPeriod(1)` 生效，别去动渲染逻辑。
 - 状态栏「渲染xxms」就是 `render_ms`（滑动平均）：>15ms 说明卡在 PC 显示端；
   fps 低但 render_ms 小 → 查网络/手机端产帧。
-- **H.264 路径下窗口每帧走整帧 JPEG**（服务端已解成 MJPEG 并覆盖 `_live_jpeg`），
-  `render_tiles()` 只在手机端 JPEG 增量路径才会被触发。
 
-### 调试开关（手机端）
-- `showDebugInfo`（`getDebugInfo`/`setDebugInfo`，默认 **false**）：投屏页那行采集/送达帧率、
-  编解码耗时、瓦片统计。设置页 MaterialSwitch `zWMirrorDebug` 控制。
-- `use_h264`（`isH264Enabled`/`setH264Enabled`，默认 **true**）：H.264 硬编码总开关，个别机型编码器异常时可关。
-- `mirror_eco_tier`（默认 false）：省带宽档。
+### 调试开关（手机端，都在 `mirror_prefs`）
+
+- `show_debug_info`（默认 **false**）：投屏页那行采集/送达帧率、编解码耗时、瓦片统计。
+  设置页 `zWMirrorDebug` 控制。
+- `use_h264`（默认 **true**）：H.264 硬编码总开关，个别机型编码器异常时可关。设置页 `zWMirrorH264`。
+- `mirror_eco_tier`（默认 **false**）：省带宽档。设置页 `zWMirrorEco`。
+- `capture_video`（默认 **false**）：**false = scrcpy（只上传音频）；true = 自研采集链路**。
 
 ### ⛔ Miracast 接收：官方 API 第三方用不了（2026-10-18 已完整验证）
+
 `Windows.Media.Miracast.MiracastReceiver` 可激活、可 `CreateSession(null)`，
 但 **`Start()` 对第三方进程恒拒绝** —— 被 `rescap:Capability`（`teamEditionExperience` /
 `inputForegroundObservation`）按 **PackageSid** 硬锁，全机只有系统 `Microsoft.PPIProjection` 持有授权。
@@ -338,73 +405,94 @@ PC 端程序 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考
 细节 `PITFALLS.md` §U。`desktop/cast_receive.py` 是借系统接收端 + `mss` 抓屏的兜底实现
 （`PrintWindow` 抓不到 UWP，系统窗口必须露着）。
 
-
-
----
-
-## Common Pitfalls
-
-1. **Use bundled toolchains.** Always reference `jdk17/`, `android-sdk/`, `gradle-dist/` paths directly — do not rely on system-installed JDK/SDK.
-2. **`desktop/requirements.txt` pins are deliberate — do not upgrade them.** Its header lists 5 hard constraints
-   (werkzeug `==2.2.3`, winsdk `==1.0.0b10`, opencv `4.11.0.86` with numpy `1.24.4`, and the real PyPI
-   distribution name `PyQt-Fluent-Widgets`, not `qfluentwidgets`). Bumping any of them breaks the install or the app.
-   Do not add PySide6 imports — the GUI is PyQt5. PyQt5 lives in **two** places now:
-   `F:/Program Files/python38/python.exe`（调试用，依赖最全）and the in-project
-   `desktop/python/python.exe`（保底，随工程走）；which one a bare `python` reaches depends on the shell
-   (see the Build & Run note above) — in an agent sandbox, use the absolute path.
-3. **端口**：桌面 app 自有的手机通道是 **58627**（`connection_manager.py`，硬编码）；**手机→电脑投屏是 5423**
-   （`mirror_server.py`，端口与协议照搬 `cs_apps/Screen_mirroring`，可用 `PHONEHUB_MIRROR_PORT` 覆盖）；
-   另有 `web_pcscreen.py` 的 1845（电脑→浏览器）、`livemap/` 的 5678（路线图网页）、
-   `audio_web_player/` 的 4598/4599（电脑声音网页）。互不相干，别把投屏流量接到 58627 上。
-   **走 Cloudflare 隧道时每个服务端口都要「两处适配」**：① 电脑端 handler 兼容 `/<端口>` 前缀；
-   ② 手机端地址按当前通道推导（隧道 → `<隧道根>/<端口>`、ADB → `127.0.0.1:<端口>`、WiFi → `<电脑IP>:<端口>`），
-   不要写死局域网 IP。**隧道两端禁止自动获取公网地址，只能用户手填。**
-4. **Secret token** is in `connection_manager.py` (default: `"541881452418845"`), loaded from `settings.json` if present.
-5. **Version control**: this repo is a git repository — remote `https://github.com/duyuzhendyz/PhoneHub.git`,
-   branch `master`. Pushing over HTTPS requires a GitHub PAT (the locally cached credential expires).
-   Before `git add -A`, make sure no recording/build artifacts are staged: `desktop/output/`,
-   `cs_apps/**/output/`, `*.hprof` and `cs_apps/**/decompiled/` are already in `.gitignore`
-   (a previous commit was rejected by GitHub with GH001 because it contained a 177 MB `.pcm`).
+⚠️ `pages/screen_mirror.py` 里还残留一组 `_toggle_cast_receive`/`_stop_cast_receive`/`_poll_cast_status`
+**死代码**（`return` 开头的不可达函数体），却引用了**已被删除的** `self.btn_cast_receive` ——
+一旦重新启用会 `AttributeError`。要么彻底删干净，要么修好。
 
 ---
 
-## Adding New Features
+## 工具箱（Toolbox / `.ptim` 插件系统）
 
-### New Desktop Page
+**需求文档：`news.md`（567 行）** —— 动这块之前先读它。
 
-1. Create `desktop/pages/your_page.py` — a `QWidget` subclass, importing widgets from `ui.compat`.
-2. Import it in `main_window.py`, instantiate it in `_create_pages()`, then add one entry to the
-   `nav_items` list: `(page_instance, FIF.<ICON>, "中文标题")` (add `NavigationItemPosition.BOTTOM` for a
-   bottom-bar entry, like 设置). `addSubInterface()` wires the sidebar button and the stacked widget.
-3. Follow existing page patterns — `pages/dashboard.py` (data-driven cards) or `pages/settings.py` (forms).
-4. ⚠️ Colors must come from `_c()`; never hardcode hex values, or the page will break on the other 10 themes.
-   Anything theme-dependent (including inline HTML in `QWebEngineView`) must be re-rendered on theme change.
-
-### New Android Feature
-
-1. Add Kotlin source in `app/src/main/java/com/phonehub/`.
-2. Register Activities/Services in `app/src/main/AndroidManifest.xml`.
-3. Rebuild with `run_gradlew.bat`.
-
----
-
-## ⛔ 硬规矩：每轮对话结束必须 git 提交并 push 到云端（2026-10-22 用户要求）
-
-用户原话："每次一轮对话完成时必读要git到云端"
-
-- 每一轮工作收尾时，**必须** git add -A → git commit → git push origin master
-- 提交前先逐文件 py_compile / 构建验证，**绝不允许把编译不过的代码推上去**
-- 2026-10-22 教训：批量脚本改 Python 时连续两次改出 IndentationError，
-  三份 live_window.py 同时坏掉，用户被吓到。**批量改完必须立刻逐文件编译**，
-  不能用一次编译结果代表全部文件。
-- push 需要 GitHub PAT；凭据过期时要明确告知用户，不能默默失败。
-
+- `.ptim` = ZIP 改后缀，根目录放 `manifest.json`；`id` 规则 `P.{自定义}.model`。
+- 宿主版本常量 `TOOLBOX_HOST_VERSION = "2.0"`，与 `build.gradle.kts` 的 `versionName` 保持一致
+  （`minHostVersion` 校验用）。**改 versionName 时记得同步这个常量。**
+- **34 条权限白名单**在 `ToolboxCore.kt`；白名单外的权限在**校验阶段直接拒绝**。
+- JS Bridge 全局对象是 `window.DyuzNative`，Promise 风格；未授权能力调用会弹窗提示。
+- 页面隐藏时，未列入 `keepRun` 的能力自动停止。
+- **应用间通信**：`ToolboxMessageBus` 是进程内总线。同一时刻只有一个应用在运行
+  （`ToolboxRunner` 一次只跑一个），目标没运行时**排队补投**（`MAX_PENDING = 50`）。
+  真正的常驻后台接收需要给每个应用各起常驻 WebView，成本不划算，故按排队做。
+- 日志只写 `filesDir/logs/`，保留 2 天，**只支持查看，不导出不上传**；adb 可取。
+- **铁律**：改权限要同步提升 `PERM_REQUEST_VERSION`（当前 `= 2`），否则升级安装保留数据的老用户
+  申请不到新权限。加一条新权限 → 常量 +1 → 用户需重装宿主。
+- ⛔ 顶部栏/底部栏是宿主固定内容，**工具箱不往里放任何东西**，所有控件在内容区用浮动按钮。
+- `news.md` 明确"不做"：iOS、在线下载 `.ptim`/应用市场/远程更新、**应用签名校验**、
+  埋点统计、多语言、暗色模式、蓝牙/NFC/震动。
+  ⚠️ 注意：插件可申请 `BIND_ACCESSIBILITY_SERVICE` + `MANAGE_EXTERNAL_STORAGE` 等敏感能力，
+  在开放给第三方前"不做签名校验"会变成真风险。
 
 ---
 
-## 🔴 受限沙箱里跑 Gradle（2026-10-23 实测，踩了一小时）
+## 常见坑
 
-在"只允许写工作区"的沙箱里（Codex/DSH 都是），**Gradle 连启动都起不来**，跟代码无关。
+1. **用自带工具链。** 一律引用 `jdk17/`、`android-sdk/`、`gradle-dist/` 的直接路径 ——
+   不要依赖系统装的 JDK/SDK。
+2. **`desktop/requirements.txt` 的版本钉死是刻意的，别升级。** 顶部列了 5 条硬约束
+   （werkzeug `==2.2.3`、winsdk `==1.0.0b10`、opencv `4.11.0.86` 配 numpy `1.24.4`、
+   PyPI 发行名是 `PyQt-Fluent-Widgets` 而非 `qfluentwidgets`、PyQtWebEngine 不能漏）。
+   升任何一个都会装不上或跑不起来。**不要引入 PySide6 import** —— GUI 是 PyQt5。
+3. **端口**：桌面 app 自有的手机通道是 **58627**（`connection_manager.py`，硬编码）；
+   **手机→电脑投屏是 5423**（`mirror_server.py`，端口与协议照搬 `cs_apps/Screen_mirroring`，
+   可用 `PHONEHUB_MIRROR_PORT` 覆盖）；另有 `web_pcscreen.py` 的 1845（电脑→浏览器）、
+   `livemap/` 的 5678（路线图网页）、`audio_web_player/` 的 4598/4599（电脑声音网页）。
+   互不相干，**别把投屏流量接到 58627 上**。
+4. **Secret token** 在 `connection_manager.py`（默认 `"541881452418845"`），
+   存在 `desktop/settings.json` 时以文件为准。**两端必须一致**。
+   ⚠️ 另有硬编码副本：`pages/remote_control.py` 的 HTTP 回退路径里也写死了同一个 token。
+5. **版本控制**：git 仓库，远端 `https://github.com/duyuzhendyz/PhoneHub.git`，分支 `master`。
+   HTTPS push 需要 GitHub PAT（本地缓存的凭据会过期）。
+6. **PyQt5 有两处**：`F:/Program Files/python38/`（调试用，依赖最全）和工程内
+   `desktop/python/`（保底，随工程走）。代码写好后**两边都测**。
+   `desktop/python/python.exe desktop/toolpaths.py` 可确认解析到了哪一份。
+7. **裸 `python` 解析到哪个解释器，取决于你在谁的 shell 里**：
+   - **用户自己的 cmd/PowerShell**：裸 `python` **就是**那个 3.8（注册在
+     `HKLM\SOFTWARE\Python\PythonCore\3.8\InstallPath`）。`python desktop\main.py` 直接可用 ——
+     写给用户的说明就这么写，别堆绝对路径。
+   - **agent 沙箱**：托管运行时被前置到 `PATH`，裸 `python` 会落到一个没装 PyQt5 的 3.13，
+     GUI 自检会以 `ModuleNotFoundError: No module named 'PyQt5'` 死掉。
+     **自己跑脚本时一律用绝对路径。**
+8. **agent 沙箱的另一个坑**：沙箱会限制**工作区内**的可执行文件写工作区**外**的路径。
+   表现是 `desktop/ffmpeg/bin/ffmpeg.exe` 写 `%TEMP%` 报 `Permission denied`、
+   `desktop/python/python.exe` 写 `C:\Users\...\PhoneHub\` 报 `Permission denied`，
+   而**同一份文件复制到工作区外就一切正常**。这不是程序缺陷 —— **别为此改代码**。
+   验证时把输出目录指到工程内即可。
+9. **内嵌 web 视图面向 Chromium 83** —— 避免 `inset:0`（87+）和 `flex gap`（84+）。
+10. ⛔ **QtWebEngine 默认完全不自动加载**（2026-10-10 用户拍板）。部分机器上 Chromium 初始化会
+    **原生崩溃整个进程**（`0xC0000005`，try/except 拦不住）；实测另一台电脑：启动后约 3 秒闪退、
+    日志停在「开始预热内嵌浏览器…」，且带 `--no-sandbox` 保守标志仍崩。因此现在**两条自动路径都关死**：
+    - `main.py` 不再调度预热（除非设 `PHONEHUB_MAP_WARMUP=1`）；
+    - `location_map.showEvent` 进页面不再自动创建视图（除非设 `PHONEHUB_MAP_EMBED=1`），
+      页面上是手动按钮「加载内嵌地图」＋「在浏览器中打开」。
+    想看地图一律走用户点击；**别再加任何"自动拉起 Chromium"的路径**。`main.py` 里保留了一套
+    崩溃记账/降级状态机（`~/PhoneHub/data/map_warmup.marker` / `webengine_crashes.txt` /
+    `webengine_warmed_up.txt`），只在手动开启时生效 —— 改这块前先读 `main.py` 的注释。
+11. ⚠️ **`location_map.py` 没有刷新定时器**，但页面提示文案写着「自动刷新开启」——
+    文案与实现不符，改这块时一并处理。
+12. ⚠️ **设置页有 4 个"假开关"**：开机自动启动、自动同步剪贴板、历史记录上限、接收完成后打开文件夹 ——
+    全部写进 JSON 但**全项目无人读取**；`pages/clipboard_sync.py` 自己硬编码了 `HISTORY_LIMIT = 500`。
+    要么接通，要么从界面移除（留着假开关比没有更糟）。
+13. ⚠️ **`control_panel.py` 连接了一个不存在的信号** `manager.cmd_result_received` ——
+    连接写在 try/except 里所以静默失败，命令回执实际靠 `phone_status.cmd_result` 兜底。
+14. ⚠️ **`pages/remote_control.py` 整页未注册进导航**（不在 `main_window.py` 的 `nav_items`，
+    也没在 `_create_pages` 导入），所以那一页的功能**当前从界面进不去**。
+
+---
+
+## 受限沙箱里跑 Gradle（2026-10-23 实测，踩了一小时）
+
+在"只允许写工作区"的沙箱里，**Gradle 连启动都起不来**，跟代码无关。
 三处都会炸，且报错完全不提沙箱：
 
 | 现象 | 真因 | 修法（已写进 `gradle.properties`） |
@@ -423,17 +511,57 @@ $env:LOCALAPPDATA="F:\PhoneHub\.localappdata"; $env:TEMP="F:\PhoneHub\.tmp"
 & "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" assembleDebug --console=plain --offline
 ```
 
-**签名**：`app/build.gradle.kts` 的 `debug` 也改用 `phonehub.keystore`（2026-10-23）。
-之前 debug 走 `~/.android/debug.keystore`，跟手机里装着的包签名对不上，每次 install 都
-`INSTALL_FAILED_UPDATE_INCOMPATIBLE`，只能 uninstall（用户设置全丢）。
+---
 
-## 🔴 投屏只走 scrcpy（2026-10-23 用户拍板）
+## 新增功能
 
-自研投屏链路（JPEG 瓦片 / H.264 硬编 → ffmpeg 解码 → `/stream`）**已停用**：
+### 新增桌面页面
 
-- 电脑端画面 = 直接跑 scrcpy（`-m 1080 --video-codec=h265 --no-audio --window-title=PhoneHubScrcpy`），
-  控制条（「竖条」）是 `live_window.py` 自己，贴左侧、`SetWindowPos` 原生对齐、5ms 跟随。
-- 手机端 = 只剩「授予权限」「连接」两个按钮，`getMirrorMode()` **恒为仅音频**，只上传内录 PCM。
-- `mirror_server.py` 的 `SCRCPY_ONLY = True` 让 `/upload`、`/frame.jpg` 直接 204；
-  音频（`/audio*`）与录制（`/record*`）不受影响。改 `False` 即可整条回滚。
-- ⚠️ 被隐藏的手机端控件 id **一个都不能删**（`public.xml` 固定 ID 表 + `findViewById` 都在用）。
+1. 建 `desktop/pages/your_page.py` —— 一个 `QWidget` 子类，控件从 `ui.compat` 导入。
+2. 在 `main_window.py` 里 import，在 `_create_pages()` 里实例化，
+   再往 `nav_items` 加一条：`(page_instance, FIF.<ICON>, "中文标题")`
+   （底部栏条目加 `NavigationItemPosition.BOTTOM`，如「设置」）。
+   `addSubInterface()` 会接好侧栏按钮与 stacked widget。
+3. 参照现有页面模式 —— `pages/dashboard.py`（数据驱动卡片）或 `pages/settings.py`（表单）。
+4. ⚠️ 颜色**必须**来自 `_c()`，绝不硬编码十六进制，否则换主题就坏。
+   任何依赖主题的东西（包括 `QWebEngineView` 里的内联 HTML）都必须在主题切换时重渲染
+   （实现 `refresh_theme()`）。
+5. ⚠️ **逻辑改动记得同步旧版副本**（见上文"两个版本"一节）。
+
+### 新增 Android 功能
+
+1. 在 `app/src/main/java/com/phonehub/` 加 Kotlin 源码。
+2. 在 `app/src/main/AndroidManifest.xml` 注册 Activity/Service/Receiver。
+3. 用 `run_gradlew.bat` 重新构建。
+4. ⚠️ 若新增了**界面控件 id**，注意 `public.xml` 固定 ID 表的规则（见"构建"一节的警告）；
+   若新增了**权限**，同步提升 `PERM_REQUEST_VERSION`（见工具箱一节）。
+5. ⚠️ 页面是通过 `mainactivity.kt` 的 `getPageView(index)` **硬编码整数索引**挂载的，
+   加页面要同时改 `getPageView`、`allFuncList`、`bottomBarFuncs` **三处硬编码列表**。
+
+---
+
+## 已知缺口（当前真实状态，不是愿望清单）
+
+| # | 问题 | 证据 |
+|---|---|---|
+| 1 | `pages/remote_control.py` 整页未注册进导航 | 不在 `nav_items`，未在 `_create_pages` 导入 |
+| 2 | 4 个设置开关写了没人读 | `pages/settings.py` 写入；`pages/clipboard_sync.py` 硬编码 `HISTORY_LIMIT = 500` |
+| 3 | `control_panel.py` 连接的 `cmd_result_received` 信号不存在 | try/except 静默失败，靠 `phone_status.cmd_result` 兜底 |
+| 4 | `screen_mirror.py` 的 Miracast 残留死代码引用已删除的 `btn_cast_receive` | 重新启用会 `AttributeError` |
+| 5 | APK 安装的 WiFi 路径 `_install_wifi` 不可达 | `_install_apk` 不再分派给它 |
+| 6 | 相机页 `_open_pc_cam_window` 从未连到按钮 | 只被内部 `_toggle_pc_camera` 调用 |
+| 7 | 电脑声音推流、PC 点击/键盘注入、`adb_tcpip` 服务端已实现但无 UI 调用者 | `connection_manager.py` 相关方法全项目无调用 |
+| 8 | 地图页无刷新定时器但文案称"自动刷新开启" | `pages/location_map.py` |
+| 9 | `file_manager.py` 用固定 1500ms 盲等刷新；`_open_text_file` 在 UI 线程阻塞 `adb_pull` | 同类路径已移到线程，此处漏了 |
+| 10 | Android 导航硬编码索引有空洞（5 重复 4、12 是占位、17 已删）；5 个页面布局从未被 inflate | `mainactivity.kt` 的 `getPageView(index)` |
+| 11 | 方向不对称：PC 可下发约 65 条 action，手机只能主动发约 8 条 | 手机主动发起投屏/推文件/请求刷新均缺失 |
+| 12 | `/stream` 帧率遗留问题（目标 60，实测 23~28）——由 scrcpy 绕过但未解决 | `PITFALLS.md` §T3/T4 |
+
+---
+
+## 文档与记忆
+
+- `HISTORY.md` —— 按日期的改动记录
+- `news.md` —— 工具箱（`.ptim`）需求文档
+- `.workbuddy/memory/` —— 每日工作日志 + `MEMORY.md` + `PITFALLS.md`（**动投屏/`public.xml` 前先读**）
+- `README.md` —— 面向用户的功能与上手说明
