@@ -1617,14 +1617,8 @@ class LiveWindow(QWidget):
         except Exception:
             pass
         # ③ 把画面区显示出来（scrcpy 模式会把它藏掉）
-        try:
-            self.scrcpy_host.setVisible(False)
-            self.view.setVisible(True)
-            # 2026-10-25（用户要求）：画面要**占满窗口**，所以 chrome 收掉，
-            # 否则下方那块就是用户看到的"黑色方块"。
-            self._set_chrome_visible(False)
-        except Exception:
-            pass
+        # 2026-10-25 修：仅音频时要显示媒体面板，不能无条件把 view 顶上来
+        self._show_chain_content("view")
         self._show_now("自研投屏回退：%s" % reason)
 
     def _show_fallback_if_no_scrcpy(self):
@@ -1660,12 +1654,9 @@ class LiveWindow(QWidget):
             _log("[链路] 原始投屏链路：%s" % reason)
         except Exception:
             pass
-        # 画面区 = view（scrcpy 模式会把它藏掉、把 scrcpy_host 顶上），这里还原回来
+        # 画面区内容按**当前模式**决定（2026-10-25 修：仅音频时不能把 view 顶上来盖住面板）
+        self._show_chain_content("view")
         try:
-            self.scrcpy_host.setVisible(False)
-            self.view.setVisible(True)
-            self.top_bar_row.setVisible(True)
-            self.bottom_bar.setVisible(True)
             self.swipe_btn.setVisible(True)      # 两点滑动属于自研画面链路
             self.scrcpy_btn.setText("投屏B · scrcpy H.265")
         except Exception:
@@ -2443,13 +2434,53 @@ class LiveWindow(QWidget):
             except Exception:
                 pass
 
+
+    def _show_chain_content(self, chain):
+        """按**当前模式**决定画面区显示什么内容（2026-10-25 修）。
+
+        之前 `_enter_original_chain` / `_fallback_selfbuilt` 里都是无条件
+        `self.view.setVisible(True)` —— 仅音频(mode=1)时它会把媒体面板盖掉，
+        用户看到的就是 view 画的"等待手机画面…"，面板等于白做。
+
+        chain: "view"(原始画面) / "scrcpy"(交给 scrcpy，本窗口内容隐藏)
+        """
+        audio_only = str(getattr(self, "_mirror_mode", "0")) == "1"
+        p = getattr(self, "media_panel", None)
+        try:
+            if audio_only and p is not None:
+                # 仅音频优先：面板占满，view/scrcpy 全藏
+                self.view.setVisible(False)
+                self.scrcpy_host.setVisible(False)
+                p.setVisible(True)
+                self._media_panel_on = True
+                self._set_chrome_visible(False)
+                try:
+                    self._refresh_media_now_playing()
+                except Exception:
+                    pass
+                return
+            if p is not None:
+                p.setVisible(False)
+                self._media_panel_on = False
+            if chain == "scrcpy":
+                self.scrcpy_host.setVisible(True)
+                self.view.setVisible(False)
+                self._set_chrome_visible(False)
+            else:
+                self.scrcpy_host.setVisible(False)
+                self.view.setVisible(True)
+                self._set_chrome_visible(False)
+        except Exception:
+            pass
     def _apply_media_panel(self, on):
         """仅音频时切到媒体控制面板，并**占满整个投屏窗口**（用户 2026-10-25 要求）。"""
         p = getattr(self, "media_panel", None)
         if p is None:
+            _log("[媒体面板] 未创建，无法切换（on=%s）" % on)
             return
         if on == getattr(self, "_media_panel_on", None):
             return
+        _log("[媒体面板] 切换 on=%s（mode=%s）" % (on, getattr(self, "_mirror_mode", "?")))
         self._media_panel_on = on
         try:
             p.setVisible(bool(on))
@@ -2466,7 +2497,9 @@ class LiveWindow(QWidget):
                     except Exception:
                         pass
             else:
-                self._set_chrome_visible(True)
+                # 从仅音频切回来：把画面区**恢复显示**（否则 view 还藏着，一片黑）
+                self._show_chain_content(
+                    "scrcpy" if getattr(self, "_scrcpy_proc", None) is not None else "view")
         except Exception:
             pass
         if on:
@@ -2493,6 +2526,14 @@ class LiveWindow(QWidget):
             self.ctrl_ready = bool((d.get("live") or {}).get("ctrl"))
             self.rec_state = bool(d.get("recording"))
             self._mirror_mode = str(d.get("mirror_mode", "0"))
+            _nowdiag = time.monotonic()
+            if _nowdiag - getattr(self, "_diag_ts", 0.0) > 10.0:
+                self._diag_ts = _nowdiag
+                _log("[诊断] mode=%s capture_video=%s panel=%s scrcpy=%s view可见=%s"
+                     % (self._mirror_mode, d.get("capture_video"),
+                        "有" if getattr(self, "media_panel", None) else "无",
+                        "跑" if getattr(self, "_scrcpy_proc", None) else "停",
+                        self.view.isVisible()))
             # 仅音频(mode=1) → 显示媒体控制面板，隐藏两块画面区
             try:
                 self._apply_media_panel(self._mirror_mode == "1")
