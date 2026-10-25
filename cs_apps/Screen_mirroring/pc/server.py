@@ -1553,11 +1553,23 @@ def _purge_pcm_artifacts(force=False):
         return 0
     _last_pcm_purge = now
     removed = 0
+    # ★ Lead 审核（2026-10-26 发现并修）：裸 PCM 现在写到 `_audio_tmp_dir()`
+    #   （= %TEMP%\PhoneHub_audio），而这里原来**只扫 OUTPUT_DIR** →
+    #   搬到临时目录后的孤儿 .pcm 永远不会被清（实测
+    #   `%TEMP%\PhoneHub_audio\audio_20261025_214339.pcm` 0 字节，活过 4 次重启）。
+    #   现在两个目录都扫（同一路径只扫一次）。
     try:
-        if os.path.isdir(OUTPUT_DIR):
-            for fn in os.listdir(OUTPUT_DIR):
+        _dirs = []
+        for _d in (OUTPUT_DIR, _audio_tmp_dir()):
+            try:
+                if _d and os.path.isdir(_d) and _d not in _dirs:
+                    _dirs.append(_d)
+            except Exception:
+                pass
+        for _d in _dirs:
+            for fn in os.listdir(_d):
                 if fn.lower().endswith(".pcm"):
-                    full = os.path.join(OUTPUT_DIR, fn)
+                    full = os.path.join(_d, fn)
                     try:
                         os.remove(full)
                         removed += 1
