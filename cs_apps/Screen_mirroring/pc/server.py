@@ -682,8 +682,21 @@ def _note_video_frame_arrival():
 
     调用点只有 `/upload`：只在 `_discard_video()` 为真（即当前判为 scrcpy 链路）
     时才有意义，用来纠正"手机其实正在传画面"这种情况。
+
+    ★ Round2 #1（2026-10-26）：**仅音频模式（mirror_mode=1）不参与自愈**。
+      只有音频在被发送时本来就不该有画面；如果这时手机错误地继续发画面，
+      我们**不能**因为"收到帧"就把链路判成原始投屏（那会让 live_window 收起 scrcpy、
+      状态显示错，把 #1 的真因掩盖掉）。这种情况下按 204 丢弃并计入
+      `rx.video_dropped_*`，让 `/status` 留下"手机还在发画面"的铁证。
+      真正切回音视频时手机会重新上报 `/mode?video=1`，链路自然恢复。
     """
     global _capture_video
+    if str(globals().get("_mirror_mode", "0")) == "1":
+        # 仅音频：清掉自愈计数（避免残留到下一次音视频会话），且一律不翻链路
+        with _chain_probe_lock:
+            _chain_probe["n"] = 0
+            _chain_probe["t0"] = 0.0
+        return False
     now = time.monotonic()
     with _chain_probe_lock:
         if _chain_probe["n"] == 0 or now - _chain_probe["t0"] > CHAIN_SELFHEAL_WINDOW:
@@ -861,6 +874,116 @@ def _set_live_placeholder(text="仅音频模式 · 无画面"):
         with _live_lock:
             if _live_w <= 0 or _live_h <= 0:
                 _live_w, _live_h = 720, 1280
+
+
+# ══════════════════════════════════════════════════════════════════
+# 【Round2 #1 · 2026-10-26】按流分类的**接收**速率（给"仅音频时手机还在发画面"取证）
+# ──────────────────────────────────────────────────────────────────
+# 用户怀疑：切到「仅音频」后手机仍在采集/上传画面，导致上传网速过大。
+# 之前 PC 端没有任何"到底收了多少画面字节"的量化指标 —— 只能靠猜。
+#
+# 这里在 `/upload` 与 `/audio` 的**最入口**记账（**在 204 丢弃判断之前**！）：
+# 被丢弃的帧也要算进去，否则"手机确实在发、只是被我们丢了"这种情况永远看不到证据。
+#
+# 接口（只加新字段，不动任何既有字段）：
+#   /status.rx = {
+#     "window_s": 统计窗口秒数,
+#     "video_bytes_per_s": 窗口内画面字节/秒,
+#     "audio_bytes_per_s": 窗口内音频字节/秒,
+#     "video_frames": 窗口内画面批次数,        # H.264 一批 = 一次 POST（含多帧 NAL）
+#     "video_frames_total": 进程累计画面请求数,
+#     "video_bytes_total": 进程累计画面字节,
+#     "audio_bytes_total": 进程累计音频字节,
+#     "video_codec": "h264"|"tiles"|"jpeg"|"none"（窗口内最后一帧的类型）,
+#     "video_dropped_bytes_per_s": 其中被 204 丢掉的部分,
+#     "last_video_age": 距最后一帧画面多少秒（没有帧则 null）,
+#   }
+# 判据（#1）：**仅音频时 video_bytes_per_s 必须是 0**；不为 0 就是 bug 的铁证。
+RX_WINDOW_S = 2.0
+_rx_lock = threading.Lock()
+_rx_video = deque()          # (ts, nbytes, kind)
+_rx_audio = deque()          # (ts, nbytes)
+_rx_dropped = deque()        # (ts, nbytes)  画面帧但被 204 丢弃的那部分
+_rx_tot = {
+    "video_frames": 0, "video_bytes": 0,
+    "audio_chunks": 0, "audio_bytes": 0,
+    "dropped_frames": 0, "dropped_bytes": 0,
+    "last_kind": "none", "last_video_ts": 0.0, "first_video_ts": 0.0,
+}
+
+
+def _rx_note_video(nbytes, kind):
+    """记一次 `/upload`（画面批次）。**必须在收不收的判断之前调用**。"""
+    global _rx_tot
+    now = time.monotonic()
+    n = int(nbytes or 0)
+    with _rx_lock:
+        _rx_video.append((now, n, kind))
+        _rx_tot["video_frames"] += 1
+        _rx_tot["video_bytes"] += n
+        _rx_tot["last_kind"] = kind
+        _rx_tot["last_video_ts"] = now
+        if not _rx_tot["first_video_ts"]:
+            _rx_tot["first_video_ts"] = now
+
+
+def _rx_note_video_dropped(nbytes):
+    """这一帧画面被 204 丢掉了（scrcpy 链路）→ 单独记一笔。"""
+    global _rx_tot
+    now = time.monotonic()
+    n = int(nbytes or 0)
+    with _rx_lock:
+        _rx_dropped.append((now, n))
+        _rx_tot["dropped_frames"] += 1
+        _rx_tot["dropped_bytes"] += n
+
+
+def _rx_note_audio(nbytes):
+    """记一块 `/audio` PCM。"""
+    global _rx_tot
+    now = time.monotonic()
+    n = int(nbytes or 0)
+    with _rx_lock:
+        _rx_audio.append((now, n))
+        _rx_tot["audio_chunks"] += 1
+        _rx_tot["audio_bytes"] += n
+
+
+def _rx_snapshot():
+    """最近 `RX_WINDOW_S` 秒的接收速率（只读；不写任何业务状态）。"""
+    now = time.monotonic()
+    horizon = now - RX_WINDOW_S
+    try:
+        with _rx_lock:
+            for dq in (_rx_video, _rx_audio, _rx_dropped):
+                while dq and dq[0][0] < horizon:
+                    dq.popleft()
+            v_bytes = sum(e[1] for e in _rx_video)
+            v_frames = len(_rx_video)
+            v_kind = _rx_video[-1][2] if _rx_video else "none"
+            a_bytes = sum(e[1] for e in _rx_audio)
+            a_chunks = len(_rx_audio)
+            d_bytes = sum(e[1] for e in _rx_dropped)
+            d_frames = len(_rx_dropped)
+            tot = dict(_rx_tot)
+        last_ts = tot.get("last_video_ts") or 0.0
+        return {
+            "window_s": RX_WINDOW_S,
+            "video_bytes_per_s": round(v_bytes / RX_WINDOW_S, 1),
+            "audio_bytes_per_s": round(a_bytes / RX_WINDOW_S, 1),
+            "video_frames": v_frames,
+            "video_frames_total": tot["video_frames"],
+            "video_bytes_total": tot["video_bytes"],
+            "audio_chunks": a_chunks,
+            "audio_bytes_total": tot["audio_bytes"],
+            "video_codec": v_kind,
+            "video_dropped_bytes_per_s": round(d_bytes / RX_WINDOW_S, 1),
+            "video_dropped_frames": d_frames,
+            "video_dropped_frames_total": tot["dropped_frames"],
+            "last_video_age": (round(now - last_ts, 2) if last_ts else None),
+        }
+    except Exception as e:
+        return {"error": str(e)}
 
 
 def _update_live(jpeg_bytes, size):
@@ -1814,6 +1937,9 @@ def api_audio_chunk():
     data = request.get_data()
     if not data:
         return jsonify({"error": "empty"}), 400
+    # ★ Round2 #1（2026-10-26）：音频侧接收速率也要记 —— 和 `rx.video_bytes_per_s`
+    #   并排看才能判断"仅音频时是不是只剩音频在跑"。
+    _rx_note_audio(len(data))
     # 音频流到达也算会话开始（仅音频模式唯一的心跳）
     _note_client(request.remote_addr)
     with _audio_lock:
@@ -2722,6 +2848,17 @@ def upload_frame():
     global _ts_origin_phone, _ts_origin_pc, _last_enqueued_ts, _queue_dropped
     global _size_change_count, _ctrl_ready
 
+    # ★ Round2 #1（2026-10-26）：**先记账，再决定收不收**。
+    #   用户怀疑「切到仅音频时手机还在发画面」。这种情况下帧会被下面那句 204 丢掉，
+    #   若只在"收下的帧"上计数就永远拿不到证据。所以这里在**丢弃判断之前**就把
+    #   `/upload` 的字节数按流类型记进 rx 统计（被丢的那部分另记 `video_dropped_*`），
+    #   `/status.rx` 才能回答"此刻手机到底还在不在传画面、传了多少"。
+    data = request.get_data()
+    _rx_kind = ("h264" if request.headers.get("X-H264") == "1"
+                else "tiles" if request.headers.get("X-Tiles") else "jpeg")
+    if data:
+        _rx_note_video(len(data), _rx_kind)
+
     # ⛔ 2026-10-23：scrcpy 链路下画面由 PC 端 scrcpy 提供，手机不传帧；
     #   这一层是给"手机还在传帧"的情况兜底的 —— 别让服务端白跑 ffmpeg 解码。
     #
@@ -2736,6 +2873,8 @@ def upload_frame():
     if _discard_video():
         if not _note_video_frame_arrival():
             _note_client(request.remote_addr)
+            if data:
+                _rx_note_video_dropped(len(data))     # ★ #1：被丢的也要留证据
             return ("", 204)
     else:
         _chain_probe_reset()
@@ -2745,7 +2884,6 @@ def upload_frame():
     ip = request.remote_addr
     t_recv = time.monotonic()
 
-    data = request.get_data()
     if not data:
         return jsonify({"error": "empty"}), 400
 
@@ -2920,7 +3058,7 @@ def upload_frame():
     return jsonify(d)
 
 
-def _pipeline_info():
+def _pipeline_info(rx=None):
     """画质链路自检（#4）：把每一级的**尺寸/参数**摊开，一眼看出是哪一级劣化。
 
     为什么放进 `/status`：用户报「最高画质依旧糊」时，光看现象分不清是
@@ -2939,6 +3077,9 @@ def _pipeline_info():
             running = _h264_proc is not None
             cmd = list(_h264_cmd)
         fps = _effective_input_fps()
+        # ★ Round2 #1：`rx` 由 api_status 统一算一次再传进来（省一次快照，两处数字一致）
+        if rx is None:
+            rx = _rx_snapshot()
         return {
             # 上游：手机编码器实际输出尺寸（4 对齐）＋ ffmpeg 解码是否在跑
             "source": "h264" if running else ("tiles" if tiles else "jpeg"),
@@ -2958,6 +3099,11 @@ def _pipeline_info():
             # 录制：这一段在录哪一路 + 被覆盖掉的待解码帧数（诊断用）
             "record_mode": _rec_mode,
             "rec_h264_dropped": _rec_h264_dropped,
+            # ★ Round2 #1：**此刻实际在收哪一路**（按收到的帧类型判断，不看开关状态）
+            #   仅音频时应该是 "none" / 0.0；不为 0 就是"手机还在发画面"的铁证。
+            "rx_path": (rx.get("video_codec") or "none"),
+            "rx_video_bytes_per_s": rx.get("video_bytes_per_s", 0.0),
+            "rx_audio_bytes_per_s": rx.get("audio_bytes_per_s", 0.0),
         }
     except Exception as e:
         return {"error": str(e)}
@@ -2988,7 +3134,9 @@ def api_status():
 
     # ⚠️ 顺序：先在**不持 _lock** 的时候算 pipeline（它自己会拿 _live_lock/_h264_lock），
     #    再进 _lock 组装响应 —— 避免持 _lock 时去抢另外两把锁（锁序颠倒的风险）。
-    pipe = _pipeline_info()
+    # ★ Round2 #1：rx 快照也只在这里算一次，pipeline 复用它（同一个数字口径）。
+    rx = _rx_snapshot()
+    pipe = _pipeline_info(rx=rx)
 
     with _lock:
         return jsonify({
@@ -3017,6 +3165,10 @@ def api_status():
             "queue_popped": _popped_count,
             "live": live,
             "pipeline": pipe,          # ★ #4：画质链路逐级自检（尺寸/帧率/解码参数）
+            # ★ Round2 #1（2026-10-26）：按流分类的**接收速率**。
+            #   判据：仅音频时 video_bytes_per_s 必须是 0；不为 0 = 手机还在发画面。
+            #   含被 204 丢掉的部分（video_dropped_*），否则"发了但被丢"看不见。
+            "rx": rx,
             "last_files": _recorded_files[:5],
             "audio": {
                 "recording": _audio_active,

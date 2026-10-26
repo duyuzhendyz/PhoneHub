@@ -1890,6 +1890,17 @@ object ConnectionManager {
         }
     }
 
+    /**
+     * 「去授予通知使用权」的节流（Round2 #3 配合，2026-10-26）。
+     *
+     * 用户报「点刷新闪一堆不知名窗口」：PC 侧已做 3 秒冷却 + 按钮禁用，
+     * 手机端这里再兜一道 2 秒节流 —— 同一条指令被连点/重试时只 `startActivity` 一次。
+     * 本分支**没有任何 onResume 自动重放**逻辑，只在收到指令时跳一次。
+     */
+    private const val NOTIF_PERMISSION_COOLDOWN_MS = 2000L
+    @Volatile
+    private var lastNotifPermissionAt = 0L
+
     /** 只弹一次输入法提示（8 秒冷却），避免电脑连续打字时手机被 Toast 刷屏。 */
     @Volatile
     private var lastImeHintAt = 0L
@@ -1951,20 +1962,24 @@ object ConnectionManager {
         }
         when (PhoneHubIME.ensureDefault(ctx)) {
             PhoneHubIME.Companion.EnsureResult.ALREADY -> {
-                // 已经是默认输入法但当前没有绑定输入框（用户没点输入框/键盘被收起）
-                legacyKeyFallback(key, data)
-                reportCmdResult("key", false, "已默认 PhoneHub 输入法，但当前没有焦点输入框（先在手机上点一下输入框）", reqId)
+                // ★ Round2 #5（2026-10-26）：已经是默认输入法但**当前没绑定输入框**时，
+                //   以前第一拍就判失败。但用户实测"等 0.4s 再发一次就成功" →
+                //   说明只是 InputConnection 重绑慢，不是真的不可用。
+                //   现在：① 先请求系统重新绑定（requestShowSelf 会触发 onStartInput）
+                //        ② 再走指数退避重试（150/300/600ms，总预算 ~1.05s）
+                //        ③ 全部失败才回落无障碍 + 报错，并在 msg 里写清尝试次数与耗时。
+                PhoneHubIME.tryRequestRebind()
+                retryCommitViaImeAsync(
+                    key, data, reqId, reason = "ime_default_not_bound",
+                    firstDelayMs = 150L, maxRetries = 3
+                )
             }
             PhoneHubIME.Companion.EnsureResult.SWITCHED -> {
-                scope.launch {
-                    delay(150)   // 等系统把 InputConnection 重绑到新输入法
-                    if (tryCommitViaIme(key)) {
-                        reportCmdResult("key", true, "ime_switched", reqId)
-                    } else {
-                        legacyKeyFallback(key, data)
-                        reportCmdResult("key", false, "已切到 PhoneHub 输入法，但仍未绑定输入框（先在手机上点一下输入框）", reqId)
-                    }
-                }
+                // 刚切过去：系统要重新绑定 IME，通常 150ms 起步、抖动时更久 → 同样走退避重试
+                retryCommitViaImeAsync(
+                    key, data, reqId, reason = "ime_switched",
+                    firstDelayMs = 150L, maxRetries = 3
+                )
             }
             PhoneHubIME.Companion.EnsureResult.NO_PERMISSION -> {
                 hintImeOnce(ctx, "电脑键盘需要「PhoneHub 输入法」：请在弹出的列表里选它")
@@ -1984,6 +1999,57 @@ object ConnectionManager {
                 legacyKeyFallback(key, data)
                 reportCmdResult("key", false, "switch_failed：写默认输入法失败（个别 ROM 加固），已弹提示", reqId)
             }
+        }
+    }
+
+    /**
+     * ★ Round2 #5（2026-10-26）：**指数退避**重试 `commitText`。
+     *
+     * 为什么需要：切输入法后 `InputConnection` 重绑不是瞬时的（用户实测 0.4s 后重发就成功）：
+     *   · 第 1 次等 150ms（覆盖常见机型）
+     *   · 第 2 次再等 300ms（累计 450ms，覆盖用户实测的 0.4s）
+     *   · 第 3 次再等 600ms（累计 1050ms，覆盖慢机/冷启动）
+     * 总预算 ≈1.05s，仍在电脑端 3 秒"无响应"阈值内。全部失败才回落无障碍 + 报错。
+     *
+     * @param reason 进回执，便于区分"刚切过去"与"已是默认但没绑定"两种成因。
+     */
+    private fun retryCommitViaImeAsync(
+        key: String,
+        data: JsonObject,
+        reqId: Int,
+        reason: String,
+        firstDelayMs: Long,
+        maxRetries: Int
+    ) {
+        scope.launch {
+            var waitedMs = 0L
+            var delayMs = firstDelayMs
+            var attempt = 0
+            while (attempt < maxRetries) {
+                delay(delayMs)
+                waitedMs += delayMs
+                attempt++
+                // 每一拍都顺手再请求一次重绑（幂等；某些 ROM 第一次 requestShowSelf 会被丢弃）
+                if (attempt > 1) PhoneHubIME.tryRequestRebind()
+                if (tryCommitViaIme(key)) {
+                    Log.i("PhoneHubInput", "commit 成功: reason=$reason 第${attempt}次重试 累计${waitedMs}ms")
+                    reportCmdResult(
+                        "key", true,
+                        "$reason：第${attempt}次重试成功（累计 ${waitedMs}ms）",
+                        reqId
+                    )
+                    return@launch
+                }
+                delayMs *= 2   // 150 → 300 → 600
+            }
+            legacyKeyFallback(key, data)
+            Log.w("PhoneHubInput", "commit 失败: reason=$reason 尝试${attempt}次 累计${waitedMs}ms")
+            reportCmdResult(
+                "key", false,
+                "$reason：已重试 ${attempt} 次 / 共 ${waitedMs}ms 仍未绑定输入框" +
+                    "（先在手机上点一下输入框，或确认「PhoneHub 输入法」是当前输入法）",
+                reqId
+            )
         }
     }
 
@@ -2064,8 +2130,26 @@ object ConnectionManager {
             }
             "request_notif_permission" -> {
                 // 电脑端「去授予」明确要求 → 跳转系统授权页（用户要求：直接跳过去）
-                context?.let { openNotificationSettings(it) }
-                reportCmdResult("request_notif_permission", context != null, "已跳转手机的通知使用权设置页")
+                // ★ Round2 #3 配合（2026-10-26，bg-panel 反馈"闪一堆不知名窗口"）：
+                //   PC 侧已做 3 秒冷却，手机端这里再加一道**2 秒节流**做双保险 ——
+                //   同一条指令被连点/重试时只 startActivity 一次，避免反复弹系统设置页。
+                //   （本分支没有任何"onResume 自动重放"逻辑：只在收到指令时跳一次。）
+                val now = System.currentTimeMillis()
+                val ctx = context
+                if (ctx == null) {
+                    reportCmdResult("request_notif_permission", false, "context 为空")
+                } else if (now - lastNotifPermissionAt < NOTIF_PERMISSION_COOLDOWN_MS) {
+                    val age = now - lastNotifPermissionAt
+                    LogUtil.connI("request_notif_permission 已节流（${age}ms 内刚跳过），不重复弹设置页")
+                    reportCmdResult(
+                        "request_notif_permission", true,
+                        "已跳过：${age}ms 前刚跳转过通知设置页（2 秒内不重复弹，避免「闪窗口」）"
+                    )
+                } else {
+                    lastNotifPermissionAt = now
+                    openNotificationSettings(ctx)
+                    reportCmdResult("request_notif_permission", true, "已跳转手机的通知使用权设置页")
+                }
             }
             "open_notifications_panel" -> runAccessibilityCmd("open_notifications_panel") {
                 it.openNotifications()
@@ -2076,36 +2160,50 @@ object ConnectionManager {
             "lock" -> runAccessibilityCmd("lock") { it.performGlobalLock() }
             "wake" -> runAccessibilityCmd("wake") { it.performWake() }
             "ime_switch" -> {
-                // 2026-10-25 语义定案（Lead）：**幂等的一次调用 —— 切到 PhoneHub 输入法**
-                //   · 已经是默认 → 立刻回 ok:true, already:true（不动 UI、不打断用户）
-                //   · 不是 → 用 WRITE_SECURE_SETTINGS 直接写 default_input_method（并补 enabled 列表）
-                //   · 没权限 → 弹系统选择器 + 回 ok:false, reason=no_permission
-                // 不再做"切走"（切回别的输入法由电脑端 adb 全自动那条路负责）。
+                // ★ Round2 #4（2026-10-26）：语义从「幂等切到 PhoneHubIME」改成**两态切换**。
+                //   当前是 PhoneHubIME → 切回「切过来之前」的输入法（prefs 里记着）；
+                //   当前不是           → 记住当前默认，再切到 PhoneHubIME。
+                //   回执带 `to="phonehub"|"prev"` 和 `prev="<id>"`，电脑端据此把按钮文字改成
+                //   「切换回原有输入法」/「切换到 PhoneHub 输入法」。
+                //   失败仍不崩：no_permission / no_prev_ime / switch_failed 都给结构化原因 + 弹选择器。
                 val ctx = context
                 if (ctx == null) {
                     reportCmdResult("ime_switch", false, "context 为空")
                 } else {
-                    when (PhoneHubIME.ensureDefault(ctx)) {
-                        PhoneHubIME.Companion.EnsureResult.ALREADY ->
-                            reportCmdResult("ime_switch", true, "already:true")
-                        PhoneHubIME.Companion.EnsureResult.SWITCHED ->
-                            reportCmdResult("ime_switch", true, "已切到 PhoneHub 输入法")
-                        PhoneHubIME.Companion.EnsureResult.NO_PERMISSION -> {
+                    val r = PhoneHubIME.toggleDefault(ctx)
+                    val prevPart = r.prev?.let { ";prev=$it" } ?: ""
+                    when (r.error) {
+                        null -> reportCmdResult(
+                            "ime_switch", true,
+                            "to=${r.to}$prevPart" +
+                                if (r.to == "prev") "（已切回原有输入法）" else "（已切到 PhoneHub 输入法）"
+                        )
+                        "no_prev_ime" -> {
+                            // 没有历史记录：不弹选择器（用户点一下"切换输入法"按钮再点一次即可），
+                            // 但要给一句人话，否则 PC 只能显示一个错误码。
+                            reportCmdResult(
+                                "ime_switch", false,
+                                "no_prev_ime：没有记录到切换前的输入法。请先在手机设置里选一次别的输入法，" +
+                                    "再点一次本按钮（之后就能来回切了）$prevPart"
+                            )
+                        }
+                        "no_permission" -> {
                             hintImeOnce(ctx, "请在列表里选择「PhoneHub 输入法」")
                             PhoneHubIME.showPicker(ctx)
-                            // R6：showInputMethodPicker 可能"返回 true 但没弹" → 文案给手动兜底路径
                             reportCmdResult(
                                 "ime_switch", false,
                                 "no_permission：未授予 WRITE_SECURE_SETTINGS，已请求弹出选择器；" +
-                                    "若没看到请到 设置 → 系统和更新 → 语言和输入法 里把「PhoneHub 输入法」设为默认"
+                                    "若没看到请到 设置 → 系统和更新 → 语言和输入法 里手动设置" +
+                                    "（to=${r.to}$prevPart）"
                             )
                         }
-                        PhoneHubIME.Companion.EnsureResult.FAILED -> {
+                        else -> {
                             PhoneHubIME.showPicker(ctx)
                             reportCmdResult(
                                 "ime_switch", false,
-                                "switch_failed：写默认输入法失败（个别 ROM 加固），已请求弹出选择器；" +
-                                    "若没看到请到 设置 → 系统和更新 → 语言和输入法 里手动选择"
+                                "${r.error}：写默认输入法失败（个别 ROM 加固），已请求弹出选择器；" +
+                                    "若没看到请到 设置 → 系统和更新 → 语言和输入法 里手动选择" +
+                                    "（to=${r.to}$prevPart）"
                             )
                         }
                     }

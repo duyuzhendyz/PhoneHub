@@ -1021,7 +1021,8 @@ def _pil_to_pixmap(img):
     return QPixmap.fromImage(qimg.copy())
 
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QRect   # noqa: E402
+from PyQt5.QtCore import (Qt, QTimer, pyqtSignal, QRect,       # noqa: E402
+                          QAbstractNativeEventFilter)
 from PyQt5.QtGui import QFont, QFontMetrics, QGuiApplication            # noqa: E402
 from PyQt5.QtWidgets import (QApplication, QFrame, QHBoxLayout,  # noqa: E402
                              QLabel, QPushButton, QSizePolicy,
@@ -1233,6 +1234,53 @@ class _FitLabel(QLabel):
             self.refit()
         except Exception:
             pass
+
+
+# ── #7（2026-10-26）：全局热键 —— 焦点无关的输入入口 ─────────────────────────
+#  用户原话：「焦点在投屏窗口里无法切换输入法，不管是点击切换还是快捷键切换都无效」。
+#  结构原因：scrcpy 用 `--keyboard=disabled` 起，键盘转发靠**本窗口**的 keyPressEvent；
+#  scrcpy 窗口拿到焦点时本窗口一个按键都收不到 → QShortcut/QAction 那套**永远是死的**。
+#  唯一可行解是 Win32 全局热键 `RegisterHotKey` + `WM_HOTKEY`（系统级、与焦点无关）。
+WM_HOTKEY = 0x0312
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_NOREPEAT = 0x4000
+#: (热键 id, 修饰键, 虚拟键码, 说明)。全部 Ctrl+Alt+? —— 避开常见软件冲突；
+#: 带 MOD_NOREPEAT 防止按住不放时疯狂重复触发。
+HOTKEYS = (
+    (1, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x54, "Ctrl+Alt+T 输入文字到手机"),
+    (2, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x49, "Ctrl+Alt+I 切换 PhoneHub 输入法"),
+    (3, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x4D, "Ctrl+Alt+M 置顶开关"),
+)
+
+
+class _HotKeyFilter(QAbstractNativeEventFilter):
+    """把 `WM_HOTKEY` 转给 LiveWindow。
+
+    ⚠️ 为什么必须是原生事件过滤器，不能 QShortcut：
+    `RegisterHotKey` 的消息由 Windows 直接投递到**注册时指定的窗口**；
+    Qt 的快捷键系统（QShortcut/QAction）只处理 `QKeyEvent`，根本看不到这条消息。
+    """
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+
+    def nativeEventFilter(self, evtype, message):
+        try:
+            if evtype in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                import ctypes
+                from ctypes import wintypes
+                msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+                if int(msg.message) == WM_HOTKEY:
+                    handled = self.win._on_hotkey(int(msg.wParam))
+                    # ⚠️ PyQt5 要求返回 **(bool, int) 元组**（第二个是 long* result），
+                    #    只返回 True/False 会抛 "invalid result from ...nativeEventFilter()"。
+                    # 只有真的处理了才吞掉消息（未知 id 放行，别抢别人的热键）。
+                    return (bool(handled), 0)
+        except Exception:
+            pass
+        return (False, 0)
 
 
 class MirrorView(QLabel):
@@ -1823,6 +1871,14 @@ class LiveWindow(QWidget):
         res = getattr(self, "_phone_res", None)
         if res:
             parts.append("手机 %s" % res)
+        # #6 Round2：把**推算出来的视频尺寸**也显示出来 —— 用户/我们都能一眼核对
+        # "scrcpy 实际画面"和"我们以为的比例"是否一致（不一致就是几何 bug 的直接证据）。
+        vwh = self._video_wh()
+        if vwh:
+            if self._video_is_landscape():
+                parts.append("视频 %dx%d" % (vwh[1], vwh[0]))
+            else:
+                parts.append("视频 %dx%d" % (vwh[0], vwh[1]))
         parts.append("投屏中")
         parts.append("键盘:%s" % ("开" if getattr(self, "_kb_enabled", False) else "关"))
         return " · ".join(parts)
@@ -1975,21 +2031,111 @@ class LiveWindow(QWidget):
         self._scrcpy_hwnd = found or None
         return found or None
 
-    def _scrcpy_ratio(self, hwnd=None):
-        """scrcpy 视频宽高比（#6）：优先用接管时记下的**自然矩形**比例。"""
-        nat = getattr(self, "_scrcpy_nat_wh", None)
+    #: ╔══════════════════════════════════════════════════════════════════════════╗
+    #: ║ **一键回退开关**（Round2，Lead 拍板 (c)）                                  ║
+    #: ║                                                                          ║
+    #: ║ 当前值 6：画布与 scrcpy 窗口四边空隙 >6px 就认为"画布比例 ≠ 视频比例"，    ║
+    #: ║   下一拍把**窗口本身**按视频比例重排一次 → 画面四边零空隙                  ║
+    #: ║   （竖屏手机窗口会变成 ≈275×660 的窄高窗，这是消除"缺一截"的必然代价）。   ║
+    #: ║                                                                          ║
+    #: ║ **若用户反馈"窗口怎么变窄了/我不想要窗口自己变"** → 把它改成一个很大值     ║
+    #: ║   （例如 `10 ** 9`）即可**一键回退**：永不重排窗口，窗口尺寸完全由用户决定， ║
+    #: ║   画面在画布内居中、留**对称**黑边。其余逻辑（确定性比例 / 回读校验 /       ║
+    #: ║   转屏重摆 / 用户拖过就不抢）全部照旧，无需改任何其它代码。                 ║
+    #: ╚══════════════════════════════════════════════════════════════════════════╝
+    CANVAS_REFIT_GAP_PX = 6
+    #: 视频编码尺寸的短边对齐粒度（scrcpy 服务端会把宽高对齐到 8 再交给编码器）
+    VIDEO_WH_ALIGN = 8
+    #: scrcpy 窗口**稳定**这么久之后，才把它记成"可信的自然比例"（兜底用）
+    NAT_TRUST_SECS = 1.2
+
+    def _video_wh(self):
+        """视频**编码后的实际宽高**（竖屏口径 `(短, 长)`）—— 确定来源，不猜。
+
+        来源：手机物理分辨率（`_probe_phone_res()` 调的 `adb shell wm size`）× 清晰度档位 `-m`：
+          · 长边 = min(手机长边, -m)   ← scrcpy 的 `-m` 限制的是**较长边**
+          · 短边 = round(短边 × 长边/手机长边)，再**按 8 对齐**
+        这个公式在 2026-10-25 真机实测上逐值吻合：
+            -m 720 → 336x720      -m 1080 → 496x1080      -m 1440 → 664x1440
+        拿不到手机分辨率 → 返回 None（上层会**不按比例摆**，先 1:1 贴画布）。
+        """
+        res = getattr(self, "_phone_res", None)
+        if not res:
+            return None
         try:
-            if nat and nat[0] >= 40 and nat[1] >= 40:
-                return float(nat[0]) / float(nat[1])
+            txt = str(res).lower().replace("*", "x").replace(" ", "")
+            pw, ph = [int(v) for v in txt.split("x")]
         except Exception:
-            pass
-        rc = self._win_rect(hwnd) if hwnd else None
+            return None
+        if pw < 100 or ph < 100:
+            return None
+        try:
+            limit = int(self.scrcpy_clarity()[2])
+        except Exception:
+            limit = 1080
+        long_side, short_side = max(pw, ph), min(pw, ph)
+        v_long = int(min(long_side, limit)) if limit > 0 else int(long_side)
+        align = self.VIDEO_WH_ALIGN
+        v_short = int(round(short_side * v_long / float(long_side)))
+        v_short = max(align, int(round(v_short / float(align))) * align)
+        if v_short > v_long:              # 极端档位保护
+            v_short = v_long
+        return (int(v_short), int(v_long))
+
+    def _video_is_landscape(self, rc_ref=None):
+        """手机当前是横屏吗？只看**参考矩形的形状**（scrcpy 窗口/画布）判方向。
+
+        ⚠️ 只用它判"横/竖"，绝不用它当精确比例 —— 精确比例永远来自 `_video_wh()`，
+        否则我们摆错过一次就会把错的比例当成真理（正是 Round2 的坑）。
+        """
+        rc = rc_ref
+        if rc is None:
+            hwnd = getattr(self, "_scrcpy_hwnd", None)
+            try:
+                rc = self._win_rect(int(hwnd)) if hwnd else None
+            except Exception:
+                rc = None
         try:
             if rc and rc[2] >= 40 and rc[3] >= 40:
-                return float(rc[2]) / float(rc[3])
+                return (rc[2] / float(rc[3])) > 1.0
         except Exception:
             pass
+        return False
+
+    def _scrcpy_ratio(self, hwnd=None, rc_ref=None):
+        """scrcpy 视频宽高比（#6 Round2）：**确定性来源优先**，拿不到就返回 None。
+
+        顺序：
+          ① `_video_wh()` —— 手机分辨率 + 档位 `-m` 算出来的编码尺寸（最可靠）；
+          ② `_scrcpy_nat_wh` —— **仅当**它被标记为可信（scrcpy 窗口稳定 ≥1.2s 才记）；
+          ③ 都没有 → **None**：`_fit_center_in_rect()` 会返回"贴满画布"，
+             宁可 1:1 铺满（scrcpy 自己 letterbox），也绝不按错比例摆出"右边/下边缺一截"。
+        """
+        wh = self._video_wh()
+        if wh:
+            v_short, v_long = wh
+            a = v_short / float(v_long)          # 竖屏
+            if self._video_is_landscape(rc_ref):
+                a = v_long / float(v_short)      # 横屏
+            return a
+        nat = getattr(self, "_scrcpy_nat_wh", None)
+        if getattr(self, "_scrcpy_nat_trusted", False):
+            try:
+                if nat and nat[0] >= 40 and nat[1] >= 40:
+                    return float(nat[0]) / float(nat[1])
+            except Exception:
+                pass
         return None
+
+    @staticmethod
+    def _rect_gaps(rc_outer, rc_inner):
+        """rc_inner 在 rc_outer 里四边各留多少（负数 = 超出）。返回 (左, 上, 右, 下)。"""
+        try:
+            ox, oy, ow, oh = [int(v) for v in rc_outer]
+            ix, iy, iw, ih = [int(v) for v in rc_inner]
+        except Exception:
+            return (0, 0, 0, 0)
+        return (ix - ox, iy - oy, (ox + ow) - (ix + iw), (oy + oh) - (iy + ih))
 
     @staticmethod
     def _fit_center_in_rect(rc_view, aspect):
@@ -2037,31 +2183,65 @@ class LiveWindow(QWidget):
             return (int(x), int(y), int(w), int(h))
 
     def _note_rotation(self, hwnd, rc_sw):
-        """手机横竖屏切换识别（#6）：scrcpy 自己 resize 后宽高比变了，返回 True。
+        """手机横竖屏切换识别（#6 Round2）：返回 True = 真转屏，需要重排画布 + 重摆。
 
-        以前这种变化被 `_decide_sync_src` 判成"scrcpy 驱动"→ 本窗口去迎合 scrcpy
-        的左上角坐标 → 竖屏画面就贴在画布左侧。现在：把它的新比例记成**自然比例**，
-        由本窗口按新比例重新居中摆放它。
+        ⚠️ Lead 裁决 ①：判据必须和 `_scrcpy_ratio()` **同口径**。
+        以前：prev 拿 `_scrcpy_nat_wh`（不过是"接管那一瞬"的采样，可能本身就是错的），
+        cur 拿 scrcpy 窗口矩形比例 —— 两者口径不同，于是：
+          · 我们按 `_video_wh()` 摆出的比例与 nat 差 >3% → 被误判成"手机转屏"（多余 re-center）；
+          · 真转屏但幅度小 → 可能漏判。
+        现在：
+          · prev = **上一次实际摆出去的比例** `_placed_ratio`（`_sync_scrcpy_to_shell()` 记的，
+            和 `_scrcpy_ratio()` 同一个来源）；没有可信基线 → **只记录、不判定**。
+          · cur = 当前 scrcpy 窗口矩形比例（只用于"形状变了"的粗判）。
+          · 认到真转屏 → 作废旧比例 + 清 `_user_resized`（允许本次按新方向 refit）+
+            **后台重探一次手机分辨率**（`wm size` 方向变了；旋转是低频事件，1 次 adb 可接受）。
         """
         if not rc_sw or rc_sw[2] < 40 or rc_sw[3] < 40:
             return False
         cur = float(rc_sw[2]) / float(rc_sw[3])
-        prev = getattr(self, "_scrcpy_nat_wh", None)
-        if not prev or prev[0] < 40 or prev[1] < 40:
+        prev = getattr(self, "_placed_ratio", None)
+        if not prev:
+            nat = getattr(self, "_scrcpy_nat_wh", None)
+            if getattr(self, "_scrcpy_nat_trusted", False) and nat and nat[0] >= 40 and nat[1] >= 40:
+                prev = float(nat[0]) / float(nat[1])
+        if not prev or prev <= 0:
+            # 没有可信基线 → 只记录，绝不拿"可能摆错的比例"当基线（Round2 那个坑）
             self._scrcpy_nat_wh = (int(rc_sw[2]), int(rc_sw[3]))
             return False
-        prev_ratio = float(prev[0]) / float(prev[1])
-        # 我们自己摆出来的矩形比例就是 prev_ratio（摆的时候按它算），
-        # 所以"当前比例与它差 >3%"基本只可能是 scrcpy 按新方向重算过窗口。
-        if abs(cur - prev_ratio) / max(prev_ratio, 1e-6) > 0.03:
-            self._scrcpy_nat_wh = (int(rc_sw[2]), int(rc_sw[3]))
-            try:
-                _log("[投屏B] 画面比例 %.3f → %.3f（手机横竖屏切换），重新居中摆放"
-                     % (prev_ratio, cur))
-            except Exception:
-                pass
-            return True
-        return False
+        if abs(cur - prev) / max(prev, 1e-6) <= 0.03:
+            return False
+        # ── 真转屏 ──
+        self._scrcpy_nat_wh = (int(rc_sw[2]), int(rc_sw[3]))
+        self._scrcpy_nat_trusted = False       # 方向变了 → 旧比例作废，等重探
+        self._placed_ratio = None
+        self._refit_done_ratio = None          # 方向变了 → 允许再排一次
+        self._refit_once_logged = False
+        self._user_resized = False             # 转屏属"允许 refit"的事件（Lead 裁决 ②）
+        self._want_canvas_refit = True
+        try:
+            _log("[投屏B] 比例 %.3f → %.3f（手机转屏）→ 重排画布 + 重摆 + 重探分辨率"
+                 % (prev, cur))
+        except Exception:
+            pass
+        try:
+            threading.Thread(target=self._reprobe_phone_res_async, daemon=True,
+                             name="phone-res-reprobe").start()
+        except Exception:
+            pass
+        return True
+
+    def _reprobe_phone_res_async(self):
+        """后台重探手机分辨率（转屏后 `wm size` 的方向会变）。绝不阻塞 UI。"""
+        try:
+            serial = getattr(self, "_scrcpy_serial", None)
+            if not serial:
+                serial = self._pick_serial()
+            if serial:
+                self._phone_res = None          # 先作废，避免继续用旧方向
+                self._probe_phone_res(serial)
+        except Exception:
+            pass
 
     def _probe_phone_res(self, serial):
         """后台线程：adb `wm size` 取手机分辨率（#5 顶部条只显示真信息）。"""
@@ -2427,7 +2607,22 @@ class LiveWindow(QWidget):
         self._sync_last_scrcpy = None
         self._last_sync_src = None
         # #6：自然宽高比 / HWND 缓存 / 旋转基准全部清零，等接管那一拍重新采样
+        # Round2（Lead 补充）：**每次起 scrcpy 都清**，并且"未可信"—— 防止间歇性重启后
+        # 拿着上一个进程的旧比例去摆窗口（那正是"右边少 20px / 下边少 200px"的来源之一）。
         self._scrcpy_nat_wh = None
+        self._scrcpy_nat_trusted = False
+        self._nat_stable_since = 0.0
+        self._want_canvas_refit = False
+        self._canvas_refit_ts = 0.0
+        self._scrcpy_sync_fail = 0
+        self._refit_logged = False
+        self._refit_skip_logged = False
+        self._placed_ratio = None            # 上一次实际摆出去的比例（转屏判据同口径）
+        self._refit_done_ratio = None         # 新一轮投屏：允许首次按视频比例排一次
+        self._refit_once_logged = False
+        self._user_resized = False
+        self._geo_prog_ts = 0.0
+        self._scrcpy_serial = serial         # 转屏后重探分辨率要用
         self._scrcpy_hwnd = None
         self._hwnd_ts = 0.0
         self._hwnd_lookup_ts = 0.0
@@ -2498,6 +2693,29 @@ class LiveWindow(QWidget):
           ③ 本窗口把画面区重新显示出来（scrcpy 模式是把它藏掉的）
         """
         if getattr(self, "_selfbuilt", False):
+            return
+        # ══ Round2 #1/#2 修复（2026-10-26）：仅音频绝不许"回退到自研投屏" ══
+        # 用户报"切到仅音频后手机还在上传画面、网速很大"。除了 scrcpy 没停干净以外，
+        # 本函数也是一条真会**反向要求手机开画面**的路径：`POST /fallback?on=1`
+        # （让服务端开始收帧）+ `mirror_video on=1` + `mirror_start`（让手机重新采集上传）。
+        # 而触发它的场景恰恰包括"scrcpy 刚起来就退/被我们收掉"——正是切仅音频那一下。
+        # 仅音频模式用户明确不要画面，所以这里直接不动作（面板照常显示）。
+        # ⚠️ 判据取"或"：`_mirror_mode` 由后台 `/status` 每 1s 采样，切模式的一瞬间
+        #   可能还停在旧值；`_media_panel_on` 是**模式切换路径自己**在显示面板时置的，
+        #   两者任一为真就按仅音频处理（多拦一次没有副作用：仅音频本来就不该回退）。
+        _audio_only = (str(getattr(self, "_mirror_mode", "0")) == "1"
+                       or bool(getattr(self, "_media_panel_on", False)))
+        if _audio_only:
+            # P2（scrcpy-bridge 审）：这条路径可能被"scrcpy 启动失败"之类的调用点反复触发，
+            # 仅音频下每次都写日志会刷屏 → 只记第一次（不置 `_selfbuilt`：
+            # 用户切回音视频后真需要回退时，这条路必须还能走）。
+            if not getattr(self, "_audio_only_fallback_logged", False):
+                self._audio_only_fallback_logged = True
+                try:
+                    _log("[投屏B] 仅音频模式：跳过自研视频回退（绝不请求手机开画面）：%s"
+                         % reason)
+                except Exception:
+                    pass
             return
         self._selfbuilt = True
         try:
@@ -2619,35 +2837,13 @@ class LiveWindow(QWidget):
     _kbd_mode = "sdk"
 
     def focus_keyboard(self):
-        """⌨ 键盘输入：弹输入框，把整段文字经手机端 PhoneHub 输入法 commitText 打进手机。
+        """⌨ 键盘输入（顶栏按钮）：弹输入框 → PhoneHub 输入法 commitText。
 
-        2026-10-25（#19 收口。用户原话：输入文字炸了，全部通过自研输入法实现，别管是不是 scrcpy 模式）：
-          · 老实现是「把焦点交回本窗口，靠 keyPressEvent 转发」——scrcpy 模式下焦点在 scrcpy
-            自己的窗口，本窗口收不到任何按键，于是"scrcpy 投屏时打不了字"；
-          · 而且 keyPressEvent 走 `_KB_KEYMAP`，只能发单键（英文/符号），中文根本发不出去；
-          · 现在统一成：输入框 → `/api/local_cmd {cmd:"key", extra:{"key":整段文本}}` →
-            手机 `handleKeyInputFromPc()` → `PhoneHubIME.commitText()`，
-            原始投屏 / scrcpy 两条链路都通，不依赖本窗口有没有焦点。
-          · 输入框带 `WindowStaysOnTopHint`：scrcpy 是我们的 owned window，会压在普通子窗口之上。
+        2026-10-26（#7）：真正保证"scrcpy 模式下也能打字/切输入法"的是**全局热键**
+        Ctrl+Alt+T / Ctrl+Alt+I（见 `_on_hotkey`）—— scrcpy 窗口有焦点时本窗口
+        收不到任何按键，也点不到本窗口的按钮。这个按钮保留给"焦点本来就在本窗口"的场合。
         """
-        try:
-            from PyQt5.QtWidgets import QInputDialog
-            dlg = QInputDialog(self, Qt.WindowStaysOnTopHint | Qt.Dialog)
-            dlg.setWindowTitle("输入文字到手机")
-            dlg.setLabelText("输入要打进手机的文字（整段发送，走 PhoneHub 输入法）：")
-            dlg.setInputMode(QInputDialog.TextInput)
-            dlg.resize(460, 160)
-            ok = dlg.exec_()
-            text = dlg.textValue() if ok else ""
-            if ok and text:
-                self._send_text_to_phone(text)
-            elif ok:
-                self.toast_msg.emit("没输入内容，未发送", 2.0)
-        except Exception as e:
-            try:
-                self.toast_msg.emit("输入框打开失败: %s" % e, 3.0)
-            except Exception:
-                pass
+        self._open_text_input()
 
     def _send_text_to_phone(self, text):
         """把整段文字交给桌面端主服务 → 手机 PhoneHub 输入法（后台线程，不卡 UI）。"""
@@ -3076,10 +3272,13 @@ class LiveWindow(QWidget):
         geo = self.geometry()
         fx = geo.x() - fg.x()
         fy = geo.y() - fg.y()
+        # Lead 裁决 ②：这条是"scrcpy 驱动壳"的程序性改尺寸，别被 resizeEvent 误判成
+        # "用户拖窗口"（否则用户正常拖 scrcpy 一次就永久失去自动重排能力）。
+        self._geo_prog_ts = time.monotonic()
         self.setGeometry(int(want_cx) - int(fx), int(want_cy) - int(fy),
                          max(int(want_cw), 1), max(int(want_ch), 1))
 
-    def _sync_scrcpy_to_shell(self, u, hwnd):
+    def _sync_scrcpy_to_shell(self, u, hwnd, _retried=False):
         """**本窗口驱动**：把 scrcpy 窗口按**画面宽高比居中**摆进本窗口画布区。
 
         #6（2026-10-25）：以前是直接把 scrcpy 设成 view 的矩形。但画布比（420x~660
@@ -3094,7 +3293,7 @@ class LiveWindow(QWidget):
         rc_view = (int(view_tl.x()), int(view_tl.y()),
                    int(self.view.width()), int(self.view.height()))
         if rc_view[2] < 40 or rc_view[3] < 40:   # 还没完成布局，别拿假尺寸去摆人家
-            return
+            return False
         # 画布本身可能超出屏幕可用区（窗口比屏幕高/宽）→ 先夹一次，再在夹后的矩形里居中
         cx, cy, cw, ch = self._clamp_to_screen(*rc_view)
         # qa-harness P2（2026-10-25，was D6）：原来只比**尺寸**有没有被夹 —— 画布有一部分在
@@ -3104,12 +3303,169 @@ class LiveWindow(QWidget):
         # 现在：位置或尺寸**任一**变化都采纳夹后的矩形。
         rc_fit = (cx, cy, cw, ch) if (cx, cy, cw, ch) != tuple(rc_view) else rc_view
         aspect = self._scrcpy_ratio(hwnd)
+        # Round2（Lead 裁决 ①）：记下"这一次实际按哪个比例摆的" —— `_note_rotation()`
+        # 用它当转屏判据的 prev，保证两条路径同口径（不再拿 nat/猜的值当基线）。
+        self._placed_ratio = float(aspect) if aspect else None
         tx, ty, tw, th = self._fit_center_in_rect(rc_fit, aspect)
         # 居中结果再兜一次底（理论上是 no-op，防止未来有人改坏 _fit_center_in_rect）
         tx, ty, tw, th = self._clamp_to_screen(tx, ty, tw, th)
+        want = (int(tx), int(ty), int(tw), int(th))
         SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
-        u.SetWindowPos(int(hwnd), None, int(tx), int(ty), int(tw), int(th),
+        u.SetWindowPos(int(hwnd), None, want[0], want[1], want[2], want[3],
                        SWP_NOZORDER | SWP_NOACTIVATE)
+        # ── 回读校验（Round2，Lead 要求①）──────────────────────────────────
+        # SetWindowPos 只是"表达意图"：窗口可能有 min/max 尺寸、或被 scrcpy 自己又改了。
+        # 差 >2px → 记日志并再修一次；连续失败计数（每 30 次也记一条），方便以后排查。
+        def _err_of(rc):
+            if not rc:
+                return 999
+            try:
+                return max(abs(int(rc[i]) - int(want[i])) for i in range(4))
+            except Exception:
+                return 999
+
+        err = _err_of(self._win_rect(hwnd))
+        if err > 2:
+            # 只重试**一次**（总共最多 2 次 SetWindowPos）：窗口有 min/max 尺寸时第一次
+            # 会被钳，第二次才吃到我们的值；再不一致就是它自己不肯按（scrcpy resize），
+            # 继续硬顶只会每拍抖动 —— 交给"空隙检测 → 重排画布"那条路解决。
+            u.SetWindowPos(int(hwnd), None, want[0], want[1], want[2], want[3],
+                           SWP_NOZORDER | SWP_NOACTIVATE)
+            err = _err_of(self._win_rect(hwnd))
+        if err > 2:
+            self._scrcpy_sync_fail = int(getattr(self, "_scrcpy_sync_fail", 0)) + 1
+            _n = self._scrcpy_sync_fail
+            if _n <= 3 or _n % 30 == 0:
+                try:
+                    _log("[投屏B] 摆位回读不符：期望 %s 实得 %s（比例=%s，差 %dpx，累计 %d 次，"
+                         "画布 %s）"
+                         % (want, got, ("%.4f" % aspect) if aspect else "未知(1:1)", err,
+                            _n, rc_view))
+                except Exception:
+                    pass
+        else:
+            self._scrcpy_sync_fail = 0
+        # ── 空隙检测（Round2，Lead 要求②③）──────────────────────────────
+        gaps = self._rect_gaps(rc_view, want)
+        if max(gaps) > self.CANVAS_REFIT_GAP_PX:
+            # 已经按**同一个视频形状**自动重排过一次 → 不再置"待重排"标记
+            # （否则内联重排后的第二次 sync 又会把标记点亮，虽被 _refit_done_ratio 拦住，
+            #  但日志/状态会误导人，且下一轮形状变化时会多一次无意义判断）。
+            try:
+                _wh = self._video_wh()
+                _key = ((int(_wh[0]), int(_wh[1]), bool(self._video_is_landscape()))
+                        if _wh else None)
+            except Exception:
+                _key = None
+            _already = (_key is not None
+                        and getattr(self, "_refit_done_ratio", None) == _key)
+            if not _already:
+                self._want_canvas_refit = True
+            if not getattr(self, "_refit_logged", False):
+                self._refit_logged = True
+                try:
+                    _log("[投屏B] 画布 %s 与视频矩形 %s 之间留边 %s（>%dpx）→ 按视频比例重排窗口"
+                         "（视频尺寸=%s 比例=%s）"
+                         % (rc_view, want, gaps, self.CANVAS_REFIT_GAP_PX,
+                            self._video_wh(), ("%.4f" % aspect) if aspect else "未知"))
+                except Exception:
+                    pass
+            # Round2（audio-chain 提示"别和 _force_canvas_relayout 打架"）：
+            # **当场**重排窗口、然后立刻按新画布再摆一次 —— 不要留到下一拍，
+            # 否则"这一拍摆一次、20ms 后再挪一次"会让用户看到闪一下。
+            # `_ensure_canvas_matches_video()` 自带两道守卫：用户拖过就不动、
+            # 同一视频形状只自动排一次 → 不会循环、也不会和别人的 relayout 抢。
+            if (not _retried) and self._ensure_canvas_matches_video():
+                try:
+                    if self.layout() is not None:
+                        self.layout().activate()
+                except Exception:
+                    pass
+                return self._sync_scrcpy_to_shell(u, hwnd, _retried=True)
+        else:
+            self._want_canvas_refit = False
+        return err <= 2
+
+    def _ensure_canvas_matches_video(self, force=False):
+        """把**窗口本身**排成视频比例，让画布 == 视频形状（零空隙）。返回是否真的排过。
+
+        `_fit_window_to()` 按视频比例 + 屏幕可用区算客户区（保持当前位置、越界才拉回），
+        所以这一步同时解决两类"缺一截"：
+          ① 画布比视频"胖/瘦" → 居中后左右或上下留边（用户：右边少 ~20px / 下边少 ≥200px）；
+          ② 窗口本身越出屏幕可用区 → `_clamp_to_screen` 只能把 scrcpy 拉回屏内，
+             露出来的那块画布就永远没被覆盖。
+        拿不到确定比例（`_video_wh()` 为 None）就不动窗口 —— 宁可先 1:1，也不乱排。
+
+        ⚠️ Lead 裁决 ②：**不许抢用户手动调的窗口尺寸**。
+          · `force=True`：首次接管 / 手机转屏 / 清晰度档变化 → 允许重排一次；
+          · 否则：一旦 `_user_resized`（用户自己拖过窗口），就**不动**，只记一条日志。
+            （`resizeEvent` 用 `_geo_prog_ts` 区分"程序改的"和"用户拖的"。）
+        """
+        wh = self._video_wh()
+        if not wh:
+            self._want_canvas_refit = False
+            return False
+        if getattr(self, "_user_resized", False) and not force:
+            self._want_canvas_refit = False
+            if not getattr(self, "_refit_skip_logged", False):
+                self._refit_skip_logged = True
+                try:
+                    _log("[投屏B] 用户手动调过窗口尺寸 → 不再强行按视频比例重排"
+                         "（仅转屏/换清晰度档时重排一次）")
+                except Exception:
+                    pass
+            return False
+        # Lead 拍板 (c) 的第 1 条：**同一"视频形状"只自动重排一次**。
+        # 否则若重排后仍有空隙（屏幕太小 / scrcpy 不肯按我们的尺寸），
+        # 每 1s 就会再排一次 → 窗口反复变形（用户会以为在闪）。
+        # 转屏 / 换清晰度档 / 新一轮投屏都会把 `_refit_done_ratio` 清掉 → 允许再排一次。
+        try:
+            _key = (int(wh[0]), int(wh[1]), bool(self._video_is_landscape()))
+        except Exception:
+            _key = None
+        if (not force) and _key is not None and \
+                getattr(self, "_refit_done_ratio", None) == _key:
+            self._want_canvas_refit = False
+            if not getattr(self, "_refit_once_logged", False):
+                self._refit_once_logged = True
+                try:
+                    _log("[投屏B] 已按视频比例 %s 重排过一次 → 不再重复重排"
+                         "（剩余空隙属屏幕/窗口限制）" % (_key,))
+                except Exception:
+                    pass
+            return False
+        try:
+            v_short, v_long = wh
+            if self._video_is_landscape():
+                fw, fh = int(v_long), int(v_short)
+            else:
+                fw, fh = int(v_short), int(v_long)
+            # 告诉 resizeEvent：这次是我们自己改的（别误判成"用户拖窗口"）
+            self._geo_prog_ts = time.monotonic()
+            self._refit_ts = self._geo_prog_ts
+            self._fit_window_to(int(fw), int(fh), force=True)
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+            self._want_canvas_refit = False
+            self._refit_logged = False
+            self._refit_skip_logged = False
+            self._refit_once_logged = False
+            try:
+                self._refit_done_ratio = (int(wh[0]), int(wh[1]),
+                                          bool(self._video_is_landscape()))
+            except Exception:
+                self._refit_done_ratio = None
+            self._canvas_refit_ts = time.monotonic()
+            return True
+        except Exception as e:
+            if not getattr(self, "_refit_err_logged", False):
+                self._refit_err_logged = True
+                try:
+                    _log("[投屏B] 按视频比例重排窗口失败: %r" % (e,))
+                except Exception:
+                    pass
+            return False
 
     def _rearm_owner(self, hwnd):
         """每秒补一次 owner（SDL 偶尔会把 GWLP_HWNDPARENT 冲掉）。"""
@@ -3186,6 +3542,23 @@ class LiveWindow(QWidget):
         if proc is None:
             return
         if proc.poll() is not None:
+            # Round2 #2（audio-chain 交叉报的链条，纵深兜底）：进程退出也可能是**我们主动
+            # 收的**（仅音频模式 / 清晰度热重启 / 切链路），那种情况绝不能当成"scrcpy 崩了"
+            # —— 否则会走 `_stop_scrcpy()`（默认 quiet=False → 发 mirror_stop → 手机停投屏
+            # → 服务端 kill_live_window → **本窗口闪一下就退出**），或 `_fallback_selfbuilt()`
+            # （反手下发 mirror_video on=1 → 仅音频下手机又开始推画面 = Round2 #1）。
+            # 状态位由 audio-chain 的 `_stop_scrcpy_async()` 在 terminate **之前**置位，
+            # 重新拉起 scrcpy 时会清 0（所以"用户真关 scrcpy"仍会正常 mirror_stop）。
+            # 判据①（确定性，audio-chain 2026-10-26 新增）：**要收的就是这条进程**
+            #   → 无论过了多久都算"我们主动收的"，新起的进程永远不会命中。
+            if getattr(self, "_scrcpy_intentional_stop_proc", None) is proc:
+                self._pace_follow(time.monotonic())
+                return
+            # 判据②（时间窗，成本 0 的兜底）：`_scrcpy_intentional_stop_proc` 是这轮才加的，
+            #   老代码路径 / 属性缺失时仍按 5s 时间窗判断。
+            if time.monotonic() - getattr(self, "_scrcpy_intentional_stop_ts", 0.0) < 5.0:
+                self._pace_follow(time.monotonic())
+                return
             _ran = 0.0
             try:
                 _ran = time.monotonic() - getattr(self, "_scrcpy_start_ts", 0.0)
@@ -3215,6 +3588,16 @@ class LiveWindow(QWidget):
             if not hwnd:
                 self._pace_follow(now)
                 return
+            # #6 Round2：上一拍发现"画布比例 ≠ 视频比例（会留边）"→ 把**窗口本身**
+            # 按视频比例重排一次。1s 节流，避免和用户拖动窗口打架。
+            if getattr(self, "_want_canvas_refit", False) and \
+                    (now - getattr(self, "_canvas_refit_ts", 0.0) > 1.0):
+                if self._ensure_canvas_matches_video():
+                    try:
+                        _log("[投屏B] 画布比例与视频比例不符 → 已按视频 %s 重排窗口"
+                             % (self._video_wh(),))
+                    except Exception:
+                        pass
             if not getattr(self, "_follow_ready", False):
                 self._follow_attach(hwnd)
                 self._follow_ready = True
@@ -3227,15 +3610,38 @@ class LiveWindow(QWidget):
                         self.layout().activate()
                 except Exception:
                     pass
-                # #6：**在第一次 SetWindowPos 之前**记下自然宽高比（这就是视频比）
+                # #6 Round2（Lead 补充）：刚接管的自然矩形**不可信** —— scrcpy 从建窗到
+                # 首次渲染之间窗口还是默认/旧尺寸，把它当视频比例算出来的矩形必然偏窄/偏矮
+                # （用户："右边少 ~20px，下边少 ≥200px"）。所以：
+                #   · 只把它记成"待定"，标记 `_scrcpy_nat_trusted=False`；
+                #   · 已拿到确定比例（手机分辨率+档位）→ 先把**窗口**按视频比例排一次，
+                #     再摆 scrcpy（画布==视频形状 → 四边零空隙）；
+                #   · 拿不到确定比例 → 不按比例摆，1:1 贴满画布（`_scrcpy_ratio()` 返回 None）。
                 try:
                     nat = self._win_rect(hwnd)
                     if nat and nat[2] >= 40 and nat[3] >= 40:
                         self._scrcpy_nat_wh = (int(nat[2]), int(nat[3]))
                 except Exception:
                     self._scrcpy_nat_wh = None
+                self._scrcpy_nat_trusted = False
+                self._nat_stable_since = 0.0
+                if self._video_wh():
+                    self._ensure_canvas_matches_video(force=True)
+                    try:
+                        if self.layout() is not None:
+                            self.layout().activate()
+                    except Exception:
+                        pass
                 try:
                     self._sync_scrcpy_to_shell(u, hwnd)
+                except Exception:
+                    pass
+                try:
+                    _ratio = self._scrcpy_ratio(hwnd)
+                    _log("[投屏B] 首次接管：视频尺寸=%s 比例=%s scrcpy 实得=%s"
+                         % (self._video_wh(),
+                            ("%.4f" % _ratio) if _ratio else "未知(->1:1 贴画布)",
+                            self._win_rect(hwnd)))
                 except Exception:
                     pass
                 self._sync_last_shell = self._win_rect(int(self.winId()))
@@ -3272,6 +3678,13 @@ class LiveWindow(QWidget):
 
             # #6：手机转屏 → 更新自然比例并**强制由本窗口重新居中摆放**
             if self._note_rotation(hwnd, rc_sw):
+                # Round2：转屏后画布方向必须跟着换，否则就是"右边/下边缺一截"的典型场景
+                self._ensure_canvas_matches_video(force=True)
+                try:
+                    if self.layout() is not None:
+                        self.layout().activate()
+                except Exception:
+                    pass
                 self._sync_scrcpy_to_shell(u, hwnd)
                 self._sync_last_shell = self._win_rect(self_hwnd)
                 self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
@@ -3285,6 +3698,22 @@ class LiveWindow(QWidget):
             self._update_scrcpy_topbar()
             if drv is None:
                 # 两边都没动 → 只补 owner，收工（#16：这一拍不碰 scrcpy 窗口）
+                # #6 Round2：没有确定比例（拿不到手机分辨率）时，等 scrcpy 窗口**稳定**
+                # ≥1.2s 再把它记成可信自然比例 —— 稳定端口径就是视频真实尺寸，比"刚接管
+                # 那一瞬"可靠得多（Lead 补充：不要在拿到可信比例前按比例摆）。
+                if not self._video_wh() and not getattr(self, "_scrcpy_nat_trusted", False):
+                    _since = getattr(self, "_nat_stable_since", 0.0)
+                    if not _since:
+                        self._nat_stable_since = now
+                    elif now - _since >= self.NAT_TRUST_SECS:
+                        self._scrcpy_nat_wh = (int(rc_sw[2]), int(rc_sw[3]))
+                        self._scrcpy_nat_trusted = True
+                        try:
+                            _log("[投屏B] scrcpy 窗口稳定 %.1fs → 可信自然比例 %s"
+                                 % (now - _since, self._scrcpy_nat_wh))
+                        except Exception:
+                            pass
+                        self._want_canvas_refit = True
                 self._rearm_owner(hwnd)
                 self._pace_follow(now)
                 return
@@ -3436,6 +3865,13 @@ class LiveWindow(QWidget):
         self._set_main_tick_ms(8)
         # #6：自然宽高比作废，下次起 scrcpy 重新采样
         self._scrcpy_nat_wh = None
+        self._scrcpy_nat_trusted = False
+        self._nat_stable_since = 0.0
+        self._want_canvas_refit = False
+        self._placed_ratio = None
+        self._refit_done_ratio = None
+        self._want_canvas_refit = False
+        self._user_resized = False
         self._topbar_last = None
         # 双向跟随的基准清零：下次起 scrcpy 重新对齐（见 _follow_scrcpy）
         self._sync_last_shell = None
@@ -3464,9 +3900,17 @@ class LiveWindow(QWidget):
         """#16：同 moveEvent —— 缩放时立刻进 burst 跟随（LiveWindow 原来没有 resizeEvent）。
 
         顺手作废 chrome 高度缓存：窗口一缩放，两栏的实测高度/是否换行都可能变。
+
+        #6 Round2（Lead 裁决 ②）：顺便区分"程序改的尺寸"和"用户拖的尺寸"：
+          · 程序改的（`_fit_window_to` / `_sync_shell_to_scrcpy`）都会先写 `_geo_prog_ts`；
+          · 距 `_geo_prog_ts` 超过 0.4s 的 resize 就是用户自己拖的 → 置 `_user_resized`，
+            之后不再强行按视频比例重排（只在转屏 / 换清晰度档时允许一次）。
         """
         try:
             self._burst_until = time.monotonic() + self.FOLLOW_BURST_SECS
+            if getattr(self, "_scrcpy_following", False):
+                if time.monotonic() - getattr(self, "_geo_prog_ts", 0.0) > 0.4:
+                    self._user_resized = True
         except Exception:
             pass
         try:
@@ -3486,6 +3930,14 @@ class LiveWindow(QWidget):
         # 第一次显示后布局才有真实高度 → 把 chrome 常量同步成**本平台实测值**
         try:
             self._sync_chrome_constants()
+        except Exception:
+            pass
+        # #7：全局热键（焦点无关的输入入口）—— 装原生事件过滤器 + 注册/重注册。
+        #   每次显示都走一遍：`toggle_topmost()` 等会 setWindowFlag → 原生句柄重建，
+        #   旧的热键注册会跟着旧 hwnd 一起失效，这里按当前 winId() 补回来。
+        try:
+            self._install_hotkey_filter()
+            self._rearm_hotkeys()
         except Exception:
             pass
 
@@ -3911,6 +4363,16 @@ class LiveWindow(QWidget):
                         and not getattr(self, "_selfbuilt", False)
                         and not getattr(self, "_scrcpy_user_closed", False)):
                     self._scrcpy_autostart_ts = time.monotonic()
+                    # Round2 #2：离开"主动停"上下文 → 清掉标记，否则下一次**用户真的**
+                    # 关掉 scrcpy 窗口时会被当成"我们自己停的"，`mirror_stop` 就不发了
+                    # （用户 2026-10-24 明确要求"电脑端停 → 手机也停"）。
+                    self._scrcpy_intentional_stop_ts = 0.0
+                    self._scrcpy_stop_reason = None
+                    # 按对象判定的那份标记也必须清（scrcpy-bridge 的兜底会读它）：
+                    # 否则"新起的 scrcpy 之后真的崩了"会被误当成"我们自己收的"而吞掉。
+                    self._scrcpy_intentional_stop_proc = None
+                    # 收尾闸门也要放开：`_scrcpy_stopping` 期间 spawn 只会挂 pending，
+                    # 这里已经确认 `_scrcpy_proc is None`（= 上一个真的没了），可以直接起。
                     try:
                         _log("[投屏B] 离开仅音频：立即拉起 scrcpy（避免 5s 冷却期黑屏）")
                         self._start_scrcpy()
@@ -3987,7 +4449,45 @@ class LiveWindow(QWidget):
         if getattr(self, "_scrcpy_stop_pending", False):
             return
         self._scrcpy_stop_pending = True
-        _log("[投屏B] 异步收 scrcpy：%s" % why)
+
+        # ══ Round2 #2 修复（2026-10-26）：**主动停**必须先把"跟随"关掉 ══
+        #
+        # 【用户现象】scrcpy 下切到仅音频：电脑窗口**闪一下就退出**，手机端也**停止投屏**。
+        # 【真因链，已逐步核实】
+        #   ① 本函数在**后台线程** terminate scrcpy 进程（最多 0.5s 才真死）；
+        #   ② 这 0.5~0.6s 里 `_follow_timer`（20ms 一拍）还在跑 → `_follow_scrcpy()`
+        #      看到 `proc.poll() is not None`，就把"我们自己主动收掉的"误判成
+        #      **"scrcpy 崩了/被用户关了"**：
+        #        · 已跑 >3s → `self._stop_scrcpy()`（quiet 默认 **False**）→ 发
+        #          `mirror_stop` 给手机 → **手机停止投屏**；
+        #        · 已跑 <3s → `_fallback_selfbuilt()` → 反而下发 `mirror_video on=1`
+        #          + `mirror_start` → **手机开始采集/上传画面**（这正是 Round2 #1
+        #          "切仅音频手机还在传画面/网速大"的一条真因）。
+        #   ③ 手机收到 `mirror_stop` → `notifyPcStop()` → POST `/stop` → 服务端
+        #      `kill_live_window()` **杀掉本窗口进程** → 用户看到"闪一下就退出"。
+        #
+        # 【修法】在 terminate **之前**落状态位 + 停跟随定时器：
+        #   · `_scrcpy_stop_reason` / `_scrcpy_intentional_stop_ts`：给 `_follow_scrcpy`、
+        #     `_fallback_selfbuilt` 和 scrcpy-bridge 的收尾路径一个"这是我们自己停的"信号；
+        #   · 停 `_follow_timer` + `_scrcpy_following=False`：让 `_follow_scrcpy` **再也
+        #     不会被调度**（这是最干净的：压根不会有代码去看那个正在死的进程）。
+        self._scrcpy_stop_reason = "audio_only" if "仅音频" in (why or "") else "intentional"
+        self._scrcpy_intentional_stop_ts = time.monotonic()
+        # scrcpy-bridge 的 P2 建议：把"被我们主动收掉的那个进程对象"也存下来，
+        # 他那边能把兜底判据从"时间戳 <5s"收紧成"就是这个 proc"（只差 2 行），
+        # 从而彻底消掉「主动收 A → 1 秒后新起的 B 真崩了却被吞掉」这个窄窗口。
+        self._scrcpy_intentional_stop_proc = proc
+        try:
+            if getattr(self, "_follow_timer", None):
+                self._follow_timer.stop()
+        except Exception:
+            pass
+        self._scrcpy_following = False
+        # P2（scrcpy-bridge 审）：原来这里写了两条几乎重复的日志，合并成一条，
+        # 并把 reason 带进去 —— 用户查 log 时能区分"仅音频收的"和"清晰度热重启收的"。
+        _log("[投屏B] 异步收 scrcpy（reason=%s）：%s；已先停跟随定时器，"
+             "避免被 _follow_scrcpy 误判成崩溃而发 mirror_stop / 回退自研画面"
+             % (self._scrcpy_stop_reason, why))
 
         def _kill():
             try:
@@ -4748,6 +5248,12 @@ class LiveWindow(QWidget):
     def close(self):
         global RUNNING
         RUNNING = False
+        # #7：窗口要没了 → 必须先注销全局热键，否则 Ctrl+Alt+T/I/M 会一直被本进程占着
+        #   （窗口关掉后热键还在手里，用户按了没反应、别的程序也用不了）。
+        try:
+            self._unregister_hotkeys()
+        except Exception:
+            pass
         try:
             self.audio.stop()
         except Exception:
@@ -5173,6 +5679,225 @@ class LiveWindow(QWidget):
             state = "锁屏" if self.phone_locked else "正常"
         reso = "%dx%d" % self.frame_size if self.frame_size[0] else ""
         self.setWindowTitle(" · ".join([s for s in ("PhoneHub 手机屏幕", state, reso) if s]))
+
+    def _hotkey_apis(self):
+        """给 RegisterHotKey / UnregisterHotKey 设好 argtypes。
+
+        ⚠️ 64 位下不设 argtypes，HWND 会被当 32 位 int 截断 → 注册到一个不存在的窗口，
+        热键永不生效**且不报错**（和 `_user32()` 里 FindWindowW.restype 是同一个坑）。
+        """
+        import ctypes
+        u = self._user32()
+        try:
+            u.RegisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                         ctypes.c_uint, ctypes.c_uint]
+            u.RegisterHotKey.restype = ctypes.c_bool
+            u.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            u.UnregisterHotKey.restype = ctypes.c_bool
+        except Exception:
+            pass
+        return u
+
+    def _rearm_hotkeys(self, force=False):
+        """注册全局热键；**HWND 变了就重注册**（setWindowFlag 会重建原生句柄）。
+
+        `toggle_topmost()` / 贴条换标志都会重建 hwnd —— 旧注册会跟着旧窗口一起失效，
+        所以每次 showEvent 都调一次这里（hwnd 没变时是 no-op）。
+        返回：是否至少注册成功 1 个。
+        """
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return False
+        if (not force and getattr(self, "_hotkey_hwnd", None) == hwnd
+                and getattr(self, "_hotkeys_ok", 0)):
+            return True
+        u = self._hotkey_apis()
+        ok = 0
+        for hid, mods, vk, desc in HOTKEYS:
+            try:
+                if u.RegisterHotKey(hwnd, hid, mods, vk):
+                    ok += 1
+                else:
+                    _log("[热键] 注册失败（多半被别的程序占用）：%s" % desc)
+            except Exception as e:
+                _log("[热键] 注册异常 %s: %r" % (desc, e))
+        self._hotkey_hwnd = hwnd
+        self._hotkeys_ok = ok
+        if ok:
+            _log("[热键] 已注册 %d/%d 个全局热键（Ctrl+Alt+T/I/M，焦点无关）"
+                 % (ok, len(HOTKEYS)))
+        return ok > 0
+
+    def _unregister_hotkeys(self, quiet=False):
+        """注销全局热键。
+
+        ⚠️ **必须同时复位** `_hotkeys_ok / _hotkey_hwnd`：`_rearm_hotkeys()` 的 no-op
+        判断是「hwnd 没变 且 _hotkeys_ok 非 0 就直接 return」——只注销不复位的话，
+        重新显示时会被误判成"还注册着呢"，于是**再也不注册**（热键永久失效）。
+        """
+        u = self._hotkey_apis()
+        hwnd = getattr(self, "_hotkey_hwnd", None)
+        n = 0
+        if hwnd:
+            for hid, _mods, _vk, _desc in HOTKEYS:
+                try:
+                    if u.UnregisterHotKey(hwnd, hid):
+                        n += 1
+                except Exception:
+                    pass
+        self._hotkeys_ok = 0
+        self._hotkey_hwnd = None
+        if n and not quiet:
+            _log("[热键] 已注销 %d 个全局热键" % n)
+        return n
+
+    def _install_hotkey_filter(self):
+        """把 `_HotKeyFilter` 装到 QApplication（整个进程只需要一份）。"""
+        if getattr(self, "_hotkey_filter", None) is not None:
+            return
+        try:
+            from PyQt5.QtWidgets import QApplication
+            app = QApplication.instance()
+            if app is None:
+                return
+            # ⚠️ offscreen 平台的假窗口没有真实 MSG 指针，Qt 在这条路径上会抛
+            #   `TypeError: invalid result from ...nativeEventFilter()`
+            #   （scrcpy-bridge 实测：offscreen 下连 `return False` 都抛，windows 平台正常）。
+            #   全队的离屏自测都会构造本窗口 + show + processEvents —— 不跳过安装就会
+            #   把别人的 harness 一起炸掉。真机上（windows 平台）照常安装。
+            try:
+                if str(app.platformName()).lower() in ("offscreen", "minimal"):
+                    _log("[热键] offscreen/minimal 平台跳过安装（原生过滤器在离屏平台会抛 TypeError）")
+                    return
+            except Exception:
+                pass
+            f = _HotKeyFilter(self)
+            app.installNativeEventFilter(f)
+            self._hotkey_filter = f
+            _log("[热键] 原生事件过滤器已安装（WM_HOTKEY 分发就绪）")
+        except Exception as e:
+            _log("[热键] 事件过滤器安装失败: %r" % (e,))
+
+    def _on_hotkey(self, hid):
+        """`WM_HOTKEY` → 具体动作。热键与焦点无关，scrcpy 窗口在前台也照常生效。
+
+        返回 True = **本函数认领并处理了**这条消息（过滤器据此决定是否吞掉）；
+        未知 id 必须返回 False —— 不然别人的 WM_HOTKEY 也会被我们吞掉。
+        """
+        hid = int(hid)
+        if hid not in [h[0] for h in HOTKEYS]:
+            _log("[热键] 忽略未知 id=%s" % hid)
+            return False
+        try:
+            if hid == 1:
+                self.toast_msg.emit("已打开输入框（Ctrl+Alt+T）", 2.0)
+                self._open_text_input()
+            elif hid == 2:
+                self.toast_msg.emit("已切换输入法（Ctrl+Alt+I）", 2.5)
+                self.switch_phone_ime()
+            elif hid == 3:
+                self.toggle_topmost()
+                self.toast_msg.emit("置顶：%s（Ctrl+Alt+M）"
+                                    % ("开" if self._topmost else "关"), 2.0)
+            return True
+        except Exception as e:
+            _log("[热键] 处理 id=%s 失败: %r" % (hid, e))
+            return False
+
+    def _make_text_input_dialog(self):
+        """建「输入文字到手机」对话框（**不 exec** —— 离屏测试要断言它的窗口标志）。"""
+        from PyQt5.QtWidgets import QInputDialog
+        dlg = QInputDialog(self, Qt.WindowStaysOnTopHint | Qt.Dialog)
+        dlg.setWindowTitle("输入文字到手机")
+        dlg.setLabelText("输入要打进手机的文字（整段发送，走 PhoneHub 输入法）：")
+        dlg.setInputMode(QInputDialog.TextInput)
+        dlg.resize(460, 160)
+        return dlg
+
+    def _raise_dialog_over_scrcpy(self, dlg):
+        """把对话框顶到最前（scrcpy 是本窗口的 **owned window**，会压住普通子窗口）。
+
+        三层保险：
+          1. 原生 `SetWindowPos(HWND_TOPMOST)` —— 直接改 Z 序，绕开 Qt 标志；
+          2. `_force_foreground()` —— 复用已有的前台夺取逻辑：先 `SetForegroundWindow`，
+             Windows 前台锁拒绝时用 `AttachThreadInput` 兜底（这是实测唯一稳的办法）；
+          3. `SetFocus` —— 让输入框直接拿到键盘焦点，用户不用再点一下。
+        （只做 `SetForegroundWindow` 不行：非前台进程调用它常被系统**静默拒绝**。）
+        """
+        try:
+            hwnd = int(dlg.winId())
+        except Exception:
+            return
+        try:
+            SWP_NOSIZE, SWP_NOMOVE, SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0040
+            HWND_TOPMOST = -1
+            u = self._user32()
+            u.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                           SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+        except Exception:
+            pass
+        try:
+            self._force_foreground(hwnd)      # 内含 AttachThreadInput 兜底
+        except Exception:
+            pass
+        try:
+            self._user32().SetFocus(hwnd)
+        except Exception:
+            pass
+
+    def _open_text_input(self):
+        """弹输入框 → 整段文字经 PhoneHub 输入法打进手机。
+
+        ⌨ 按钮（`focus_keyboard`）和全局热键 Ctrl+Alt+T 都走这里 —— 热键**不依赖
+        本窗口有焦点**，所以 scrcpy 窗口在前台时也能打字（#7 / #6 的输入部分）。
+        """
+        try:
+            dlg = self._make_text_input_dialog()
+            self._raise_dialog_over_scrcpy(dlg)
+            ok = dlg.exec_()
+            text = dlg.textValue() if ok else ""
+            if ok and text:
+                self._send_text_to_phone(text)
+            elif ok:
+                self.toast_msg.emit("没输入内容，未发送", 2.0)
+        except Exception as e:
+            try:
+                self.toast_msg.emit("输入框打开失败: %s" % e, 3.0)
+            except Exception:
+                pass
+
+    def closeEvent(self, ev):
+        """窗口关闭 → 注销全局热键（否则 Ctrl+Alt+T/I/M 一直被本进程占着）。"""
+        try:
+            self._unregister_hotkeys(quiet=True)
+        except Exception:
+            pass
+        try:
+            super().closeEvent(ev)
+        except Exception:
+            pass
+
+    def hideEvent(self, ev):
+        """窗口被隐藏 → **条件**注销全局热键。
+
+        ⚠️ 为什么不是无条件注销：`_follow_scrcpy()` 在 **scrcpy 被最小化/隐藏** 时
+        会把本窗口 `setVisible(False)`（进程还活着、scrcpy 仍持有焦点）。那种状态下
+        用户正是"焦点在投屏窗口里" —— 热键必须继续可用，否则 #7 原地复发。
+        所以只在"没在跑 scrcpy / 不在跟随"的普通隐藏时才释放组合键。
+        """
+        try:
+            busy = (getattr(self, "_scrcpy_following", False)
+                    or getattr(self, "_scrcpy_proc", None) is not None
+                    or getattr(self, "_scrcpy_docked", False))
+            if not busy:
+                self._unregister_hotkeys(quiet=True)
+        except Exception:
+            pass
+        try:
+            super().hideEvent(ev)
+        except Exception:
+            pass
 
 
 def _init_qt_app():

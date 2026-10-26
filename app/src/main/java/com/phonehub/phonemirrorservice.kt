@@ -1171,9 +1171,17 @@ class PhoneHubMirrorService : Service() {
             //   /upload 被 204 丢弃（画面丢帧）+ PC 按"scrcpy 链路"去起 scrcpy 窗口。
             //   链路是"开始之前就该知道的事"，不该等上传线程跑起来再报。
             notifyPcMode(PhoneHubMirrorService.getMirrorMode(this))
-            startUploaders()
+            // ★ Round2 #1（2026-10-26）：**仅音频时不再启动画面上传线程**。
+            //   以前 startUploaders() 无条件执行 → 只传音频时也起 3 个帧上传线程，
+            //   它们在 `pollFirst(3ms)` 上空转（3 个线程 × ~333 次/秒唤醒），纯烧 CPU；
+            //   虽然队列没帧、不会真的发 /upload，但"看起来像还在上传"且费电。
+            //   帧上传线程只服务画面；音频有独立的 `audioSenderLoop`（在 startAudioCapture 里起）。
             if (wantVideo) {
+                startUploaders()
                 startEncoder()             // 优化 #4：编码独立线程（采集不再被编码阻塞）
+            } else {
+                uploadersRunning = false   // 防御：上个会话的残留标志
+                Log.i(TAG, "仅音频模式：不启动画面上传线程（uploaders=0）")
             }
             startAudioCapture(mp)          // 内部录音：复用同一个 MediaProjection，无需二次授权
             sendResult(
@@ -1411,6 +1419,14 @@ class PhoneHubMirrorService : Service() {
      */
     private fun onH264Nal(data: ByteArray, key: Boolean, ts: Long, isConfig: Boolean) {
         if (!isRunning) return
+        // ★ Round2 #1（2026-10-26）第二道保险：**仅音频模式下一律丢弃 H.264 数据**。
+        //   为什么需要：JPEG 路径在采集回调 / 编码线程都有 `mirrorMode != MODE_AUDIO_ONLY` 门控，
+        //   而 H.264 是「编码器直接往 surface 画」——没有任何 mode 判断，
+        //   只要 VirtualDisplay/编码器还活着就会一直出 NAL → /upload 满速上传。
+        //   正常路径下切仅音频会 teardownDisplay() 拆掉编码器，但"电脑端改档位没热应用"
+        //   （已修）或 teardown 与在途 NAL 的竞态都会漏几帧甚至整段时间。
+        //   这里一次 volatile 读的代价，换来「仅音频绝不可能有视频上行」的硬保证。
+        if (mirrorMode == MODE_AUDIO_ONLY) return
         val seq = seqGen.incrementAndGet()
         h264Bytes += data.size
         lastFrameBytes = data.size
@@ -2590,10 +2606,17 @@ class PhoneHubMirrorService : Service() {
             if (videoRebuilt) appliedH264Wanted = if (wantVideo) h264Wanted else false
 
             // ③ 上传/编码线程：只有画面重建过才重建（线程数依赖 usingH264）
+            //    ★ Round2 #1：切成仅音频时必须**停掉**帧上传线程并**不再重启**，
+            //      否则 3 个线程在空队列上 3ms 轮询空转（不是网络流量，但烧 CPU/唤醒，
+            //      且让"仅音频还在上传"的怀疑很难排除）。音频发送线程不受影响。
             if (videoRebuilt) {
                 stopUploaders()
-                if (wantVideo) startEncoder()
-                startUploaders()
+                if (wantVideo) {
+                    startEncoder()
+                    startUploaders()
+                } else {
+                    Log.i(TAG, "仅音频模式：帧上传线程已停且不重启（uploaders=0，audioSender 独立）")
+                }
             } else {
                 Log.i("PhoneHubMirror", "rebuild-uploaders skipped reason=video-unchanged")
             }
@@ -2625,12 +2648,19 @@ class PhoneHubMirrorService : Service() {
      */
     private fun notifyPcMode(mode: Int) {
         val video = if (PhoneHubMirrorService.isCaptureVideo(this)) 1 else 0
-        Log.i(TAG, "[上报 PC] mode=$mode video=$video（1=原始链路 0=scrcpy 链路）")
+        // Round2 #1：额外诊断参数（PC 侧 Flask 忽略未知 query 参数，不影响既有解析）：
+        //   capture=手机**实际**是否在采画面（=链路 && 模式≠仅音频）; uploaders=帧上传线程数
+        //   期望：mode=1 时 capture=0、uploaders=0 → 手机端不可能产生 /upload 视频流量。
+        val captureNow = if (wantsVideoCapture()) 1 else 0
+        val uploaderCount = uploaders.size
+        Log.i(TAG, "[上报 PC] mode=$mode video=$video capture=$captureNow uploaders=$uploaderCount（1=原始链路 0=scrcpy 链路）")
         Thread {
             for (s in senderSnapshot()) {
                 try {
-                    val conn = URL("${s.base}/mode?mode=$mode&video=$video")
-                        .openConnection() as HttpURLConnection
+                    val conn = URL(
+                        "${s.base}/mode?mode=$mode&video=$video" +
+                            "&capture=$captureNow&uploaders=$uploaderCount"
+                    ).openConnection() as HttpURLConnection
                     conn.requestMethod = "POST"
                     conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
                     conn.connectTimeout = 2000
@@ -3107,11 +3137,22 @@ class PhoneHubMirrorService : Service() {
     }
 
     private fun postAudioStart(): Boolean {
+        // ★ Round2 #1（2026-10-26）：把「手机当前到底在不在采画面 / 有几个帧上传线程」
+        //   作为**诊断字段**搭在 /audio_start 的 query 上（只加参数，不改协议语义，
+        //   电脑端 Flask 会忽略不认识的参数）。这样用户/PC 侧不用抓包就能确认：
+        //     video_capture=1 → 手机在采画面并会上传 /upload
+        //     video_capture=0 → 手机端**不产任何视频帧**（仅音频 / scrcpy 链路）
+        //     uploaders=N     → 当前帧上传线程数（0 = 不可能有 /upload 流量）
+        val videoCapture = if (wantsVideoCapture()) 1 else 0
+        val uploaderCount = uploaders.size
+        Log.i(TAG, "audio_start 上报诊断: video_capture=$videoCapture uploaders=$uploaderCount mode=$mirrorMode")
         var anyOk = false
         for (s in senderSnapshot()) {
             val ok = try {
-                val conn = URL("${s.base}/audio_start?rate=$currentAudioSampleRate&ch=2&bits=16&mode=$mirrorMode")
-                    .openConnection() as HttpURLConnection
+                val conn = URL(
+                    "${s.base}/audio_start?rate=$currentAudioSampleRate&ch=2&bits=16" +
+                        "&mode=$mirrorMode&video_capture=$videoCapture&uploaders=$uploaderCount"
+                ).openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Authorization", "Bearer ${ConnectionManager.getSecretToken()}")
                 conn.connectTimeout = 3000

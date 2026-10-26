@@ -8057,7 +8057,17 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                             }
                         } catch (_: Exception) {
                         }
-                        if (!mirrorRunning) {
+                        // ★ Round2 #1 真因（2026-10-26）：电脑在**投屏中**改「投屏方式」时，
+                        //   以前这里只写 prefs、然后 `if (!mirrorRunning)` 直接跳过 → **服务没收到任何动作**。
+                        //   于是手机 prefs 已是「仅音频」但虚拟屏/H.264 编码器还在跑：
+                        //   JPEG 路径靠采集回调的 mode 门控确实不发帧，但 **H.264 路径没有 mode 门控**，
+                        //   编码器继续出 NAL → /upload 继续满速上传 = 用户报的「切仅音频还在发画面」。
+                        //   现在：已在投屏 → 热应用新档位（会按 wantVideo 拆屏/停编码器/停帧上传线程）。
+                        if (isMirrorRunningActual()) {
+                            LogUtil.scrI("[投屏] 电脑端改档位（mode=${cmd.mode} audio=${cmd.audio}），热应用")
+                            applyMirrorSettingsIfRunning()
+                            mirrorButtonsRefresh?.invoke()
+                        } else {
                             if (PhoneHubAccessibilityService.instance == null) {
                                 Toast.makeText(this@MainActivity, "无障碍服务未开启，正在引导开启...", Toast.LENGTH_LONG).show()
                                 try {
@@ -8068,7 +8078,9 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                         }
                     }
                     "stop" -> {
-                        if (mirrorRunning) stopMirrorFlow()
+                        // 用**服务真实状态**判断：Activity 重建后 mirrorRunning 字段是 false，
+                        // 用字段会漏掉电脑端的停止指令（手机继续投屏/上传）。
+                        if (isMirrorRunningActual()) stopMirrorFlow()
                     }
                     "restart" -> {
                         // 2026-10-24：画面采集开关变了（例如电脑端 adb 连不上、
@@ -8926,7 +8938,18 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
         }
 
-        val audioOptions = arrayOf("标准 · 48k", "高 · 96k", "很高 · 192k")
+        // 2026-10-26（Round2 #1）：音质档位**把上行码率写进标签**。
+        // 为什么：用户报"仅音频时上传网速过大"，而仅音频传的是**裸 PCM**（无压缩）——
+        //   48k/2ch/16bit = 192 kB/s ≈1.5 Mbps；96k ≈3 Mbps；192k ≈6 Mbps。
+        //   选到「很高 · 192k」时 6 Mbps 上行是**正常开销**，不是 bug。
+        //   把代价写在用户眼前，比我们偷偷改默认值更合适（Lead 定）。
+        // ⚠️ 只改显示文案：采样率/默认值/上传逻辑一律不动。
+        // ⚠️ 文案别太长：这一栏可用宽度约 250dp，超过会被 Spinner 截断（项目有过这个坑）。
+        val audioOptions = arrayOf(
+            "标准 · 48k ≈1.5Mbps",
+            "高 · 96k ≈3Mbps",
+            "很高 · 192k ≈6Mbps"
+        )
         val aAdapter = android.widget.ArrayAdapter(this, R.layout.item_simple_list, audioOptions)
         aAdapter.setDropDownViewResource(R.layout.item_simple_list)
         audio.adapter = aAdapter

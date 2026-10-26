@@ -170,6 +170,149 @@ class PhoneHubIME : InputMethodService() {
             }
         }
 
+        // ══════════════════════════════════════════════════════════════════
+        // Round2 #4（2026-10-26）：输入法按钮改成**两态**
+        //   当前是 PhoneHubIME  → 切回「切过来之前」的默认输入法（记在 prefs）
+        //   当前不是            → 记住当前默认，再切到 PhoneHubIME
+        // 为什么需要：用户要求「切到 PhoneHub 输入法后，按钮要变成『切换回原有输入法』」，
+        //   而原来的 ime_switch 只会单向幂等地切到 PhoneHub，没有回头路。
+        // ══════════════════════════════════════════════════════════════════
+
+        /** 记住"切到 PhoneHub 之前"的输入法 id 的 prefs（与 mirror_prefs 分开，互不影响）。 */
+        private const val IME_PREFS = "ime_prefs"
+        private const val KEY_PREV_IME = "ime_prev_default"
+
+        /** 两态切换结果。`error` 非空表示失败（to/prev 仍尽量填，便于 PC 只改文案不改逻辑）。 */
+        data class ToggleResult(
+            /** 期望切到的目标："phonehub" 或 "prev" */
+            val to: String,
+            /** 之前记录的默认输入法 id；未知为 null */
+            val prev: String?,
+            /** null=成功；"no_permission" / "no_prev_ime" / "switch_failed" */
+            val error: String? = null
+        )
+
+        private fun prefs(ctx: Context) =
+            ctx.getSharedPreferences(IME_PREFS, Context.MODE_PRIVATE)
+
+        /** 读出"切到 PhoneHub 之前"的输入法 id（没记录过返回 null）。 */
+        fun getPrevIme(ctx: Context): String? {
+            val v = prefs(ctx).getString(KEY_PREV_IME, "") ?: ""
+            return v.takeIf { it.isNotEmpty() && it != IME_ID }
+        }
+
+        private fun putPrevIme(ctx: Context, id: String) {
+            if (id.isEmpty() || id == IME_ID) return
+            prefs(ctx).edit().putString(KEY_PREV_IME, id).apply()
+            Log.i(TAG, "已记录切换前的默认输入法: $id")
+        }
+
+        /** 当前系统默认输入法 id（读不到返回空串）。 */
+        fun currentDefaultId(ctx: Context): String = try {
+            Settings.Secure.getString(
+                ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
+            ) ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+
+        /** 把某个 id 写进 enabled_input_methods（若缺失）。返回是否写过。 */
+        private fun ensureInEnabledList(ctx: Context, id: String): Boolean {
+            val enabled = Settings.Secure.getString(
+                ctx.contentResolver, Settings.Secure.ENABLED_INPUT_METHODS
+            ) ?: ""
+            val list = enabled.split(":").map { it.trim() }.filter { it.isNotEmpty() }
+            if (list.any { it == id }) return false
+            Settings.Secure.putString(
+                ctx.contentResolver, Settings.Secure.ENABLED_INPUT_METHODS,
+                (list + id).joinToString(":")
+            )
+            return true
+        }
+
+        private fun writeDefault(ctx: Context, id: String): Boolean = try {
+            Settings.Secure.putString(
+                ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, id
+            ) && currentDefaultId(ctx) == id
+        } catch (e: SecurityException) {
+            Log.w(TAG, "writeDefault($id) 缺少 WRITE_SECURE_SETTINGS: ${e.message}")
+            false
+        } catch (e: Throwable) {
+            Log.w(TAG, "writeDefault($id) 失败: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        }
+
+        /**
+         * **两态切换**默认输入法（#4 的核心）。
+         *
+         * - 当前 == PhoneHubIME：切回 [KEY_PREV_IME] 记录的那个 id；
+         *   没记录 / 记录的就是自己 → `error="no_prev_ime"`（提示用户先手选一次别的输入法）。
+         * - 当前 != PhoneHubIME：先把当前默认记进 prefs，再切到 PhoneHubIME。
+         *
+         * **失败不抛异常**：没权限 → `error="no_permission"`；写失败 → `error="switch_failed"`。
+         * 调用方（connectionmanager）据此弹选择器 / 回执，并带 `to=` / `prev=` 给 PC 改按钮文案。
+         */
+        fun toggleDefault(ctx: Context): ToggleResult {
+            val cur = currentDefaultId(ctx)
+            val prevSaved = getPrevIme(ctx)
+            if (cur == IME_ID) {
+                // ── 方向 A：切回原输入法 ──
+                if (prevSaved == null) {
+                    Log.w(TAG, "toggleDefault: 没有记录原输入法，无法切回")
+                    return ToggleResult(to = "prev", prev = null, error = "no_prev_ime")
+                }
+                return try {
+                    ensureInEnabledList(ctx, prevSaved)
+                    if (writeDefault(ctx, prevSaved)) {
+                        Log.i(TAG, "toggleDefault: 已切回 $prevSaved")
+                        ToggleResult(to = "prev", prev = prevSaved)
+                    } else {
+                        ToggleResult(to = "prev", prev = prevSaved, error = "switch_failed")
+                    }
+                } catch (e: SecurityException) {
+                    ToggleResult(to = "prev", prev = prevSaved, error = "no_permission")
+                } catch (e: Throwable) {
+                    ToggleResult(to = "prev", prev = prevSaved, error = "switch_failed")
+                }
+            }
+            // ── 方向 B：切到 PhoneHubIME ──
+            val prevForReport = prevSaved ?: cur.takeIf { it.isNotEmpty() && it != IME_ID }
+            return try {
+                if (cur.isNotEmpty() && cur != IME_ID) putPrevIme(ctx, cur)
+                ensureInEnabledList(ctx, IME_ID)
+                if (writeDefault(ctx, IME_ID)) {
+                    Log.i(TAG, "toggleDefault: 已切到 PhoneHubIME（原=$cur）")
+                    ToggleResult(to = "phonehub", prev = prevForReport)
+                } else {
+                    ToggleResult(to = "phonehub", prev = prevForReport, error = "switch_failed")
+                }
+            } catch (e: SecurityException) {
+                ToggleResult(to = "phonehub", prev = prevForReport, error = "no_permission")
+            } catch (e: Throwable) {
+                ToggleResult(to = "phonehub", prev = prevForReport, error = "switch_failed")
+            }
+        }
+
+        /**
+         * 请求系统把输入法**重新绑定**到当前输入框（#5 用）。
+         *
+         * 场景：PhoneHubIME 已是默认输入法但 `currentInputConnection == null`
+         * （刚切过去、或输入框刚获得焦点还没 bind）。`requestShowSelf` 会让系统
+         * 重新走一次 showInput → 触发 onStartInput → 建立 InputConnection。
+         * 拿不到 instance（IME 没在跑）时返回 false，由调用方继续退避重试。
+         */
+        fun tryRequestRebind(): Boolean {
+            val svc = instance ?: return false
+            return try {
+                svc.requestShowSelf(android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                Log.i(TAG, "tryRequestRebind: 已请求重新绑定输入框")
+                true
+            } catch (e: Throwable) {
+                Log.w(TAG, "tryRequestRebind 失败: ${e.javaClass.simpleName}: ${e.message}")
+                false
+            }
+        }
+
         /**
          * 电脑发来一段文字 → commitText 提交进当前输入框。
          * @return true = 已通过输入法提交；false = IME 未绑定（调用方回退无障碍路径）

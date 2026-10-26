@@ -69,13 +69,45 @@ try:
 except Exception:                                            # pragma: no cover
     _CREATE_NO_WINDOW = 0x08000000
 
+
+# 常见输入法包名 → 中文短名。只用于「切换回 <原输入法>」按钮文字（#4），
+# 拿不到就退回包名末段，不影响功能。
+_IME_LABELS = {
+    "com.baidu.input_huawei": "百度输入法（华为）",
+    "com.baidu.input": "百度输入法",
+    "com.huawei.ohos.inputmethod": "华为输入法",
+    "com.sohu.inputmethod.sogou": "搜狗输入法",
+    "com.sohu.inputmethod.sogouoem": "搜狗输入法（定制）",
+    "com.iflytek.inputmethod": "讯飞输入法",
+    "com.tencent.qqpinyin": "QQ 输入法",
+    "com.google.android.inputmethod.latin": "Gboard",
+    "com.android.inputmethod.latin": "Android 键盘",
+}
+
+
+def _ime_label(ime_id):
+    """输入法 id（`com.x.y/.Cls`）→ 中文短名；认不出就退回包名末段。"""
+    s = str(ime_id or "").strip()
+    if not s:
+        return ""
+    pkg = s.split("/")[0].strip()
+    if pkg in _IME_LABELS:
+        return _IME_LABELS[pkg]
+    parts = [p for p in pkg.split(".") if p]
+    if not parts:
+        return s
+    tail = parts[-1]
+    if tail in ("inputmethod", "ime", "input", "inputmethods") and len(parts) >= 2:
+        tail = parts[-2]
+    return tail or s
+
 # 指令 → 中文名（只用于面板状态行显示）
 CMD_LABELS = {
     "lock": "锁屏", "wake": "唤起", "back": "返回", "home": "主屏",
     "recents": "最近任务", "open_notifications_panel": "通知栏",
     "control_center": "控制中心", "screenshot": "手机截图",
     "set_volume": "设置音量", "vol_up": "音量+", "vol_down": "音量-",
-    "vol_mute": "静音切换", "ime_switch": "切换到 PhoneHub 输入法",
+    "vol_mute": "静音切换", "ime_switch": "切换输入法",
     "media_prev": "上一首", "media_play_pause": "播放/暂停", "media_next": "下一首",
     "get_active_notifications": "刷新通知", "request_notif_permission": "通知授权",
     "open_notification": "打开通知", "cancel_notification": "删除通知",
@@ -225,7 +257,15 @@ class QuickActions(QWidget):
     def __init__(self, manager, parent=None):
         super().__init__(parent)
         self.manager = manager
-        self._ime_busy = False       # 防止连点起一堆 adb 线程
+        self._ime_busy = False       # adb 兜底线程在跑（防止连点起一堆 adb）
+        # ---- #4（2026-10-26）：输入法两态 ----
+        # _ime_state：unknown=还没探测 / phonehub=手机当前默认是 PhoneHubIME /
+        #             prev=已切回（或本来就不是 PhoneHubIME）
+        # _prev_ime：切到 PhoneHub **之前**手机用的输入法 id（手机回执 `prev=` 给，
+        #            adb 兜底路径也会自己记）。用来做「⌨ 切换回 <名字>」的文案与切回目标。
+        self._ime_state = "unknown"
+        self._prev_ime = ""
+        self._ime_click_ts = 0.0     # 1.5 秒点击冷却（防连点刷手机）
         self.ime_done.connect(self._on_ime_worker_done)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -273,6 +313,7 @@ class QuickActions(QWidget):
         lay.addWidget(grid_card)
 
         self.ime_btn = _btn(self, "⌨ 切换到 PhoneHub 输入法", self._switch_ime, height=30)
+        self.ime_btn.setToolTip("在 PhoneHub 输入法与手机原有输入法之间切换")
         lay.addWidget(self.ime_btn)
 
         # ---- 输入文字到手机（2026-10-25 新增，#19）----
@@ -376,12 +417,91 @@ class QuickActions(QWidget):
         t0 = self._timed_out.pop(rid, None) if rid is not None else None
         if t0 is not None:
             late = "（迟到 %.1fs）" % max(time.monotonic() - t0, 0.0)
+        # ---- #4：输入法回执走专门的三句话（切换 / 切回 / 没有历史输入法）----
+        if cmd == "ime_switch":
+            text, good = self._ime_result_text(ok, msg, result, late)
+            if text:              # 空串 = 已经由兜底分支自己写过状态行，别清掉
+                self._update_cmd_status(text, good)
+            return
         label = CMD_LABELS.get(cmd, cmd)
         if ok:
             extra = "" if msg in ("", "already:true") else "（%s）" % msg
             self._update_cmd_status("✓ %s 成功%s%s" % (label, extra, late), True)
         else:
             self._update_cmd_status("✗ %s 失败%s：%s" % (label, late, msg or "未知原因"), False)
+
+    # ---------- #4：输入法两态（按钮文字 + 回执文案）----------
+    def _refresh_ime_btn(self):
+        """按 `_ime_state` 更新按钮文字（#4：切过去之后要显示「切换回 …」）。"""
+        try:
+            if self._ime_state == "phonehub":
+                label = _ime_label(self._prev_ime)
+                self.ime_btn.setText(
+                    ("⌨ 切换回 %s" % label) if label else "⌨ 切换回原有输入法")
+                self.ime_btn.setToolTip(
+                    "切回：%s" % (self._prev_ime or "手机上一款输入法"))
+            else:
+                self.ime_btn.setText("⌨ 切换到 PhoneHub 输入法")
+                self.ime_btn.setToolTip("切到 PhoneHub 输入法（可输入文字到手机）")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _ime_fields(result, msg):
+        """从回执里取出 (to, prev)：优先结构化字段，其次从 msg 里解析（兼容老/新格式）。"""
+        to = str((result or {}).get("to") or "")
+        prev = str((result or {}).get("prev") or "")
+        m = re.search(r"to=(phonehub|prev)", msg or "")
+        if not to and m:
+            to = m.group(1)
+        m2 = re.search(r"prev=([^\s;（）()]+)", msg or "")
+        if not prev and m2:
+            prev = m2.group(1)
+        return to, prev
+
+    def _ime_result_text(self, ok, msg, result, late):
+        """把 `ime_switch` 回执翻译成用户能懂的一句话（返回 (文本, 是否算成功)）。
+
+        ⚠️ 三种情况**必须分开说**（#4 的明确要求，别混成"切换失败"）：
+          `to=phonehub`  → 已切到 PhoneHub（并记住原输入法，按钮变「切换回 …」）
+          `to=prev`      → 已切回原输入法
+          `no_prev_ime`  → **没有**可切回的历史输入法（引导用户先手动选一次）
+        """
+        low = (msg or "").lower()
+        to, prev = self._ime_fields(result, msg)
+        if "no_prev" in low:
+            return ("✗ 没有可切回的历史输入法：请先在手机上手动选一次别的输入法，再点本按钮%s"
+                    % late, False)
+        if to == "phonehub":
+            if prev and prev != PHONE_IME_ID:
+                self._prev_ime = prev
+            self._ime_state = "phonehub"
+            self._refresh_ime_btn()
+            label = _ime_label(self._prev_ime or prev)
+            return ("✓ 已切到 PhoneHub 输入法%s%s"
+                    % ("（原：%s）" % label if label else "", late), True)
+        if to == "prev":
+            if prev:
+                self._prev_ime = prev
+            label = _ime_label(prev or self._prev_ime)
+            self._ime_state = "prev"
+            self._refresh_ime_btn()
+            return ("✓ 已切回 %s%s" % (label or "原有输入法", late), True)
+        # ---- 没有 to 字段（老 APK / 异常）----
+        if not ok and "no_permission" in low:
+            # 手机端没有 WRITE_SECURE_SETTINGS：文案说清楚，并自动走 adb 兜底
+            self._update_cmd_status("手机端没有改输入法的权限 → 改用 adb…%s" % late, None)
+            self._ime_adb_fallback()
+            return ("", None)          # 状态行已由上面那句接管
+        if ok:
+            # 手机端只说"成功"（老 APK）：乐观按"切到 PhoneHub"更新按钮
+            if self._ime_state in {"unknown", "prev"}:
+                self._ime_state = "phonehub"
+                self._refresh_ime_btn()
+            extra = "" if msg in ("", "already:true") else "（%s）" % msg
+            return ("✓ 切换输入法成功%s%s" % (extra, late), True)
+        return ("✗ 切换输入法失败%s：%s" % (late, msg or "未知原因"), False)
+
 
     def _send_volume(self):
         self._send("set_volume", {"volume": self.vol_slider.value()})
@@ -408,72 +528,107 @@ class QuickActions(QWidget):
             pass
 
     def _switch_ime(self):
-        """切到「PhoneHub 输入法」（幂等）。
+        """「切换输入法」按钮 —— **两态**（#4，2026-10-26 用户要求）。
 
-        两级策略：
-        1. **adb 可用 → 全自动**（`ime enable` + `ime set`，工程内 adb，不依赖 PATH）。
-           scrcpy 模式本身就要 adb，这条几乎总是能走通。
-        2. **adb 不通 → 交给手机端**（`ime_switch`）：新版 APK 若已 `pm grant
-           WRITE_SECURE_SETTINGS` 会直接切成默认；没授权则弹系统选择器并把
-           `no_permission` 回执显示在状态行。
+        用户原话：「切到 PhoneHub 输入法后，按钮应变成『切换回原有输入法』」。
 
-        ⚠️ 2026-10-26（bg-panel P3 审出的 R1）：本函数**立即返回**，adb 那几步
-        （`adb devices` 5s + `ime enable/set` 各 8s + `settings get` 8s ≈ 29 秒上限）
-        全部丢进后台线程。以前是同步跑：adb 离线/手机没连时点一下控制面板就"未响应"。
+        分工（和 phone-ui 在 Round2 定的契约）：
+          · **主路 = 手机端**：只发一条 `ime_switch`。手机自己记着"切过来之前是哪个
+            输入法"（`ime_prefs/ime_prev_default`），当前是 PhoneHubIME 就切回它、
+            否则先记下当前再切到 PhoneHubIME。回执 `msg` 里带
+            `to=phonehub|prev;prev=<id>`，本函数按它更新按钮文字。
+          · **兜底 = adb**：只有回执明确 `no_permission`（手机端没有
+            WRITE_SECURE_SETTINGS、改不了默认输入法）时，才起后台线程用工程内 adb
+            去 `ime set`（R1 已线程化，不会卡 UI）。
+          · `no_prev_ime`（手机没记录到"原来的输入法"）单独一句话，不和"切换失败"混。
         """
+        now = time.monotonic()
+        left = 1.5 - (now - getattr(self, "_ime_click_ts", 0.0))
+        if left > 0:
+            self._update_cmd_status("刚点过，等手机回执…", None)
+            return
+        self._ime_click_ts = now
+        # 状态行的"已发送/成功/失败/无响应"全由回执通道（_send + on_cmd_result）负责
+        self._send("ime_switch")
+
+    def _ime_adb_fallback(self):
+        """手机端回执 `no_permission` 时的兜底：用 adb 直接改默认输入法（后台线程）。"""
         if self._ime_busy:
-            self._update_cmd_status("正在切换输入法…（上一次还没结束）", None)
+            self._update_cmd_status("正在用 adb 切换输入法…（上一次还没结束）", None)
             return
         self._ime_busy = True
-        self._update_cmd_status("正在切换输入法…", None)
-        threading.Thread(target=self._ime_switch_worker, daemon=True).start()
+        want_back = (self._ime_state == "phonehub")
+        self._update_cmd_status(
+            "手机端没有权限 → 改用 adb %s…" % ("切回原输入法" if want_back else "切到 PhoneHub 输入法"),
+            None)
+        threading.Thread(target=self._ime_switch_worker, args=(want_back,), daemon=True).start()
 
-    def _ime_switch_worker(self):
-        """后台线程：只做阻塞的 adb/网络动作，**不碰任何控件**。
+    def _ime_switch_worker(self, want_back=False):
+        """后台线程：只做阻塞的 adb 动作，**不碰任何控件**。
 
         结果通过 `ime_done` 信号交回主线程（Qt 自动 QueuedConnection）。
-        兜底逻辑（`_send("ime_switch")`，会更新状态行 + 起 QTimer 超时）必须在
-        主线程做，所以这里只发一个 "fallback" 事件，由 `_on_ime_worker_done` 调。
         """
         try:
-            ok = self._ime_via_adb()
+            res = self._ime_via_adb(want_back)
         except Exception as e:                                   # pragma: no cover
-            ok = None
+            res = ("adb_unavailable", "")
             try:
-                self.manager.log("[控制面板] 切换输入法异常: %r" % (e,))
+                self.manager.log("[控制面板] adb 切换输入法异常: %r" % (e,))
             except Exception:
                 pass
-        if ok is True:
-            self.ime_done.emit(("ok", "✓ 已切到 PhoneHub 输入法（adb）"))
-        elif ok is False:
-            self.ime_done.emit(("fallback", "adb 切换失败 → 改由手机端尝试…"))
-        else:
-            # None = adb 不可用（没连上/找不到 adb）→ 直接回退手机端，文案说清楚
-            self.ime_done.emit(("fallback", "adb 不可用 → 改由手机端尝试…"))
+        self.ime_done.emit(res)
 
     def _on_ime_worker_done(self, payload):
-        """主线程：落地后台线程的结果（这里是唯一碰控件的地方）。"""
+        """主线程：落地 adb 兜底的结果（这里是唯一碰控件的地方）。"""
         self._ime_busy = False
         try:
-            kind, text = payload
+            kind, arg = payload
         except Exception:                                         # pragma: no cover
             return
-        if kind == "ok":
-            self._update_cmd_status(text, True)
-            return
-        self._update_cmd_status(text, False if kind == "fail" else None)
-        if kind == "fallback":
-            try:
-                self._send("ime_switch")      # 主线程：内部会更新状态行 + 起 3s 超时
-            except Exception:                                     # pragma: no cover
-                pass
+        arg = arg or ""
+        if kind == "to_phonehub":
+            if arg and arg != PHONE_IME_ID:
+                self._prev_ime = arg
+            self._ime_state = "phonehub"
+            self._refresh_ime_btn()
+            label = _ime_label(self._prev_ime)
+            self._update_cmd_status(
+                "✓ 已切到 PhoneHub 输入法（adb）" + ("，原：%s" % label if label else ""), True)
+        elif kind == "already_phonehub":
+            if arg and arg != PHONE_IME_ID:
+                self._prev_ime = arg
+            self._ime_state = "phonehub"
+            self._refresh_ime_btn()
+            self._update_cmd_status("手机当前就是 PhoneHub 输入法（adb 核对）", True)
+        elif kind == "to_prev":
+            self._ime_state = "prev"
+            self._prev_ime = arg or self._prev_ime
+            self._refresh_ime_btn()
+            self._update_cmd_status("✓ 已切回 %s（adb）" % (_ime_label(arg) or arg), True)
+        elif kind == "already_prev":
+            self._ime_state = "prev"
+            self._update_cmd_status("手机当前就是 %s（adb 核对）" % (_ime_label(arg) or arg), True)
+        elif kind == "no_prev":
+            # ⚠️ 「没有历史输入法」≠「切换失败」：单独一句话（#4 的明确要求）
+            self._update_cmd_status(
+                "没有可切回的历史输入法：请先在手机上手动选一次别的输入法，再点本按钮", False)
+        elif kind == "failed":
+            self._update_cmd_status(
+                "✗ adb 切换没生效（当前：%s）" % (_ime_label(arg) or arg or "未知"), False)
+        else:                       # adb_unavailable
+            self._update_cmd_status(
+                "✗ adb 不可用，且手机端没有 WRITE_SECURE_SETTINGS —— 请在手机上手动选输入法", False)
 
-    def _ime_via_adb(self):
-        """用工程内 adb 把手机默认输入法切成 PhoneHubIME。
+    def _ime_via_adb(self, want_back=False):
+        """用工程内 adb 改手机默认输入法（**兜底路径**，只在手机端 no_permission 时用）。
 
-        @return True=成功；False=执行了但没生效；None=adb 不可用（调用方回退手机端）
+        @param want_back True=切回 `self._prev_ime`；False=切到 PhoneHubIME
+        @return (kind, detail)：
+            ("to_phonehub", 原输入法id) / ("already_phonehub", 当前id) /
+            ("to_prev", 目标id) / ("already_prev", 当前id) /
+            ("no_prev", "") / ("failed", 当前id) / ("adb_unavailable", "")
 
-        ⚠️ 本函数是**阻塞**的（4 次子进程，上限约 29s），只能在后台线程调
+        ⚠️ 本函数是**阻塞**的（最多 4 次子进程，上限约 29s），只能在后台线程调
         —— 见 `_ime_switch_worker`。另外必须带 `creationflags=_CREATE_NO_WINDOW`，
         否则 pythonw 主程序里会闪黑框（R2）。
         """
@@ -483,7 +638,7 @@ class QuickActions(QWidget):
             adb_exe = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                    "adb", "adb.exe")
         if not adb_exe or not os.path.exists(adb_exe):
-            return None
+            return ("adb_unavailable", "")
 
         def _sh(*args):
             r = subprocess.run([adb_exe, "shell"] + list(args),
@@ -497,13 +652,32 @@ class QuickActions(QWidget):
                                  creationflags=_CREATE_NO_WINDOW).stdout
             dev = dev.replace("offline", "").replace("unauthorized", "")
             if "device" not in dev:
-                return None
-            _sh("ime", "enable", PHONE_IME_ID)
-            _sh("ime", "set", PHONE_IME_ID)
+                return ("adb_unavailable", "")
             cur = _sh("settings", "get", "secure", "default_input_method")
-            return cur == PHONE_IME_ID
+            if not want_back:
+                if cur == PHONE_IME_ID:
+                    return ("already_phonehub", cur)
+                _sh("ime", "enable", PHONE_IME_ID)
+                _sh("ime", "set", PHONE_IME_ID)
+                now = _sh("settings", "get", "secure", "default_input_method")
+                if now == PHONE_IME_ID:
+                    return ("to_phonehub", cur)      # cur = 切之前那个（可能为空）
+                return ("failed", now)
+            # ---- 切回原有输入法 ----
+            target = (getattr(self, "_prev_ime", "") or "").strip()
+            if not target:
+                return ("no_prev", "")
+            if cur == target:
+                return ("already_prev", cur)
+            _sh("ime", "enable", target)
+            _sh("ime", "set", target)
+            now = _sh("settings", "get", "secure", "default_input_method")
+            if now == target:
+                return ("to_prev", target)
+            return ("failed", now)
         except Exception:
-            return None
+            return ("adb_unavailable", "")
+
 
     def set_volume_max(self, vmax):
         """手机端上报的媒体音量满格值（有的 ROM 是 15，有的是 25/30）。"""
@@ -744,6 +918,19 @@ class NotifPanel(QWidget):
         self.manager = manager
         self.active = {}                 # key -> notif
         self._notif_access = None        # None=还不知道；False=手机没开通知使用权
+        # ---- #3（2026-10-26）：限流 + 状态机 ----
+        # 用户原话：「手机端未授权时无法显示任何内容或很慢；点一下刷新闪过去一堆不知名窗口」。
+        # 三个真因（都在本类内，已按代码路径核实）：
+        #   ① `_notif_access` 初始是 None，而 `_apply_visibility()` 在 None 时把**整块**隐藏
+        #      → 面板刚打开（首次创建，还没收到手机的 status 上报）时**连"未授权"提示都没有**，
+        #      用户看到的就是"没有内容"；手机的 status 是 5 秒一轮，所以"很慢"。
+        #   ② 已知未授权时点「刷新」仍然下发 `get_active_notifications`，白等 3 秒超时 → 更慢。
+        #   ③ 「去授予」没有冷却：用户连点 → 手机端反复 `startActivity(通知使用权设置页)`
+        #      → 手机上（投屏窗口里）**反复闪系统设置页** = "一堆不知名窗口"。
+        self._last_refresh_ts = 0.0      # 上次**手动**点「刷新」下发命令的时刻（30s 节流）
+        self._last_auto_ts = 0.0         # 上次**打开面板自动**探测权限的时刻（独立节流）
+        self._last_perm_ts = 0.0         # 上次「去授予」的时刻（3s 冷却）
+        self._perm_busy_until = 0.0      # 「去授予」按钮禁用截止时刻
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -773,8 +960,10 @@ class NotifPanel(QWidget):
         self.perm_label = BodyLabel("未授予通知使用权，收不到手机通知", self.perm_row)
         self.perm_label.setWordWrap(True)
         pl.addWidget(self.perm_label, 1)
-        self.perm_btn = _btn(self.perm_row, "去授予", self._request_perm, height=26)
-        self.perm_btn.setFixedWidth(64)
+        self.perm_btn = _btn(self.perm_row, "去手机授予", self._request_perm, height=26)
+        self.perm_btn.setFixedWidth(88)
+        # 文案自解释（#3）：用户会把"手机跳设置页"误当成"电脑弹了一堆窗口"
+        self.perm_btn.setToolTip("会让手机跳到「通知使用权」设置页，然后在里面开启 PhoneHub")
         pl.addWidget(self.perm_btn)
         self.perm_row.setVisible(False)
         lay.addWidget(self.perm_row)
@@ -795,7 +984,11 @@ class NotifPanel(QWidget):
         self.scroll.setWidget(self.body)
         lay.addWidget(self.scroll, 1)
 
-        self.setVisible(False)           # 没通知就不显示
+        # #3（2026-10-26）：构造完先按"状态未知"摆一次 —— 以前这里直接
+        # `setVisible(False)`，于是面板刚打开、手机还没上报 notif_access 的那几秒里
+        # **整块通知区连提示条都不显示**（用户："未授权时无法显示任何内容"）。
+        # 现在未知状态显示「正在检查手机通知权限…」，一旦手机上报就自动切换。
+        self._apply_visibility()
 
     # ---------- 数据 ----------
     def on_notification(self, n):
@@ -904,6 +1097,49 @@ class NotifPanel(QWidget):
         self._notif_access = bool(ok)
         self._apply_visibility()
 
+    # ---------- #3：未授权/未知时的空状态 + 限流 ----------
+    def _perm_texts(self):
+        """按当前已知状态给出（提示文案, 按钮文案）。
+
+        `_notif_access` 三态：
+          None  → **还不知道**（面板刚打开、手机还没上报）→ 立刻给"正在检查"，别整块隐藏；
+          False → 明确未授权 → 告诉用户点哪儿开；
+          True  → 已授权，提示条隐藏（没通知时整块也隐藏，遵循"别显示无"的要求）。
+        """
+        if self._notif_access is False:
+            return ("手机未授予通知使用权 —— 点右边按钮，手机会跳到「通知使用权」设置页，"
+                    "在里面把 PhoneHub 打开",
+                    "去手机授予")
+        return ("正在检查手机通知权限…（也可以点「刷新」立刻检查）", "刷新")
+
+    def ensure_state(self, max_age=30.0):
+        """面板打开/切回来时调一次：**只在状态未知时**问一遍手机（30s 节流）。
+
+        为什么不是每次打开都发：手机的 status 上报是 5 秒一轮、本来就带
+        `notif_access`；若每次进面板都发一轮 `get_active_notifications`，
+        未授权时每条都要等回执（旧实现还会 3 秒超时）→ 用户感觉"很慢/一直在转"。
+        这里只在**真的不知道**时发一次，且 30 秒内不重复。
+        """
+        if self._notif_access is not None:
+            return False
+        now = time.monotonic()
+        # ⚠️ 自动探测用**独立**的时间戳：不能占用手动「刷新」的 30 秒配额，
+        #    否则用户一打开面板就点了刷新，会被自己的自动探测节流掉（很突兀）。
+        if now - self._last_auto_ts < max_age:
+            return False
+        self._last_auto_ts = now
+        self._log("[通知] 状态未知 → 打开面板时问一次手机（30s 节流）")
+        self._send_cmd("get_active_notifications")
+        return True
+
+    def _send_cmd(self, cmd):
+        """统一出口：优先走带回执的通道（`send_cb`），没有就直接用 manager。"""
+        cb = getattr(self, "send_cb", None)
+        if cb is not None:
+            cb(cmd)
+        else:
+            self.manager.send_command(cmd)
+
     def _refresh_notifications(self):
         """点「刷新」：主动向手机要一遍当前所有活动通知。
 
@@ -913,16 +1149,33 @@ class NotifPanel(QWidget):
 
         刷新**不清空现有列表**：手机会逐条重发，重复的 key 由 `_sync_cards`
         原地更新（不重建），所以看起来只是内容刷新，不会闪。
+
+        ⚠️ 2026-10-26（#3）加了两道闸：
+          ① **已知未授权就直接给结论**，不再白发一条命令等 3 秒超时（"很慢"的一半原因）；
+          ② **30 秒节流**：连点刷新不会每次都下发（否则自己把自己刷成"无响应"）。
         """
+        now = time.monotonic()
+        # 诊断日志（#3）：用户复现"刷新很慢/闪窗口"时，能对齐 PC 发了几次、手机回了几次。
+        self._log("[通知] 刷新点击 notif_access=%s（30s 节流）" % self._notif_access)
+        if self._notif_access is False:
+            # 已知未授权：立刻出结论 + 把「去授予」摆到用户眼前，**不发命令**
+            self._apply_visibility()
+            self._flash("手机未授予通知使用权")
+            try:
+                self.perm_btn.setFocus()
+            except Exception:
+                pass
+            return
+        left = 30.0 - (now - self._last_refresh_ts)
+        if left > 0:
+            self._flash("刚刷新过，%.0f 秒后才能再刷" % max(left, 1.0))
+            return
+        self._last_refresh_ts = now
         self._log("[通知] 手动刷新")
         try:
-            cb = getattr(self, "send_cb", None)
-            if cb is not None:
-                # 走带回执的通道：手机端没给通知使用权时会回 ok=false + no_notif_access，
-                # 左栏状态行直接显示原因（#20：不再把用户弹到系统设置页）。
-                cb("get_active_notifications")
-            else:
-                self.manager.send_command("get_active_notifications")
+            # 走带回执的通道：手机端没给通知使用权时会回 ok=false + no_notif_access，
+            # 左栏状态行直接显示原因（#20：不再把用户弹到系统设置页）。
+            self._send_cmd("get_active_notifications")
             self._flash("已请求刷新")
         except Exception as e:
             self._log("[通知] 刷新下发失败: %s" % e)
@@ -933,26 +1186,49 @@ class NotifPanel(QWidget):
 
         手机端已有 `request_notif_permission` 指令做这件事（会 startActivity 到
         ACTION_NOTIFICATION_LISTENER_SETTINGS），这里直接复用，不另造一套。
+
+        ⚠️ 2026-10-26（#3）：**必须冷却**。以前连点几次 → 手机连开好几个设置页，
+        在投屏窗口里就是用户说的"闪过去一堆不知名窗口"。现在 3 秒冷却 + 期间按钮禁用，
+        并明确提示"请看手机屏幕"。
         """
+        now = time.monotonic()
+        if now < self._perm_busy_until:
+            self._flash("已请求过了，请看手机屏幕")
+            return
+        self._perm_busy_until = now + 3.0
+        self._last_perm_ts = now
         try:
-            cb = getattr(self, "send_cb", None)
-            if cb is not None:
-                cb("request_notif_permission")
-            else:
-                self.manager.send_command("request_notif_permission")
+            self.perm_btn.setEnabled(False)
+            QTimer.singleShot(3000, lambda: self.perm_btn.setEnabled(True))
         except Exception:
             pass
+        try:
+            self._send_cmd("request_notif_permission")
+            self._flash("已请求：请在手机上打开 PhoneHub")
+        except Exception as e:
+            self._log("[通知] 授权请求下发失败: %s" % e)
+            self._flash("请求失败")
 
     def _apply_visibility(self):
         denied = self._notif_access is False
+        unknown = self._notif_access is None
         n = len(self.active)
-        self.perm_row.setVisible(denied)
-        self.scroll.setVisible(not denied)
+        # 提示条：未授权 → 「去授予」；未知 → 「正在检查…」+「刷新」（#3：别整块隐藏）
+        show_perm = denied or unknown
+        if show_perm:
+            text, btn = self._perm_texts()
+            try:
+                self.perm_label.setText(text)
+                self.perm_btn.setText(btn)
+            except Exception:
+                pass
+        self.perm_row.setVisible(show_perm)
+        self.scroll.setVisible(not show_perm)
         # ⚠️ 「展开/收起」按钮的显隐**不在这里管**：它取决于「实测折叠后剩几条」，
         #    只有 _rebuild() 算得出来。这里再 setVisible 会把它覆盖掉（曾导致
         #    明明折叠了却不出现按钮）。_rebuild 末尾会调本方法，所以顺序无害。
-        # 没权限 → 整块留着（要显示提示条）；有权限但没通知 → 整块隐藏
-        self.setVisible(denied or n > 0)
+        # 没权限/未知 → 整块留着（要显示提示条）；已授权但没通知 → 整块隐藏（"别显示无"）
+        self.setVisible(show_perm or n > 0)
 
     def _rebuild(self):
         """全量重建通知列表（保留是为了自检/清空后手动调用）。
@@ -1364,3 +1640,10 @@ class ControlPanel(QWidget):
         # 打开时拉一次应用列表（没连手机就什么也不做，别报错）
         if not self.launcher._loaded:
             QTimer.singleShot(300, self.launcher.request)
+        # 通知权限状态：只有**还不知道**时才问手机（内部 30s 节流，见 #3）。
+        # 手机的 status 上报 5 秒一轮、本来就带 notif_access，所以绝大多数情况下
+        # 这里会直接 return，不会白发命令。
+        try:
+            self.notifs.ensure_state()
+        except Exception:
+            pass
