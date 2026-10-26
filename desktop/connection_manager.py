@@ -1063,15 +1063,27 @@ class ConnectionManager(QObject):
                 # 所以这里**拿曲库的图替换掉**手机那张，查不到才回退用手机的。
                 # 必须在这里换（而不是面板里换）：面板拿到的就该是最终结果，
                 # 否则 UI 层要关心"这图哪来的"，两条来源会混。
+                #
+                # ★ 2026-10-26（用户 #4"我歌曲封面呢？"）：
+                #   两个真 bug 都在这段里：
+                #   ① 原来用 `cover_base64(..., _orig)` —— 曲库查不到时它会**把手机那张
+                #      原样返回**，于是"曲库到底有没有"这个事实被抹掉了，日志只能靠
+                #      "长度变了没"去猜，猜不准（手机给 0 字节时恒等于"采用[手机]"）。
+                #      现在改用 `library_cover()`：只报曲库结果，回退策略在本函数里显式决定。
+                #   ② 日志里 `采用[手机] 0 字节` 其实是**一张图都没有**（手机没给封面、
+                #      曲库也没匹配到），用户看到的"封面丢了"就是这个状态的误读。
+                #      现在这种状态明确记成 `采用[无]`，并注明"曲库未命中"。
+                _phone_len = -1                   # -1 = 曲库模块不可用
+                _lib = ""
                 try:
-                    from media_library import cover_base64 as _lib_cover
+                    from media_library import library_cover as _lib_cover
                     body = dict(body or {})
                     _orig = body.get('thumbnail') or ''
-                    _better = _lib_cover(body.get('title', ''), body.get('artist', ''),
-                                         body.get('album', ''), _orig)
-                    if _better:
-                        body['thumbnail'] = _better
                     _phone_len = len(_orig)
+                    _lib = _lib_cover(body.get('title', ''), body.get('artist', ''),
+                                      body.get('album', '')) or ""
+                    # 曲库有图就用曲库的（更清晰）；没有就原样保留手机那张
+                    body['thumbnail'] = _lib or _orig
                 except Exception:
                     _phone_len = -1                # 曲库模块不可用
 
@@ -1080,13 +1092,21 @@ class ConnectionManager(QObject):
                 # 落一条日志：面板不显示时，靠它区分「没收到」和「收到了没渲染」
                 # （手机只在曲目/播放态变化时上报，所以这条不会刷屏）
                 try:
-                    _src = "曲库" if (_phone_len >= 0 and
-                                      len(body.get('thumbnail') or '') != _phone_len
-                                      ) else "手机"
-                    self.log("[正在播放] 收到: %s / %s（手机 %d 字节 -> 采用[%s] %d 字节, playing=%s）" % (
+                    if _lib:
+                        _src = "曲库"
+                    elif _phone_len > 0:
+                        _src = "手机"
+                    else:
+                        _src = "无"
+                    _final = len(body.get('thumbnail') or '')
+                    _hint = ""
+                    if _phone_len == -1:
+                        _hint = "  ← 曲库模块不可用"
+                    elif not _lib and _phone_len <= 0:
+                        _hint = "  ← 曲库未匹配到，手机也没给封面"
+                    self.log("[正在播放] 收到: %s / %s（手机 %d 字节 -> 采用[%s] %d 字节, playing=%s）%s" % (
                         body.get('title', ''), body.get('artist', ''),
-                        _phone_len, _src, len(body.get('thumbnail') or ''),
-                        body.get('playing')))
+                        _phone_len, _src, _final, body.get('playing'), _hint))
                 except Exception:
                     pass
                 self.now_playing_received.emit(body)

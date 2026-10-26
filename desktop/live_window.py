@@ -1290,7 +1290,10 @@ class MirrorView(QLabel):
         self.setObjectName("liveHint")
         # 2026-10-25：最小高度 360 比「chrome + 横屏画布」还高，
         # 会让 Qt 把上下两栏挤成 0 高（用户看到的'栏没了'）。降到 120。
-        self.setMinimumSize(240, 120)
+        # ★ 2026-10-26（用户 #1）：宽也从 240 降到 120 —— 画布的最小宽会**顶住**
+        #   窗口不允许变窄，竖屏按视频比例算出来只要 ~226 宽，240 的下限会让画布
+        #   比窗口还宽（横向溢出）且比例对不上。画布尺寸始终由 `_fit_window_to()` 决定。
+        self.setMinimumSize(120, 120)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._pix = None
         self._down = None           # (x, y, t) 鼠标按下状态，用于判定点击 vs 拖动
@@ -1372,7 +1375,10 @@ class LiveWindow(QWidget):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
         # 2026-10-25：最小高度 = 上下两栏 + 一张矮画布（180 = 媒体面板最小高）。
         # 原来写死 360，横屏时画布只要 ~222 高，360 的底会把两栏压掉。
-        self.setMinimumSize(240, self.CHROME_H + 180)
+        # ★ 2026-10-26（用户 #1"窗口太高"）：最小**宽**从 240 收到 200 ——
+        #   240 会把竖屏画布的宽钳住，导致高度下不来（见 `_fit_window_to`）。
+        #   底栏两行在这个宽度下仍能排下（文本用 `_FitLabel` 自动缩字号）。
+        self.setMinimumSize(200, self.CHROME_H + 180)
         self.resize(420, 920)
         self._topmost = False
         self._fullscreen = False
@@ -2036,6 +2042,11 @@ class LiveWindow(QWidget):
     #: ║   转屏重摆 / 用户拖过就不抢）全部照旧，无需改任何其它代码。                 ║
     #: ╚══════════════════════════════════════════════════════════════════════════╝
     CANVAS_REFIT_GAP_PX = 6
+    #: 画布高上限 = **屏幕可用区高** × 这个比例（`_fit_window_to()` 用）。
+    #: 2026-10-26（用户 #1）：原来等效于"用满屏高"，在 1366x768 的机器上窗口
+    #: ≈715px 高、几乎顶天立地 → 用户"依然有点高"。0.70 → ≈570px（78% 屏高）。
+    #: 这一项只影响**初始/重排**时的窗口高度，用户手动拖过窗口尺寸后不再自动改。
+    CANVAS_H_OF_AVAIL = 0.70
     #: 视频编码尺寸的短边对齐粒度（scrcpy 服务端会把宽高对齐到 8 再交给编码器）
     VIDEO_WH_ALIGN = 8
     #: scrcpy 窗口**稳定**这么久之后，才把它记成"可信的自然比例"（兜底用）
@@ -5840,13 +5851,26 @@ class LiveWindow(QWidget):
         max_client_w = max(avail_w - frame_w, 120)
         # 画布可用高 = 客户区高 − 上下两栏；再留 2% 呼吸（贴边时底栏容易被任务栏/边框吃掉）
         max_canvas_h = max(int((max_client_h - chrome_h) * 0.98), 120)
+        # ★ #1（2026-10-26 用户："scrcpy 下的手机屏幕依然有点高，再让窗口等比例矮一些"）
+        #   上面那个 0.98 会让画布**用满**屏高：用户这块屏是 1366x768（扣任务栏后
+        #   可用高 728），画布 ≈602、窗口外层 ≈715 → 几乎顶天立地，看着"太高"。
+        #   这里再压一道与屏高挂钩的上限（同时按比例收窄，画面比例不变、四边无黑边）。
+        #   0.70 → 画布 ≈488、窗口 ≈570（约 78% 屏高）。**想更矮就调小这个数**
+        #   （0.62 ≈432）；想回到"几乎占满"就改成 1.0（等价于旧行为）。
+        _cap_h = max(int(max_client_h * self.CANVAS_H_OF_AVAIL), 120)
+        max_canvas_h = max(min(max_canvas_h, _cap_h), 120)
         target_h = min(max_canvas_h, 1000)
         max_w = int(max_client_w * 0.6)
-        target_w = int(target_h * fw / float(fh)) + 2
+        target_w = int(round(target_h * fw / float(fh)))
         if target_w > max_w:                 # 横屏：受屏幕宽度限制，按宽度反算高度
             target_w = max_w
-            target_h = max(int(target_w * fh / float(fw)), 200)
-        target_w = max(target_w, 240)
+            target_h = max(int(round(target_w * fh / float(fw))), 200)
+        # 宽度下限（防止极扁的画布算出几像素宽）。原来写 240 —— 但 240 也是**窗口**
+        # 的最小宽度，竖屏 1440p 档画布高 488 时理论宽只有 226，被抬到 240 就**破了比例**
+        # （画布 240x488 = 0.492 vs 视频 0.461 → 左右各留 9px 黑边，再被"空隙检测"误判）。
+        # 现在：下限 200，且宽被抬高时**高度跟着重算**，比例始终精确（见下一行）。
+        target_w = max(target_w, 200)
+        target_h = int(round(target_w * fh / float(fw)))
         # chrome 按**当前真实可见**的两栏算（#18 关掉顶栏时是 61，不再是常量 87）
         target_h = target_h + chrome_h
         target_h = min(target_h, max_client_h)   # 再夹一次：客户区绝不能比可用区还高

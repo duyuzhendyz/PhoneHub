@@ -909,10 +909,18 @@ _rx_tot = {
     "audio_chunks": 0, "audio_bytes": 0,
     "dropped_frames": 0, "dropped_bytes": 0,
     "last_kind": "none", "last_video_ts": 0.0, "first_video_ts": 0.0,
+    # ★ 2026-10-26（用户 #2，配套 desktop/rx_monitor.py）：
+    #   "当前这一帧有多大"必须由服务端给 —— 客户端从 `/status` 只拿得到速率。
+    #   `last_frame_bytes` 是**最近一次 `/upload` 请求体**的字节数（H.264 路径下
+    #   一次 POST 可能含多帧 NAL，所以它是"一批"的大小，也是手机真实发出的量）；
+    #   `last_frame_w/h` 来自手机头 `X-Frame-W/H`（编码器实际输出尺寸）。
+    "last_frame_bytes": 0, "last_frame_w": 0, "last_frame_h": 0,
+    "last_frame_kind": "none", "last_frame_ts": 0.0,
+    "last_audio_bytes": 0, "last_audio_ts": 0.0,
 }
 
 
-def _rx_note_video(nbytes, kind):
+def _rx_note_video(nbytes, kind, w=0, h=0):
     """记一次 `/upload`（画面批次）。**必须在收不收的判断之前调用**。"""
     global _rx_tot
     now = time.monotonic()
@@ -923,6 +931,15 @@ def _rx_note_video(nbytes, kind):
         _rx_tot["video_bytes"] += n
         _rx_tot["last_kind"] = kind
         _rx_tot["last_video_ts"] = now
+        _rx_tot["last_frame_bytes"] = n
+        _rx_tot["last_frame_kind"] = kind
+        _rx_tot["last_frame_ts"] = now
+        try:
+            if int(w or 0) > 0 and int(h or 0) > 0:
+                _rx_tot["last_frame_w"] = int(w)
+                _rx_tot["last_frame_h"] = int(h)
+        except Exception:
+            pass
         if not _rx_tot["first_video_ts"]:
             _rx_tot["first_video_ts"] = now
 
@@ -947,6 +964,8 @@ def _rx_note_audio(nbytes):
         _rx_audio.append((now, n))
         _rx_tot["audio_chunks"] += 1
         _rx_tot["audio_bytes"] += n
+        _rx_tot["last_audio_bytes"] = n
+        _rx_tot["last_audio_ts"] = now
 
 
 def _rx_snapshot():
@@ -967,20 +986,36 @@ def _rx_snapshot():
             d_frames = len(_rx_dropped)
             tot = dict(_rx_tot)
         last_ts = tot.get("last_video_ts") or 0.0
+        last_a_ts = tot.get("last_audio_ts") or 0.0
         return {
             "window_s": RX_WINDOW_S,
             "video_bytes_per_s": round(v_bytes / RX_WINDOW_S, 1),
             "audio_bytes_per_s": round(a_bytes / RX_WINDOW_S, 1),
             "video_frames": v_frames,
+            "video_frames_per_s": round(v_frames / RX_WINDOW_S, 2),
+            "audio_chunks": a_chunks,
+            "audio_chunks_per_s": round(a_chunks / RX_WINDOW_S, 2),
             "video_frames_total": tot["video_frames"],
             "video_bytes_total": tot["video_bytes"],
-            "audio_chunks": a_chunks,
+            "audio_chunks_total": tot["audio_chunks"],
             "audio_bytes_total": tot["audio_bytes"],
             "video_codec": v_kind,
             "video_dropped_bytes_per_s": round(d_bytes / RX_WINDOW_S, 1),
             "video_dropped_frames": d_frames,
             "video_dropped_frames_total": tot["dropped_frames"],
             "last_video_age": (round(now - last_ts, 2) if last_ts else None),
+            # ★ #2（2026-10-26）：给 desktop/rx_monitor.py 用的"当前这一帧"信息
+            "last_frame_bytes": tot.get("last_frame_bytes", 0),
+            "last_frame_kind": tot.get("last_frame_kind", "none"),
+            "last_frame_w": tot.get("last_frame_w", 0),
+            "last_frame_h": tot.get("last_frame_h", 0),
+            "last_frame_age": (round(now - (tot.get("last_frame_ts") or 0), 2)
+                               if tot.get("last_frame_ts") else None),
+            "avg_frame_bytes": (int(tot["video_bytes"] / tot["video_frames"])
+                                if tot["video_frames"] else 0),
+            "last_audio_bytes": tot.get("last_audio_bytes", 0),
+            "last_audio_age": (round(now - last_a_ts, 2) if last_a_ts else None),
+            "total_bytes_per_s": round((v_bytes + a_bytes) / RX_WINDOW_S, 1),
         }
     except Exception as e:
         return {"error": str(e)}
@@ -2857,7 +2892,14 @@ def upload_frame():
     _rx_kind = ("h264" if request.headers.get("X-H264") == "1"
                 else "tiles" if request.headers.get("X-Tiles") else "jpeg")
     if data:
-        _rx_note_video(len(data), _rx_kind)
+        # ★ #2（2026-10-26）：头部带的是**编码器实际输出尺寸**（已 4/8 对齐），
+        #   给 rx_monitor 显示"当前这一帧 664x1440"用；老 APK 没有这两个头 → 0，显示成未知。
+        try:
+            _fw = int(request.headers.get("X-Frame-W") or 0)
+            _fh = int(request.headers.get("X-Frame-H") or 0)
+        except (TypeError, ValueError):
+            _fw = _fh = 0
+        _rx_note_video(len(data), _rx_kind, _fw, _fh)
 
     # ⛔ 2026-10-23：scrcpy 链路下画面由 PC 端 scrcpy 提供，手机不传帧；
     #   这一层是给"手机还在传帧"的情况兜底的 —— 别让服务端白跑 ffmpeg 解码。
