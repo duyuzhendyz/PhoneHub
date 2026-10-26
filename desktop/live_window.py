@@ -1407,11 +1407,13 @@ class LiveWindow(QWidget):
         # 之后按键走 keyPressEvent 转发给手机），按用户要求收进顶栏。
         self.kbd_btn = _FlatButton("⌨", self.focus_keyboard)
         self.kbd_btn.setToolTip(
-            "键盘输入：把键盘焦点交给投屏窗口，之后直接打字 = 打到手机里")
+            "键盘输入：把键盘焦点交给投屏窗口，之后直接打字 = 打到手机里"
+            "（也可按 Ctrl+Alt+T 直接在任意焦点下输入）")
         bar_lay.addWidget(self.kbd_btn, 0)
         # 📌 置顶：**全窗口唯一的一个**（#15 把底栏那个重复的合并进来了）
         self.pin_btn = _FlatButton("📌 置顶", self.toggle_topmost)
-        self.pin_btn.setToolTip("置顶：窗口一直保持最前（再点一次取消，快捷键 t）")
+        self.pin_btn.setToolTip(
+            "置顶：窗口一直保持最前（再点一次取消，快捷键 t；Ctrl+Alt+M 也可切换）")
         bar_lay.addWidget(self.pin_btn, 0)
         root.addWidget(bar_row, 0)
         # 贴条模式要把它藏起来 —— 用户只要**下面那两排按钮**
@@ -2826,6 +2828,14 @@ class LiveWindow(QWidget):
     #: 电脑键盘是否直接打进手机（见 _start_scrcpy 里的 --keyboard= 说明）
     _kbd_mode = "sdk"
 
+    #: 热键注册失败时，toast 里给的"还能怎么办"提示（按 id 索引）。
+    #: 用户 #7 的原始抱怨是"按了没反应"——失败必须让用户能自查，而不是静默失败。
+    _HOTKEY_FAIL_HINT = {
+        1: "，或用窗口顶栏的 ⌨ 按钮",
+        2: "，或点一下窗口再试一次",
+        3: "，或点窗口顶栏的 📌 按钮",
+    }
+
     # ── #7 全局热键：注册 / 注销 / 分发（焦点无关的输入入口）──────────────
 
     def _hotkey_apis(self):
@@ -2852,6 +2862,12 @@ class LiveWindow(QWidget):
         `toggle_topmost()` / 贴条换标志都会重建 hwnd —— 旧注册会跟着旧窗口一起失效，
         所以每次 showEvent 都调一次这里（hwnd 没变时是 no-op）。
         返回：是否至少注册成功 1 个。
+
+        #7 补充（Lead 2026-10-26 拍板）：**注册失败要给用户一次 toast**。
+        用户原始抱怨就是"按了没反应"——如果刚好撞上组合键被别的程序占用，静默失败
+        等于告诉他"还是没修好"。所以每个失败的键**只提示一次**（记在
+        `_hotkey_fail_told` 里，注销时清空 → 重开窗口允许再提示一次），
+        并且**不静默换兜底键**（用户不知道的键生效反而会造成困惑）。
         """
         try:
             hwnd = int(self.winId())
@@ -2862,14 +2878,29 @@ class LiveWindow(QWidget):
             return True
         u = self._hotkey_apis()
         ok = 0
+        told = getattr(self, "_hotkey_fail_told", None)
+        if told is None:
+            told = self._hotkey_fail_told = set()
         for hid, mods, vk, desc in HOTKEYS:
             try:
                 if u.RegisterHotKey(hwnd, hid, mods, vk):
                     ok += 1
-                else:
-                    _log("[热键] 注册失败（多半被别的程序占用）：%s" % desc)
+                    continue
+                _log("[热键] 注册失败（多半被别的程序占用）：%s" % desc)
             except Exception as e:
                 _log("[热键] 注册异常 %s: %r" % (desc, e))
+            # 每个键只提示一次（同一窗口生命周期内）
+            if hid in told:
+                continue
+            told.add(hid)
+            try:
+                _name = desc.split(" ")[0]          # 例如 "Ctrl+Alt+T"
+                _hint = self._HOTKEY_FAIL_HINT.get(hid, "")
+                self.toast_msg.emit(
+                    "热键 %s 被别的程序占用 —— 请关掉占用它的软件%s" % (_name, _hint),
+                    6.0)
+            except Exception:
+                pass
         self._hotkey_hwnd = hwnd
         self._hotkeys_ok = ok
         if ok:
@@ -2896,6 +2927,9 @@ class LiveWindow(QWidget):
                     pass
         self._hotkeys_ok = 0
         self._hotkey_hwnd = None
+        # 注销 = 窗口生命周期结束（hide/close）→ 清空"已提示过失败"的记录，
+        # 让下次重新显示时**允许再提示一次**（同一次显示周期内绝不重复弹）。
+        self._hotkey_fail_told = set()
         if n and not quiet:
             _log("[热键] 已注销 %d 个全局热键" % n)
         return n
