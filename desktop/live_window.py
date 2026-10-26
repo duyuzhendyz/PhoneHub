@@ -2043,10 +2043,15 @@ class LiveWindow(QWidget):
     #: ╚══════════════════════════════════════════════════════════════════════════╝
     CANVAS_REFIT_GAP_PX = 6
     #: 画布高上限 = **屏幕可用区高** × 这个比例（`_fit_window_to()` 用）。
-    #: 2026-10-26（用户 #1）：原来等效于"用满屏高"，在 1366x768 的机器上窗口
-    #: ≈715px 高、几乎顶天立地 → 用户"依然有点高"。0.70 → ≈570px（78% 屏高）。
-    #: 这一项只影响**初始/重排**时的窗口高度，用户手动拖过窗口尺寸后不再自动改。
-    CANVAS_H_OF_AVAIL = 0.70
+    #: 2026-10-26（用户 #1）：0.98 那档"用满屏高"在 1366x768 的机器上窗口 ≈715px 高。
+    #: 第二轮（用户 #6 Round6："scrcpy 模式的窗口还大，原始投屏的还小 —— 这两个都是
+    #: 投屏带画面的模式"）→ 两种带画面模式改成**同一个口径**，并取中间值 0.75：
+    #:   · 画布 ≈517 高 / ≈238 宽（视频比例 0.4611），窗口外层 ≈599（82% 屏高）；
+    #:   · 0.70 那档（画布 481）用户觉得"还小"，0.98 那档（≈600）又"还大"。
+    #: 只影响**初始/重排**时的窗口尺寸；用户手动拖过窗口后不再自动改。
+    CANVAS_H_OF_AVAIL = 0.75
+    #: scrcpy 起窗后这段时间内，它自己改尺寸**不算**"用户拖的"（见 `_scrcpy_selfresized`）
+    SCRCPY_SELF_RESIZE_WINDOW_S = 8.0
     #: 视频编码尺寸的短边对齐粒度（scrcpy 服务端会把宽高对齐到 8 再交给编码器）
     VIDEO_WH_ALIGN = 8
     #: scrcpy 窗口**稳定**这么久之后，才把它记成"可信的自然比例"（兜底用）
@@ -2566,6 +2571,19 @@ class LiveWindow(QWidget):
             # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
+        # ★ #6（2026-10-26 用户："scrcpy 模式的窗口还大，原始投屏的还小"）：
+        #   显式给 scrcpy 一个窗口尺寸 = 本窗口的**标准画布**尺寸。不给的话它会按
+        #   自己的"屏高 90%"定尺寸（实测 664x1440 的视频给 291x631），我们摆好的
+        #   225x488 被它顶掉 → 两种带画面模式窗口一大一小。
+        try:
+            _cw, _ch = self._canonical_canvas()
+            if _cw >= 120 and _ch >= 120:
+                args += ["--window-width=%d" % int(_cw),
+                         "--window-height=%d" % int(_ch)]
+                _log("[投屏B] scrcpy 启动尺寸 = 标准画布 %dx%d（壳定尺寸，免得它自己改大）"
+                     % (int(_cw), int(_ch)))
+        except Exception:
+            pass
         try:
             self._scrcpy_proc = subprocess.Popen(args)
             self._scrcpy_start_ts = time.monotonic()
@@ -2615,6 +2633,8 @@ class LiveWindow(QWidget):
         self._scrcpy_nat_wh = None
         self._scrcpy_nat_trusted = False
         self._nat_stable_since = 0.0
+        self._scrcpy_reclaim_n = 0          # #6：scrcpy 自己改尺寸 → 重摆了几次
+        self._scrcpy_reclaim_ts = 0.0
         self._want_canvas_refit = False
         self._canvas_refit_ts = 0.0
         self._scrcpy_sync_fail = 0
@@ -3734,6 +3754,59 @@ class LiveWindow(QWidget):
             return "scrcpy"        # 第一拍 / 刚接管：老行为，壳跟 scrcpy
         return None
 
+    def _scrcpy_selfresized(self, rc_sw):
+        """这一拍 scrcpy 的尺寸变化是**它自己**干的吗（不是用户拖的）？
+
+        为什么需要（2026-10-26 用户 #6 原话："scrcpy 模式的窗口还大，原始投屏的还小。
+        这两个都是投屏带画面的模式"）：scrcpy 拿到第一帧后会按**自己的**"合适尺寸"
+        重设窗口（实测 664x1440 的视频被它改成 291x631），把我们摆好的 225x488 顶掉；
+        跟随逻辑只看到"scrcpy 矩形变了"，就当成**用户拖了 scrcpy** → 本窗口跟着长 29%
+        → 于是 scrcpy 链路一个尺寸、原始投屏链路另一个尺寸。
+
+        判据（三条全满足才算"它自己"）：
+          ① 用户没手动调过本窗口（`_user_resized` 为 False —— 用户拖壳才是真正的意图）；
+          ② 距 scrcpy 进程起来不到 `SCRCPY_SELF_RESIZE_WINDOW_S` 秒；
+          ③ 新矩形**保持视频比例**（±3%）—— 用户拖边基本都会把比例拖坏。
+        另外做 0.3s 节流 + 最多重摆 20 次，万一 scrcpy 死顶也不会变成 200Hz 抖动。
+        """
+        if getattr(self, "_user_resized", False):
+            return False
+        # 换了一次 scrcpy 进程（重开投屏/换清晰度）→ 重摆计数从头来
+        # （这样即使某个调用点忘了复位，也不会被上一轮的计数拖住）
+        proc = getattr(self, "_scrcpy_proc", None)
+        if getattr(self, "_scrcpy_reclaim_proc", None) is not proc:
+            self._scrcpy_reclaim_proc = proc
+            self._scrcpy_reclaim_n = 0
+            self._scrcpy_reclaim_ts = 0.0
+        try:
+            if time.monotonic() - getattr(self, "_scrcpy_start_ts", 0.0) > \
+                    self.SCRCPY_SELF_RESIZE_WINDOW_S:
+                return False
+        except Exception:
+            return False
+        if int(getattr(self, "_scrcpy_reclaim_n", 0)) >= 20:
+            return False
+        now = time.monotonic()
+        if now - float(getattr(self, "_scrcpy_reclaim_ts", 0.0)) < 0.3:
+            return False
+        aspect = self._scrcpy_ratio()
+        try:
+            if not aspect or not rc_sw or int(rc_sw[3]) < 40:
+                return False
+            cur = float(rc_sw[2]) / float(rc_sw[3])
+        except Exception:
+            return False
+        if abs(cur - aspect) / aspect > 0.03:
+            return False                    # 比例变了 → 更像用户拖的/手机转屏，交给老逻辑
+        self._scrcpy_reclaim_n = int(getattr(self, "_scrcpy_reclaim_n", 0)) + 1
+        self._scrcpy_reclaim_ts = now
+        try:
+            _log("[投屏B] scrcpy 自己把窗口改成 %dx%d（比例 %.3f）→ 按画布重摆（第 %d 次）"
+                 % (int(rc_sw[2]), int(rc_sw[3]), cur, self._scrcpy_reclaim_n))
+        except Exception:
+            pass
+        return True
+
     def _follow_scrcpy(self):
         """**双向跟随**：本窗口 ⇄ scrcpy 窗口（用户 2026-10-24 再定案）。
 
@@ -3946,6 +4019,11 @@ class LiveWindow(QWidget):
 
             if drv == "shell":
                 self._sync_scrcpy_to_shell(u, hwnd)
+            elif self._scrcpy_selfresized(rc_sw):
+                # ★ 2026-10-26 用户 #6：scrcpy 自己改尺寸（不是用户拖的）→ **壳是尺寸的主人**，
+                #   按画布重新摆 scrcpy，绝不让本窗口跟着它长大（否则两种带画面模式不一致）。
+                self._sync_scrcpy_to_shell(u, hwnd)
+                drv = "shell"
             else:
                 self._sync_shell_to_scrcpy(rc_sw)
             self._last_sync_src = drv
@@ -5810,6 +5888,47 @@ class LiveWindow(QWidget):
             self.fps = self.shown / span
             self.shown = 0
             self.fps_win_start = time.time()
+
+    def _canonical_canvas(self):
+        """**标准画布尺寸**（宽, 高）—— 两种"带画面"模式共用同一口径（2026-10-26 用户 #6）。
+
+        来源与 `_fit_window_to()` 同一套算数（可用区高 × `CANVAS_H_OF_AVAIL`，再按视频比例
+        定宽、宽度不足 200 时按宽回算高）。单独抽出来是给 `_spawn_scrcpy()` 用的：
+        启动时就把 `--window-width/--window-height` 给 scrcpy，让它**一开始就是这个尺寸**，
+        不要先按自己的"屏高 90%"定尺寸、再被我们 SetWindowPos 摆一次（那正是
+        "scrcpy 模式的窗口还大"的来源）。拿不到比例时返回 (0, 0) → 调用方不加这两个参数。
+        """
+        aspect = None
+        wh = self._video_wh()
+        if wh:
+            v_short, v_long = wh
+            aspect = (v_long / float(v_short)) if self._video_is_landscape() \
+                else (v_short / float(v_long))
+        if not aspect:
+            try:
+                fw, fh = getattr(self, "frame_size", (0, 0))
+                if fw and fh:
+                    aspect = float(fw) / float(fh)
+            except Exception:
+                aspect = None
+        if not aspect or aspect <= 0:
+            aspect = 1080.0 / 2340.0            # 兜底：竖屏手机 1080x2340（19.5:9）
+        try:
+            geo = QGuiApplication.primaryScreen().availableGeometry()
+            avail_h = int(geo.height())
+            frame_w, frame_h = self._frame_extra()
+            chrome_h = self._chrome_height()
+            max_client_h = max(avail_h - max(int(frame_h), 0), 160)
+            cap_h = int(max_client_h * self.CANVAS_H_OF_AVAIL)
+            cap_h = max(min(cap_h, max(int((max_client_h - chrome_h) * 0.98), 120)), 120)
+            h = cap_h
+            w = int(round(h * aspect))
+            if w < 200:
+                w = 200
+                h = int(round(w / aspect))
+            return (int(w), int(h))
+        except Exception:
+            return (0, 0)
 
     def _fit_window_to(self, fw, fh, first=False, force=False):
         """按画面比例调整窗口：竖屏→窄高窗，横屏→宽窗。

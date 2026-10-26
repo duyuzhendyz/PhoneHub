@@ -321,6 +321,21 @@ class PhoneHubMirrorService : Service() {
         private const val AUDIO_ENCODING = AudioFormat.ENCODING_PCM_16BIT  // 固定16bit编码
         private const val AUDIO_UPLOAD_TIMEOUT_MS = 8000
 
+        // ── 静音不上传（2026-10-26 用户：「当没有音频时就不要发了，没声音发啥啊」）──
+        // 背景：AudioPlaybackCapture 在**没有任何声音在播**时照样吐 PCM（全零/近零），
+        // 按 48k/2ch/16bit 就是 192 KB/s ≈ 1.54 Mbps **常年空转上传**，用户看网速
+        // 以为"投屏在偷跑流量"。实测用户就是靠这个认定"上传网速太快"。
+        //
+        // 现在：逐块算峰值（16bit PCM 的绝对值最大值），
+        //   · 峰值 ≤ AUDIO_SILENCE_PEAK → 判定静音，**不发送**；
+        //   · 但每 AUDIO_SILENCE_KEEPALIVE_MS 发 1 块"保活"，让 PC 的音频流不断开
+        //     （≈3.8KB/秒 ≈0.03 Mbps，可忽略），恢复出声时能立刻续上；
+        //   · 有声音 → 立刻恢复正常逐块上传。
+        // 录制不受影响：PC 端 `mirror_server.py` 的录音线程本来就"按块到达时间轴补静音"，
+        // 孔洞会被它按墙钟补上（见那边 `silence_written` 逻辑），音画时间轴照样对齐。
+        private const val AUDIO_SILENCE_PEAK = 64         // ≈ -54 dBFS（32768 满量程）
+        private const val AUDIO_SILENCE_KEEPALIVE_MS = 1000L
+
         // ── 投屏模式：运行中可随时无缝切换 ──
         const val MODE_BOTH = 0        // 音视频
         const val MODE_AUDIO_ONLY = 1  // 仅音频：手机端不发送画面
@@ -2929,10 +2944,29 @@ class PhoneHubMirrorService : Service() {
         }
     }
 
+    /** 16bit PCM 的峰值（绝对值最大），用于判"这块是不是静音"。按 4 字节跨步抽样，够用且便宜。 */
+    private fun pcmPeak16(buf: ByteArray, n: Int): Int {
+        var peak = 0
+        var i = 0
+        // 只看完整 sample（2 字节一个），跨步 4 字节（= 每两个 sample 取一个）
+        while (i + 1 < n) {
+            val v = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
+            val a = if (v < 0) -v else v
+            if (a > peak) peak = a
+            i += 4
+        }
+        return peak
+    }
+
     private fun audioLoop(rec: AudioRecord, chunkBytes: Int) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val buf = ByteArray(chunkBytes)
         var seq = 0L
+        // ── 静音不上传的记账（见 AUDIO_SILENCE_PEAK 注释）──
+        var silentSince = 0L          // 本轮静音从何时开始（0 = 当前不静音）
+        var lastKeepalive = 0L
+        var silentChunks = 0L
+        var skippedBytes = 0L
         while (audioRunning && !Thread.currentThread().isInterrupted) {
             val n = try {
                 rec.read(buf, 0, chunkBytes, AudioRecord.READ_BLOCKING)
@@ -2947,6 +2981,37 @@ class PhoneHubMirrorService : Service() {
             // 仅画面模式：继续读取排空缓冲，但不发送、序号不前进——
             // PC 端会按时间间隔补静音，保证录制文件里音画时间轴对齐
             if (mirrorMode == MODE_VIDEO_ONLY) continue
+            // ★ 2026-10-26 用户要求：「当没有音频时就不要发了，没声音发啥啊」。
+            //   静音块不发（省掉常年 ~1.54 Mbps 的空转上行），但每秒发 1 块保活，
+            //   让 PC 的 /audio_stream 不断流；一出声立刻恢复。
+            val peak = pcmPeak16(buf, n)
+            val nowMs = System.currentTimeMillis()
+            if (peak <= AUDIO_SILENCE_PEAK) {
+                if (silentSince == 0L) {
+                    silentSince = nowMs
+                    silentChunks = 0
+                    Log.i(TAG, "检测到静音（峰值=$peak ≤ $AUDIO_SILENCE_PEAK）→ 暂停上传音频块")
+                }
+                silentChunks++
+                if (nowMs - lastKeepalive >= AUDIO_SILENCE_KEEPALIVE_MS) {
+                    // 保活：仍然发这一块（下游会按静音处理），只为了不断流
+                    lastKeepalive = nowMs
+                } else {
+                    skippedBytes += n
+                    if (silentChunks % 200 == 0L) {
+                        Log.i(TAG, "静音中：已跳过 $silentChunks 块 / ${skippedBytes / 1024} KB"
+                            + "（${(nowMs - silentSince) / 1000}s）")
+                    }
+                    continue
+                }
+            } else if (silentSince != 0L) {
+                Log.i(TAG, "检测到声音（峰值=$peak）→ 恢复上传音频块"
+                    + "（静音 ${(nowMs - silentSince) / 1000}s，跳过 $silentChunks 块）")
+                silentSince = 0L
+                silentChunks = 0
+                skippedBytes = 0
+                lastKeepalive = nowMs
+            }
             // 分发到每台 PC 的音频队列（各自线程上传，单台卡顿不拖累其他）
             val chunk = AudioChunk(seq++, buf.copyOf(n))
             var queued = false
