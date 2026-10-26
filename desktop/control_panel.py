@@ -423,6 +423,19 @@ class QuickActions(QWidget):
             if text:              # 空串 = 已经由兜底分支自己写过状态行，别清掉
                 self._update_cmd_status(text, good)
             return
+        # ---- #3：通知授权回执也说人话（手机端 2s 节流会回「已跳过…」）----
+        if cmd == "request_notif_permission":
+            if ok and "跳过" in msg:
+                self._update_cmd_status(
+                    "✓ 已请求过：手机端 2 秒内不重复跳设置页%s%s"
+                    % (("（%s）" % msg) if msg else "", late), True)
+            elif ok:
+                self._update_cmd_status(
+                    "✓ 已让手机跳到「通知使用权」设置页，请在手机上打开 PhoneHub%s" % late, True)
+            else:
+                self._update_cmd_status(
+                    "✗ 通知授权请求失败%s：%s" % (late, msg or "未知原因"), False)
+            return
         label = CMD_LABELS.get(cmd, cmd)
         if ok:
             extra = "" if msg in ("", "already:true") else "（%s）" % msg

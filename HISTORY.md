@@ -823,3 +823,47 @@ run_all --strict    PASS 63 / FAIL 0 / WARN 0 / SKIP 0
 
 音频听感、scrcpy 居中与清晰度切档的观感、输入法真机打字、控制面板按钮回执的体感 ——
 模拟侧都有对应断言，但真机听感/视觉只能用户自己看（用户已表示不测试，故本轮只做模拟验证）。
+
+---
+
+## 2026-10-26（下午）· Round 2：用户新报 7 个问题
+
+用户报的 7 条 → 真因 → 修法（团队 8 人同一套流程：全员审查 → 修 → 交叉审查 → 模拟自测 → 收口）。
+
+| # | 用户描述 | 真因（本次查明） | 修法要点 |
+|---|---|---|---|
+| 1 | 切仅音频时手机还在发画面、上行过大 | **两条叠加**：① 电脑端在投屏中改「投屏方式」时，手机端 `mirror_start` 分支只写 prefs、`if (!mirrorRunning)` 直接跳过 → 服务**没收到重建指令**；② H.264 路径 `onH264Nal()` 没有 `MODE_AUDIO_ONLY` 门控，编码器活着就满速入队 | 手机端：`mirror_start` 已投屏时调 `applyMirrorSettingsIfRunning()` 热应用；`onH264Nal` 首行硬门控；两处无条件 `startUploaders()` 改为仅 `wantVideo` 时启动；PC `/status` 新增 `rx.*`（画面/音频分流速 + `video_codec` + `dropped_*`，记账在 204 判断之前）；mode=1 时关闭 #21 的 30 帧自愈；新增一键判读探针 `desktop/.cache/rx_probe.py` |
+| 2 | scrcpy 下切仅音频：窗口闪一下就退出，手机端也停止投屏 | `_stop_scrcpy_async` 后台 terminate（0.5s 才真死）期间，`_follow_timer` 驱动的 `_follow_scrcpy` 把"主动停"误判成"崩溃" → 走 `_stop_scrcpy(quiet=False)` 发 `mirror_stop`、或 `_fallback_selfbuilt` 反手要求开画面 → 手机 `notifyPcStop` → `/stop` → 服务端 `kill_live_window()` 杀窗口 | terminate **之前**置 `_scrcpy_stop_reason/_scrcpy_intentional_stop_ts/_scrcpy_intentional_stop_proc` 并先停 `_follow_timer`；`_fallback_selfbuilt` 在 `mode==1`/`_media_panel_on` 时整段早退；`_follow_scrcpy` dead-proc 分支改"对象判据优先 + 5s 时间窗次判据"；离开仅音频清三标记（保住"用户真关 scrcpy → mirror_stop"） |
+| 3 | 通知区未授权时无内容/很慢；点刷新闪一堆窗口 | ① `NotifPanel` 未知授权态整块隐藏（等 5 秒 status）；② 已知未授权仍白发 `get_active_notifications` 白等 3 秒；③ "闪窗口"真因＝**手机被反复 startActivity 到通知使用权设置页**（PC 侧刷新链路实测 0 窗口） | 未知态立刻显示"正在检查手机通知权限…"；已知未授权不发命令 + 30s 手动刷新节流；「去手机授予」3s 冷却 + 按钮禁用 + 不自动重试；手机端 `request_notif_permission` 加 2s 节流（重复指令只回执不跳转） |
+| 4 | 切到 PhoneHub 输入法后，按钮应变成"切换回原有输入法" | 原来 `ensureDefault()` 只有单向"切到 PhoneHub" | 手机端 `toggleDefault()` + prefs `ime_prev_default` 记住原输入法；回执带 `to=phonehub\|prev`、`prev=<id>`、无历史回 `no_prev_ime`；PC 按钮/状态行按回执两态切换 |
+| 5 | 输入文字：输入法还没就绪时点了提示失败，等 0.4s 再发才行 | `handleKeyInputFromPc` 切完只 `delay(150)` 重试**一次** | `retryCommitViaImeAsync()`：150→300→600ms 指数退避（累计 1050ms < PC 3s 超时），每拍 `tryRequestRebind()`；成功回执写"第 N 次重试成功"，全败才回落无障碍 |
+| 6 | scrcpy 窗口右边少 20px、下边少 200px | `_scrcpy_nat_wh`（接管瞬间的窗口矩形）当视频比例用，可能取到建窗初期的错误尺寸；且画布比例≠视频比例时居中必留边 | 比例改确定性 `_video_wh()`（手机分辨率 × `-m`，短边 8 对齐：720→336x720 / 1080→496x1080 / 1440→664x1440）；SetWindowPos 后回读 GetWindowRect（差 >2px 重试一次）；留边 >6px 按视频比例重排窗口本身（同形状只排一次、用户拖过永久不抢；`CANVAS_REFIT_GAP_PX=10**9` 一键回退）；顶栏显示「视频 WxH」；转屏后重探 `wm size` |
+| 7 | 焦点在投屏窗口里无法切换输入法（点击/快捷键都无效） | scrcpy 以 `--keyboard=disabled` 启动、键盘靠本窗口 `keyPressEvent`；焦点在 scrcpy 窗口时本窗口收不到按键 | 新增 **RegisterHotKey 全局热键**（系统级、与焦点无关）：Ctrl+Alt+T 输入文字到手机 / Ctrl+Alt+I 切换输入法 / Ctrl+Alt+M 置顶；原生事件过滤器返回 `(bool,int)`；弹窗 `WindowStaysOnTopHint` + `SetForegroundWindow`（scrcpy 是 owned window 会压住普通子窗口）；关窗/hide 注销并复位状态 |
+
+### 验证（Lead 亲跑，全部本机模拟、零真机自测）
+
+```
+check_copies        致命 0 / 待同步 0 / md5 全一致（live_window main↔ref 完全一致）
+snapshot 漂移        消失 0（三方并发改 live_window 未丢函数）
+compile_all --all   147 文件 PASS 147 / FAIL 0
+import_smoke        12/12
+run_all --strict    PASS 96 / FAIL 0 / WARN 0 / SKIP 0（含新增 R2 组 33 条）
+Lead 独立审核探针    39/39 PASS（_lead_audit_R2.py，不复用队员断言）
+Kotlin              :app:compileDebugKotlin BUILD SUCCESSFUL
+APK                 已构建并安装（12.2MB）
+桌面 app             已重启，58627/5423 正常，启动无 traceback
+```
+
+> 注：J5（录制产物）在多人并发跑 harness 时偶发 FAIL，单跑必过——属测试台并发 flake，已确认非产品缺陷。
+
+### 需用户真机确认（按禁令 agent 不自测）
+
+1. **#1**：手机投屏中 → **在电脑端**把「投屏方式」改成仅音频 → 30 秒后跑
+   `& "F:\Program Files\python38\python.exe" F:\PhoneHub\desktop\.cache\rx_probe.py`，
+   期望：`rx.video_bytes_per_s=0` 且 `codec=none`（退出码 0）；>0 即复现（`codec=h264` ⇒ 编码器还在跑）。
+2. **#2**：scrcpy 投屏中切「仅音频」→ 窗口**不消失**、直接变媒体面板、手机端**仍在投屏**；切回音视频 scrcpy 立刻回来。
+3. **#3**：未授权时打开控制面板 → 通知区立刻出提示 + 「去手机授予」；连点 3 次手机**只弹 1 次**设置页。
+4. **#4**：点「切换输入法」→ 按钮变「切换回 <原输入法>」→ 再点切回。
+5. **#5**：刚切完输入法立刻打字 → 应 ≤1.05s 自动补上（状态行显示第 N 次重试成功）。
+6. **#6**：scrcpy 画面应**四边贴满**（顶栏「视频 WxH」可核对）；转屏自动跟随；手动拖过窗口后不再被自动改回。
+7. **#7**：焦点在 scrcpy 窗口时按 Ctrl+Alt+T → 弹出输入框（压在画面上），打中文能进手机；Ctrl+Alt+I 切输入法；关窗后热键失效。
