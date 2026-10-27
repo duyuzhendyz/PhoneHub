@@ -1,5 +1,15 @@
 package com.phonehub
 
+import com.phonehub.core.model.ChannelType
+
+
+import com.phonehub.core.model.ConnectionState
+import com.phonehub.core.model.PcDriveInfo
+
+import com.phonehub.core.model.ArrowOp
+import com.phonehub.core.model.FuncInfo
+import com.phonehub.core.model.MosaicOp
+import com.phonehub.core.model.TextOp
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -149,11 +159,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             }
         }
     }
-
-
-
-
-
 
     internal var volumeReceiver: BroadcastReceiver? = null  // 音量变化广播接收器（onDestroy 注销防泄漏）
     internal val pageCache = HashMap<Int, View>()
@@ -314,9 +319,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     // 文字消息去重：已处理内容 → 处理时间戳，5秒内相同内容不再弹窗
     internal val handledTextContents = mutableMapOf<String, Long>()
 
-
-
-
     // 权限请求
     internal val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -368,16 +370,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
             setMirrorStatus("屏幕录制授权被拒绝，可再点「开始投屏」重试")
         }
     }
-
-
-
-
-
-
-
-
-
-
 
     // 文字保存：用系统文件选择器（ACTION_CREATE_DOCUMENT）选择保存路径
     internal var pendingSaveText: String = ""
@@ -550,7 +542,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         if (pcAudioListening) {
             setupScreen.post {
                 if (ConnectionManager.connectionState.value ==
-                    ConnectionManager.ConnectionState.CONNECTED) {
+                    ConnectionState.CONNECTED) {
                     enablePcAudio()
                 } else {
                     pcAudioListening = false
@@ -619,7 +611,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         // 那样反而会在启动窗口之上再盖一层，图标偏小、还多一次淡入淡出。
     }
 
-
     override fun onDestroy() {
         // 投屏（手机→电脑）跑在 PhoneHubMirrorService 前台服务里，退出界面不停它；
         // 需要停的时候点页面上的「停止投屏」。
@@ -652,14 +643,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         outState.putBoolean(STATE_PC_AUDIO_LISTENING, pcAudioListening)
     }
 
-
-
-
-
-
-
-
-
     /**
      * 左右滑动切页：只在**首页(0) 与 设置(16)** 之间生效，和底栏那两个入口一致。
      *
@@ -689,19 +672,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
      * 跟手进度恒为 0，就划不过去。
      */
     internal val swipeChain = listOf(0, 18, 16)
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     /**
      * 工具箱主界面。需求见仓库根目录 `news.md`，实现全在 `com.phonehub.toolbox` 包里。
@@ -790,9 +760,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
 
     // ============================== 首页 ==============================
 
-    // 首页功能项定义：name=显示名，icon=颜文字图标，tabIndex=对应tab索引（-1=文字弹窗）
-    internal data class FuncInfo(val name: String, val icon: String, val tabIndex: Int)
-
     // 全部功能列表（每行3个，颜文字作为图标）
     internal val allFuncList: List<FuncInfo> = listOf(
         // 按需求「所有功能菜单、导航项中不要出现“首页”」——首页不再是可点击的菜单项，
@@ -824,13 +791,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     internal var lastNetRecv = 0L
     internal var lastNetAtSent = 0L
     internal var lastNetAtRecv = 0L
-
-
-
-
-
-
-
 
     internal val REVEAL_MS get() = animMs(780L)
     internal val SLIDE_MS get() = animMs(400L)
@@ -902,7 +862,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
      */
     internal val RUSH_MS get() = animMs(220L)
 
-
     /**
      * 上一次「开启页面」时用的揭示圆心（**屏幕坐标**）。
      *
@@ -911,26 +870,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
      * 开启时的那个按钮（首页网格/抽屉里的）在关闭时可能已经不可见或位置变了。
      */
     internal var lastRevealCenter: android.graphics.PointF? = null
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     /**
      * 底栏专用的「回首页」入口。
@@ -952,15 +891,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     }
     internal var bottomSelected = 0
 
-
     /** 底部栏防抖时间戳：快速连点保护，避免并发切页闪退 */
     internal var lastBottomSwitchAt = 0L
-
-
-
-
-
-
 
     // 文件传输历史条目，持久化到 SharedPreferences。
     // 比早期版本多了：成功与否、本地路径、电脑侧路径（供「重新下载」）、缩略图文件名。
@@ -974,11 +906,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         val thumb: String = ""
     )
     internal val fileHistory = mutableListOf<FileHistoryItem>()
-
-
-
-
-
 
     /**
      * 缩略图内存缓存。
@@ -996,28 +923,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     /** 正在后台生成缩略图的路径，避免同一张图被反复起线程。 */
     internal val thumbPending = HashSet<String>()
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     // 剪贴板页内 历史/收藏 切换状态
     internal var clipViewMode = "history"  // history / favorite
-
 
     // ============================== 移动路线图（LiveMap 控制台）==============================
     internal var locationUiHandler: Handler? = null
@@ -1036,21 +943,9 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         else Toast.makeText(this, "没有定位权限，无法记录轨迹", Toast.LENGTH_LONG).show()
     }
 
-
-
-
-
-
-
-
-
-
     // 绘图操作数据类（顶层定义，Kotlin 1.8 内部类不支持 data class）
     internal class BrushOp(val path: android.graphics.Path, val color: Int, val width: Float)
-    internal class ArrowOp(val sx: Float, val sy: Float, var ex: Float, var ey: Float, val color: Int, val width: Float)
     internal class RectOp(val rect: android.graphics.RectF, val color: Int, val width: Float)
-    internal class TextOp(val text: String, val x: Float, val y: Float, val color: Int, val size: Float)
-    internal class MosaicOp(val points: MutableList<Pair<Float, Float>>)
 
     inner class AnnotationOverlayView(ctx: Context, val srcBitmap: android.graphics.Bitmap) : View(ctx) {
         internal val operations = mutableListOf<Any>()
@@ -1319,31 +1214,8 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
 
     // ============================== 投屏 ==============================
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     internal val activeNotifItems = mutableListOf<ConnectionManager.NotificationItem>()
     internal val notifHistoryItems = mutableListOf<ConnectionManager.NotificationItem>()
-
-
-
 
     internal var pcCurPath = "C:\\"
     internal var pcInDrives = true
@@ -1353,28 +1225,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     // 「手机点名下载电脑文件」时记下 文件名 → 电脑侧路径，传输完成后写进历史，
     // 供长按记录「重新下载」用（PC 发文件只带文件名，不带路径）。
     internal val pendingPcPaths = HashMap<String, String>()
-    internal var currentPcDrives = listOf<ConnectionManager.PcDriveInfo>()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    internal var currentPcDrives = listOf<PcDriveInfo>()
 
     /** 网页 ↔ 原生 桥：网页按钮调用，用于同步播放状态与控制电脑媒体键 */
     internal class PcAudioBridge : Any() {
@@ -1411,8 +1262,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         }
     }
 
-
-
     /** 「在后台任务中显示本应用」的设置键。默认 false —— 与原来 excludeFromRecents 的行为一致。 */
     internal val KEY_SHOW_IN_RECENTS = "show_in_recents"
 
@@ -1422,12 +1271,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     internal val KEY_ANIM_SCALE = "anim_scale"
     internal val MIN_ANIM_SCALE = 0.5f
     internal val MAX_ANIM_SCALE = 2.0f
-
-
-
-
-
-
 
     internal fun attemptConnect() {
         val ip = ipInput.text.toString().trim()
@@ -1493,7 +1336,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         lifecycleScope.launch {
             ConnectionManager.connectionState.collect { state ->
                 when (state) {
-                    ConnectionManager.ConnectionState.DISCONNECTED -> {
+                    ConnectionState.DISCONNECTED -> {
                         connectBtn.isEnabled = true
                         pawLoadingOverlay.visibility = View.GONE
                         val msg = ConnectionManager.connectionMessage.value
@@ -1509,7 +1352,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                         pageCache[16]?.findViewById<TextView>(R.id.infoIp)?.text = "IP: 未知"
                         updateSetupVisibility()
                     }
-                    ConnectionManager.ConnectionState.CONNECTING -> {
+                    ConnectionState.CONNECTING -> {
                         connectBtn.isEnabled = false
                         val msg = ConnectionManager.connectionMessage.value
                         connectStatus.text = if (msg.startsWith("检测到 ADB 通道") || msg.startsWith("ADB 连接失败")) msg else "连接中..."
@@ -1519,7 +1362,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                         pageCache[16]?.findViewById<TextView>(R.id.infoStatus)?.text = "状态: 连接中..."
                         pageCache[16]?.findViewById<TextView>(R.id.infoStatus)?.setTextColor(0xFFFFB900.toInt())
                     }
-                    ConnectionManager.ConnectionState.CONNECTED -> {
+                    ConnectionState.CONNECTED -> {
                         connectBtn.isEnabled = true
                         pawLoadingOverlay.visibility = View.GONE
                         connectStatus.text = "已连接"
@@ -1553,7 +1396,7 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         lifecycleScope.launch {
             ConnectionManager.connectionMessage.collect { msg ->
                 val state = ConnectionManager.connectionState.value
-                if (state == ConnectionManager.ConnectionState.DISCONNECTED && msg == "未连接") {
+                if (state == ConnectionState.DISCONNECTED && msg == "未连接") {
                     connectStatus.text = "未连接"
                 } else {
                     connectStatus.text = msg
@@ -1667,9 +1510,9 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         lifecycleScope.launch {
             ConnectionManager.currentChannel.collect { channel ->
                 val channelName = when (channel) {
-                    ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
-                    // ConnectionManager.ChannelType.PAW -> "Cloudflare 隧道"  // 【禁止删除】PAW 通道显示
-                    ConnectionManager.ChannelType.ADB -> "adb通道"
+                    ChannelType.WIFI -> "WiFi 直连"
+                    // ChannelType.PAW -> "Cloudflare 隧道"  // 【禁止删除】PAW 通道显示
+                    ChannelType.ADB -> "adb通道"
                     else -> "无"
                 }
                 pageCache[0]?.findViewById<TextView>(R.id.channelHome)?.text = "通道: $channelName"
@@ -2066,14 +1909,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
 
     // ============================== 首次使用授权（无障碍 / 通知使用权）=============================
 
-
-
-
-
-
-
-
-
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -2081,11 +1916,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         handleFileTransferNotificationIntent(intent)
         handleShareIntent(intent)
     }
-
-
-
-
-
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -2123,7 +1953,6 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
         }
     }
 
-
     override fun onResume() {
         super.onResume()
         updateSetupVisibility()
@@ -2149,6 +1978,5 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
     }
 
     // ============================== 投屏页的档位与连接（UI 逻辑来自参考工程）==============================
-
 
 }

@@ -1,5 +1,18 @@
 package com.phonehub
 
+
+import com.phonehub.core.model.AudioControlCommand
+import com.phonehub.core.model.CameraPushCommand
+import com.phonehub.core.model.ChannelType
+import com.phonehub.core.model.ClipboardItem
+import com.phonehub.core.model.ConnectionState
+import com.phonehub.core.model.FileReceiveState
+import com.phonehub.core.model.LocationPoint
+import com.phonehub.core.model.MirrorCommand
+import com.phonehub.core.model.PcCameraPushCommand
+import com.phonehub.core.model.PcStatus
+import com.phonehub.core.model.PendingFileTransfer
+import com.phonehub.core.model.TransferProgress
 import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -110,13 +123,6 @@ object ConnectionManager {
     @Volatile
     internal var pawUrl: String = DEFAULT_PAW_URL
 
-
-
-
-
-
-
-
     internal var context: Context? = null
     internal var client: HttpClient? = null
     internal val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -132,14 +138,6 @@ object ConnectionManager {
     /** 已废弃：按需求「停止获取手机运行内存」，不再采集/上报/展示。 */
     val phoneMemUsage: StateFlow<Float> = _phoneMemUsage
 
-    /** 电脑端状态（CPU / 内存 / 累计上传 / 累计下载），由电脑端 pc_status 消息驱动。 */
-    data class PcStatus(
-        val cpu: Float = 0f,
-        val mem: Float = 0f,
-        val netSent: Long = 0L,
-        val netRecv: Long = 0L,
-        val at: Long = 0L
-    )
     internal val _pcStatus = MutableStateFlow(PcStatus())
     val pcStatus: StateFlow<PcStatus> = _pcStatus
 
@@ -172,41 +170,12 @@ object ConnectionManager {
     internal val _cameraSwitchRequest = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val cameraSwitchRequest: SharedFlow<Unit> = _cameraSwitchRequest
 
-    // S5: 手机投屏命令（启动/停止）- PC→手机方向
-    // ip/port 是电脑端随命令带下来的投屏目标（电脑可能不在默认网段），可为空
-    // mode: 0=音视频 1=仅音频 2=仅画面；audio: 0=标准48k 1=高96k 2=很高192k（PC 端两个下拉下发）
-    data class MirrorCommand(
-        val action: String,
-        val ip: String? = null,
-        val port: Int? = null,
-        val mode: Int? = null,
-        val audio: Int? = null
-    ) // "start" or "stop"
-
-    // S8a: 摄像头推送命令（启动/停止）- PC→手机方向
-    data class CameraPushCommand(val action: String) // "start" or "stop"
-
-    // S8b: 电脑摄像头推送命令（启动/停止）- 手机→PC方向  
-    data class PcCameraPushCommand(val action: String) // "start" or "stop"
-
-    // S6: 声音传输命令（启动/停止）- PC→手机方向
-    data class AudioControlCommand(val action: String) // "start" or "stop"
-
     // 电脑端请求开始手机投屏（S5）
     internal val _mirrorCommand = MutableSharedFlow<MirrorCommand>(extraBufferCapacity = 1)
     val mirrorCommand: SharedFlow<MirrorCommand> = _mirrorCommand
 
     // 说明：画质/音质/模式档位、帧/音频上传、反向控制指令解析，原先都在这里实现；
     // 现已按"照原样重移"搬到 PhoneHubMirrorService（引擎来自 cs_apps/Screen_mirroring）。
-
-    // 反向控制：手机端处理 PC 发来的点击/滑动（归一化坐标 + 偏移校准）
-    data class RemoteCmd(
-        val type: String,
-        val fx: Float = 0f, val fy: Float = 0f,
-        val fx2: Float = 0f, val fy2: Float = 0f,
-        val ms: Int = 400,
-        val offx: Int = 0, val offy: Int = 0
-    )
 
     // 电脑端请求开始手机摄像头推流（S8a）
     internal val _cameraPushCommand = MutableSharedFlow<CameraPushCommand>(extraBufferCapacity = 1)
@@ -275,7 +244,6 @@ object ConnectionManager {
     internal var autoOpenAfterReceiveFileId: String? = null
     internal val _autoOpenFile = MutableSharedFlow<android.net.Uri>(extraBufferCapacity = 2)
     val autoOpenFile: SharedFlow<android.net.Uri> = _autoOpenFile
-
 
     /** 接收完成后把「要打开的文件」通知给界面（优先系统 Download 里已发布的那份） */
     internal fun emitAutoOpen(fileName: String, localFile: File?) {
@@ -392,16 +360,6 @@ object ConnectionManager {
     internal val fileReceiveState = ConcurrentHashMap<String, FileReceiveState>()
     internal val ackTracker = ConcurrentHashMap<String, Long>()
 
-    // 待发送文件信息：发送 send_file_head 后等待 PC 的 file_accept 才开始上传
-    internal data class PendingSendInfo(
-        val fileId: String,
-        val fileName: String,
-        val fileSize: Long,
-        val file: File? = null,
-        val uri: Uri? = null,
-        val resolvedName: String = "",
-        val deferred: CompletableDeferred<Boolean>
-    )
     @Volatile
     internal var pendingSend: PendingSendInfo? = null
     @Volatile
@@ -409,15 +367,6 @@ object ConnectionManager {
     // PC→手机下载被提前截断时的自动续传计数（避免直接卡在"已暂停"）
     internal var receiveAutoRetry = 0
 
-    // 暂停后保留的恢复信息（继续时断点续传）
-    internal data class ResumeInfo(
-        val fileId: String,
-        val fileName: String,
-        val fileSize: Long,
-        val file: File? = null,
-        val uri: Uri? = null,
-        @Volatile var resumeOffset: Long = 0
-    )
     @Volatile
     internal var resumeInfo: ResumeInfo? = null
 
@@ -425,22 +374,6 @@ object ConnectionManager {
     @Volatile internal var lastSendSource: String = ""
     @Volatile
     internal var currentConn: HttpURLConnection? = null
-
-    data class FileReceiveState(
-        val fileId: String,
-        val fileName: String,
-        val fileSize: Long,
-        @Volatile var received: Long = 0,
-        @Volatile var partNum: Int = 0
-    )
-
-    data class TransferProgress(
-        val fileId: String,
-        val fileName: String,
-        val sent: Long,
-        val total: Long,
-        val receiving: Boolean
-    )
 
     data class NotificationItem(
         val packageName: String,
@@ -500,40 +433,7 @@ object ConnectionManager {
         }
     }
 
-
     /** 构造函数及单例初始化... */
-
-    data class LocationPoint(
-        val lat: Double,
-        val lon: Double,
-        val timestamp: Long,
-        val uploaded: Boolean = false
-    )
-
-    data class ClipboardItem(
-        val content: String,
-        val source: String,        // phone / pc / unknown
-        val timestamp: Long,
-        val favorite: Boolean = false
-    )
-
-    enum class ConnectionState {
-        DISCONNECTED, CONNECTING, CONNECTED
-    }
-
-    enum class ChannelType(val priority: Int) {
-        NONE(0), ADB(30), WIFI(20), PAW(10);
-
-        companion object {
-            fun fromName(s: String?): ChannelType =
-                when (s?.lowercase()) {
-                    "adb" -> ADB
-                    "wifi" -> WIFI
-                    "paw" -> PAW
-                    else -> NONE
-                }
-        }
-    }
 
     /** 电脑端是否有 adb（pc_status 下发，2026-10-24） */
     @Volatile
@@ -587,18 +487,9 @@ object ConnectionManager {
         // 不再自动连接：由用户手动点击 WiFi 直连或 PAW 连接，避免 app 启动即抢占连接
     }
 
-
-
-
-
-
-
     fun hasReceivedPcCpu(): Boolean {
         return userConnectedIntent && lastPcHeartbeatAt > 0L
     }
-
-
-
 
     /**
      * 是否真的能读公共存储目录（/storage/emulated/0/ 等）。
@@ -657,20 +548,6 @@ object ConnectionManager {
 
     // ============================== 连接 ==============================
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     // ───────────── 电脑指令回执（2026-10-25，#20 控制面板"点了没反应"的解药）─────────────
     /**
      * 当前正在执行的电脑指令的请求 id（由电脑端随指令下发 `req_id`）。
@@ -679,8 +556,6 @@ object ConnectionManager {
      */
     @Volatile
     internal var currentPcReqId: Int = -1
-
-
 
     /**
      * 「去授予通知使用权」的节流（Round2 #3 配合，2026-10-26）。
@@ -697,26 +572,11 @@ object ConnectionManager {
     @Volatile
     internal var lastImeHintAt = 0L
 
-
-
-
-
-
-
-
-
-
     internal const val FILE_TRANSFER_CHANNEL_ID = "phonehub_file_transfer"
     internal const val FILE_TRANSFER_NOTIF_ID = 88881
     internal const val FILE_CONFLICT_NOTIF_ID = 88882
     internal const val PC_MEDIA_NOTIF_ID = 88890  // 电脑声音媒体通知 ID
 
-    // 暂存待下载的文件信息（用户点击"开始下载"后用于触发下载）
-    data class PendingFileTransfer(
-        val fileId: String,
-        val fileName: String,
-        val fileSize: Long
-    )
     @Volatile
     internal var pendingFileTransfer: PendingFileTransfer? = null
 
@@ -724,91 +584,18 @@ object ConnectionManager {
     @Volatile
     internal var lastNotifUpdateMs: Long = 0L
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     internal var clipboardListenerRegistered = false
     @Volatile
     internal var lastClipboardTimestamp = 0L
     internal var clipboardSyncJob: Job? = null
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     // ============================== 媒体信息监控 ==============================
     internal var mediaMonitorJob: Job? = null
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     // ── 传输中断自愈看门狗 ──
     // 流异常中断被"视为暂停"后，若 30 秒内对端既不 resume 也不 cancel
     // （电脑端崩溃/断网没发消息），自动清状态，避免 UI 永远卡在「已暂停(对端)」。
     internal var transferStallRunnable: Runnable? = null
-
-
-
-
-
-
-
-
-
-
-
 
     internal var pcAudioJob: kotlinx.coroutines.Job? = null
     internal var pcAudioTrack: android.media.AudioTrack? = null
@@ -827,14 +614,6 @@ object ConnectionManager {
     internal var pcMediaCoverBmp: android.graphics.Bitmap? = null
     internal var pcMediaCoverBmpKey = 0
 
-
-
-
-
-
-
-
-
     internal var pcAudioWakeLock: android.os.PowerManager.WakeLock? = null
     internal var pcAudioWifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
@@ -845,16 +624,6 @@ object ConnectionManager {
     // 手机端「电脑声音实时收听」状态（与投屏互斥，防止扬声器啸叫）
     @Volatile
     internal var pcAudioWebPlaying = false
-
-
-
-
-
-
-
-
-
-
 
     /**
      * 文件列表条目。
@@ -871,43 +640,9 @@ object ConnectionManager {
         val modified: Long
     )
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     // 包名 → 应用显示名缓存。PackageManager 查询不便宜，而通知可能成批上报，
     // 必须缓存；查不到时退回包名末段（比显示一长串 com.xxx.yyy 友好得多）。
     internal val appLabelCache = HashMap<String, String>()
-
-
-
 
     /**
      * 封面最长边（像素）。**别再降回300**：控制面板的虚化背景要从这张图派生，
@@ -918,30 +653,6 @@ object ConnectionManager {
 
     /** 封面 JPEG 质量。q80 的损失其实不大，88 只多花几 KB，换背景虚化后无块状伪影。 */
     internal const val COVER_QUALITY = 88
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     // ==================== PC 端文件访问：走常驻 FTP（5430）====================
     //
@@ -955,33 +666,6 @@ object ConnectionManager {
     internal const val FTP_USER = "duyuzhen"
     internal const val FTP_PASS = "1q2w3e4r5t6y7u8i9o0p"
 
-
-
-
-
-
-
-
-
-
-
-    data class PcDriveInfo(
-        val name: String,
-        val label: String,
-        val total: Long,
-        val used: Long,
-        val free: Long
-    )
-
-    data class PcFileInfo(
-        val name: String,
-        val isDir: Boolean,
-        val size: Long,
-        val modified: Long
-    )
-
     // ============================== 生命周期 ==============================
-
-
 
 }

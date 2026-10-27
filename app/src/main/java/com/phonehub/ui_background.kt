@@ -3,15 +3,15 @@ package com.phonehub
 
 import com.phonehub.MainActivity.UrlHistoryItem
 import com.phonehub.MainActivity.PageDrag
-import com.phonehub.MainActivity.FuncInfo
+import com.phonehub.core.model.FuncInfo
 import com.phonehub.MainActivity.RevealSnapshot
 import com.phonehub.MainActivity.SlideSnapshot
 import com.phonehub.MainActivity.FileHistoryItem
 import com.phonehub.MainActivity.BrushOp
-import com.phonehub.MainActivity.ArrowOp
+import com.phonehub.core.model.ArrowOp
 import com.phonehub.MainActivity.RectOp
-import com.phonehub.MainActivity.TextOp
-import com.phonehub.MainActivity.MosaicOp
+import com.phonehub.core.model.TextOp
+import com.phonehub.core.model.MosaicOp
 import com.phonehub.MainActivity.PcAudioBridge
 import android.app.Activity
 import android.content.ClipData

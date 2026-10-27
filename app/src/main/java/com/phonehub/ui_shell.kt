@@ -1,17 +1,21 @@
 package com.phonehub
 
+import com.phonehub.core.model.ChannelType
+import com.phonehub.core.model.ConnectionState
+
+
 
 import com.phonehub.MainActivity.UrlHistoryItem
 import com.phonehub.MainActivity.PageDrag
-import com.phonehub.MainActivity.FuncInfo
+import com.phonehub.core.model.FuncInfo
 import com.phonehub.MainActivity.RevealSnapshot
 import com.phonehub.MainActivity.SlideSnapshot
 import com.phonehub.MainActivity.FileHistoryItem
 import com.phonehub.MainActivity.BrushOp
-import com.phonehub.MainActivity.ArrowOp
+import com.phonehub.core.model.ArrowOp
 import com.phonehub.MainActivity.RectOp
-import com.phonehub.MainActivity.TextOp
-import com.phonehub.MainActivity.MosaicOp
+import com.phonehub.core.model.TextOp
+import com.phonehub.core.model.MosaicOp
 import com.phonehub.MainActivity.PcAudioBridge
 import android.app.Activity
 import android.content.ClipData
@@ -1413,11 +1417,11 @@ import java.util.Calendar
     internal fun MainActivity.initHomeStatus(connStatusHome: TextView, channelHome: TextView) {
         val state = ConnectionManager.connectionState.value
         when (state) {
-            ConnectionManager.ConnectionState.CONNECTED -> {
+            ConnectionState.CONNECTED -> {
                 connStatusHome.text = "已连接"
                 connStatusHome.setTextColor(0xFF7BD88F.toInt())
             }
-            ConnectionManager.ConnectionState.CONNECTING -> {
+            ConnectionState.CONNECTING -> {
                 connStatusHome.text = "连接中..."
                 connStatusHome.setTextColor(0xFFFFB900.toInt())
             }
@@ -1428,8 +1432,8 @@ import java.util.Calendar
         }
         val ch = ConnectionManager.currentChannel.value
         val chName = when (ch) {
-            ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
-            ConnectionManager.ChannelType.ADB -> "adb通道"
+            ChannelType.WIFI -> "WiFi 直连"
+            ChannelType.ADB -> "adb通道"
             else -> "无"
         }
         channelHome.text = "通道: $chName"

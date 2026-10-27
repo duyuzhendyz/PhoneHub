@@ -14,10 +14,10 @@ import com.phonehub.PhoneHubMirrorService.Companion.MERGE_MAX_RECT_W
 import com.phonehub.PhoneHubMirrorService.Companion.SEND_QUEUE_CAP
 import com.phonehub.PhoneHubMirrorService.Companion.MODE_AUDIO_ONLY
 import com.phonehub.PhoneHubMirrorService.Companion.mirrorMode
-import com.phonehub.PhoneHubMirrorService.FramePacket
-import com.phonehub.PhoneHubMirrorService.TileMeta
+import com.phonehub.core.model.FramePacket
+import com.phonehub.core.model.TileMeta
 import com.phonehub.PhoneHubMirrorService.PcSender
-import com.phonehub.PhoneHubMirrorService.AudioChunk
+import com.phonehub.core.model.AudioChunk
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager

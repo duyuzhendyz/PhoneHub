@@ -1,5 +1,8 @@
 package com.phonehub
 
+
+import com.phonehub.core.model.AudioChunk
+import com.phonehub.core.model.FramePacket
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -567,51 +570,6 @@ class PhoneHubMirrorService : Service() {
         }
     }
 
-    /**
-     * 一帧待发送的数据。
-     *
-     * [tiles] 为 null 表示**整帧**（老格式：body 就是一张完整 JPEG）——
-     * 首帧、尺寸变化、以及任何拿不到上一帧可比较的场景都走这条。
-     * 非 null 时 body 是**瓦片包**，由 [TilePacket] 打包，电脑端按坐标贴回帧缓冲。
-     *
-     * [isH264] 为 true 表示 [data] 是 **H.264 Annex-B 裸流片段**（2026-10-18 新增），
-     * 此时 [tiles] 必为 null，电脑端走 ffmpeg 解码而不是 JPEG 解码。
-     */
-    internal class FramePacket(
-        val seq: Long,
-        val tsMs: Long,
-        val data: ByteArray,
-        val tiles: TileMeta? = null,
-        val isH264: Boolean = false,
-        val isKey: Boolean = false
-    )
-
-    /**
-     * 瓦片包的元信息（随 `X-Tiles` 头一起发）。
-     *
-     * 格式（都走 ASCII，逗号/分号分隔，避免引入 JSON 解析开销）：
-     *   `fw,fh,tw,th,[x,y,len];[x,y,len];...`
-     * 电脑端据此把每个瓦片 JPEG 贴到 (x,y)。
-     */
-    internal class TileMeta(
-        val frameW: Int,
-        val frameH: Int,
-        val tileW: Int,
-        val tileH: Int,
-        /** 每个元素 = (x, y, byteLen)，顺序与 body 里拼接的瓦片一致 */
-        val tiles: List<Triple<Int, Int, Int>>
-    ) {
-        fun headerValue(): String {
-            val sb = StringBuilder(64 + tiles.size * 16)
-            sb.append(frameW).append(',').append(frameH).append(',')
-                .append(tileW).append(',').append(tileH)
-            for ((x, y, len) in tiles) {
-                sb.append(';').append(x).append(',').append(y).append(',').append(len)
-            }
-            return sb.toString()
-        }
-    }
-
     // ── 采集侧 ──
     internal var mediaProjection: MediaProjection? = null
     internal var virtualDisplay: VirtualDisplay? = null
@@ -734,9 +692,6 @@ class PhoneHubMirrorService : Service() {
     internal var abrMax = ABR_MAX_BPS
     internal var abrLastChangeAt = 0L        // 上次改码率的时刻（限流用）
 
-
-
-
     // ── 发送侧：支持同时向多台 PC 推流（采集一份，每台 PC 独立队列/独立线程）──
     internal class PcSender(val ip: String, val port: Int) {
         /**
@@ -760,8 +715,6 @@ class PhoneHubMirrorService : Service() {
         @Volatile var lastErr: String? = null
         override fun toString() = "$ip:$port"
     }
-
-    internal class AudioChunk(val seq: Long, val data: ByteArray)
 
     internal val senders = mutableListOf<PcSender>()
 
@@ -811,7 +764,6 @@ class PhoneHubMirrorService : Service() {
      * @Volatile：设置页改了要立刻生效（编码线程/主线程都会读）。
      */
     @Volatile internal var showDebugInfo = false
-
 
     internal var pcIp = "192.168.3.9"
     internal var pcPort = 5423
@@ -874,7 +826,6 @@ class PhoneHubMirrorService : Service() {
         }
     }
 
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 不管什么指令都先履行前台服务契约，否则 Android 8+ 会抛
         // ForegroundServiceDidNotStartInTimeException（停止指令走的就是这条路）
@@ -904,9 +855,6 @@ class PhoneHubMirrorService : Service() {
         return START_NOT_STICKY
     }
 
-
-
-
     /**
      * 【优化 #4，2026-10-17】待编码帧队列（采集线程 → 编码线程）。
      *
@@ -916,30 +864,6 @@ class PhoneHubMirrorService : Service() {
     internal val encodeQueue = java.util.concurrent.LinkedBlockingDeque<Pair<Bitmap, Long>>(2)
     internal var encodeThread: Thread? = null
     @Volatile internal var encodeRunning = false
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     /** 物理旋转监听：手机横竖屏切换时重建虚拟屏（电脑端画面/窗口随之转成横屏或竖屏）。
      * 原先每 1s 轮询一次，改成 DisplayManager 事件驱动 —— 只在屏幕方向真变化时才回调，
@@ -997,7 +921,6 @@ class PhoneHubMirrorService : Service() {
         }
     }
 
-
     internal val rotationChangedHandler = object : Runnable {
         override fun run() {
             if (!isRunning) return
@@ -1014,32 +937,8 @@ class PhoneHubMirrorService : Service() {
         }
     }
 
-
-
     /** 公开给界面：投屏是否正在运行（界面自身状态可能不准，以此为准） */
     fun isMirrorRunning(): Boolean = isRunning
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     /**
      * 停止推帧，并通知 PC 收尾录制文件。
@@ -1082,8 +981,6 @@ class PhoneHubMirrorService : Service() {
             }
         }.start()
     }
-
-
 
     internal fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

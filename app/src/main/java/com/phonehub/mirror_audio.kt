@@ -12,10 +12,10 @@ import com.phonehub.PhoneHubMirrorService.Companion.AUDIO_SILENCE_PEAK
 import com.phonehub.PhoneHubMirrorService.Companion.AUDIO_SILENCE_KEEPALIVE_MS
 import com.phonehub.PhoneHubMirrorService.Companion.MODE_VIDEO_ONLY
 import com.phonehub.PhoneHubMirrorService.Companion.mirrorMode
-import com.phonehub.PhoneHubMirrorService.FramePacket
-import com.phonehub.PhoneHubMirrorService.TileMeta
+import com.phonehub.core.model.FramePacket
+import com.phonehub.core.model.TileMeta
 import com.phonehub.PhoneHubMirrorService.PcSender
-import com.phonehub.PhoneHubMirrorService.AudioChunk
+import com.phonehub.core.model.AudioChunk
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager

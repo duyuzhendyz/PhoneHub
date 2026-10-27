@@ -1,17 +1,21 @@
 package com.phonehub
 
+import com.phonehub.core.model.PcFileInfo
+import com.phonehub.core.model.PendingFileTransfer
+
+
 
 import com.phonehub.MainActivity.UrlHistoryItem
 import com.phonehub.MainActivity.PageDrag
-import com.phonehub.MainActivity.FuncInfo
+import com.phonehub.core.model.FuncInfo
 import com.phonehub.MainActivity.RevealSnapshot
 import com.phonehub.MainActivity.SlideSnapshot
 import com.phonehub.MainActivity.FileHistoryItem
 import com.phonehub.MainActivity.BrushOp
-import com.phonehub.MainActivity.ArrowOp
+import com.phonehub.core.model.ArrowOp
 import com.phonehub.MainActivity.RectOp
-import com.phonehub.MainActivity.TextOp
-import com.phonehub.MainActivity.MosaicOp
+import com.phonehub.core.model.TextOp
+import com.phonehub.core.model.MosaicOp
 import com.phonehub.MainActivity.PcAudioBridge
 import android.app.Activity
 import android.content.ClipData
@@ -636,7 +640,7 @@ import java.util.Calendar
     /**
      * 渲染"待确认接收"界面：显示文件名 + "开始下载"/"取消"按钮
      */
-    internal fun MainActivity.renderPendingFileReceive(v2: View, pending: ConnectionManager.PendingFileTransfer) {
+    internal fun MainActivity.renderPendingFileReceive(v2: View, pending: PendingFileTransfer) {
         v2.findViewById<TextView>(R.id.fileNameText)?.text = pending.fileName
         v2.findViewById<LinearLayout>(R.id.fileProgressContainer)?.visibility = View.VISIBLE
         v2.findViewById<LinearLayout>(R.id.fileTransferBtnContainer)?.visibility = View.VISIBLE
@@ -740,7 +744,7 @@ import java.util.Calendar
         root.addView(title)
 
         // 汇总当前文件列表供操作菜单使用（磁盘视图时不适用）
-        var currentPcFiles = mutableListOf<ConnectionManager.PcFileInfo>()
+        var currentPcFiles = mutableListOf<PcFileInfo>()
 
         // 路径栏：上级 / 刷新 / 排序 / 操作（默认禁用）
         val pathRow = LinearLayout(this).apply {
@@ -799,11 +803,11 @@ import java.util.Calendar
 
         var sortMode = 0 // 0=名称, 1=大小, 2=修改时间
 
-        fun applySort(): List<ConnectionManager.PcFileInfo> {
+        fun applySort(): List<PcFileInfo> {
             val cmp = when (sortMode) {
-                1 -> compareBy<ConnectionManager.PcFileInfo> { !it.isDir }.thenByDescending { it.size }
-                2 -> compareBy<ConnectionManager.PcFileInfo> { !it.isDir }.thenByDescending { it.modified }
-                else -> compareBy<ConnectionManager.PcFileInfo> { !it.isDir }.thenBy { it.name.lowercase() }
+                1 -> compareBy<PcFileInfo> { !it.isDir }.thenByDescending { it.size }
+                2 -> compareBy<PcFileInfo> { !it.isDir }.thenByDescending { it.modified }
+                else -> compareBy<PcFileInfo> { !it.isDir }.thenBy { it.name.lowercase() }
             }
             return currentPcFiles.sortedWith(cmp)
         }
@@ -811,7 +815,7 @@ import java.util.Calendar
         // 多选已移除：批量「操作」按钮不再需要，隐藏（单击文件直接弹单项操作菜单）
         btnOp.visibility = View.GONE
 
-        fun renderPcList(files: List<ConnectionManager.PcFileInfo>) {
+        fun renderPcList(files: List<PcFileInfo>) {
             if (files.isEmpty()) {
                 empty.visibility = View.VISIBLE
                 empty.text = "空目录"
@@ -870,7 +874,7 @@ import java.util.Calendar
         fun refreshPcDrives() {
             pcInDrives = true
             pathTv.text = "我的电脑"
-            currentPcFiles = mutableListOf<ConnectionManager.PcFileInfo>()
+            currentPcFiles = mutableListOf<PcFileInfo>()
             empty.visibility = View.VISIBLE
             empty.text = "正在加载磁盘列表..."
             list.adapter = null
@@ -912,7 +916,7 @@ import java.util.Calendar
         }
 
         // 单个文件的弹出操作菜单（原批量「操作」菜单改为此处，随点随弹）
-        fun showPcFileMenu(file: ConnectionManager.PcFileInfo) {
+        fun showPcFileMenu(file: PcFileInfo) {
             val sel = listOf(file)
             val destDir = pcCurPath
 

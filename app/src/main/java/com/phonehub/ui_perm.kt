@@ -1,17 +1,20 @@
 package com.phonehub
 
+import com.phonehub.core.model.ConnectionState
+
+
 
 import com.phonehub.MainActivity.UrlHistoryItem
 import com.phonehub.MainActivity.PageDrag
-import com.phonehub.MainActivity.FuncInfo
+import com.phonehub.core.model.FuncInfo
 import com.phonehub.MainActivity.RevealSnapshot
 import com.phonehub.MainActivity.SlideSnapshot
 import com.phonehub.MainActivity.FileHistoryItem
 import com.phonehub.MainActivity.BrushOp
-import com.phonehub.MainActivity.ArrowOp
+import com.phonehub.core.model.ArrowOp
 import com.phonehub.MainActivity.RectOp
-import com.phonehub.MainActivity.TextOp
-import com.phonehub.MainActivity.MosaicOp
+import com.phonehub.core.model.TextOp
+import com.phonehub.core.model.MosaicOp
 import com.phonehub.MainActivity.PcAudioBridge
 import android.app.Activity
 import android.content.ClipData
@@ -291,7 +294,7 @@ import java.util.Calendar
 
     internal fun MainActivity.updateSetupVisibility() {
         Handler(Looper.getMainLooper()).post {
-            val isConnected = ConnectionManager.connectionState.value == ConnectionManager.ConnectionState.CONNECTED
+            val isConnected = ConnectionManager.connectionState.value == ConnectionState.CONNECTED
             if (isConnected || ConnectionManager.hasReceivedPcCpu()) {
                 setupScreen.visibility = View.GONE
                 mainContainer.visibility = View.VISIBLE
@@ -356,7 +359,7 @@ import java.util.Calendar
         switchTab(1)
 
         val items = uris.map { it to queryDisplayName(it) }
-        if (ConnectionManager.connectionState.value != ConnectionManager.ConnectionState.CONNECTED) {
+        if (ConnectionManager.connectionState.value != ConnectionState.CONNECTED) {
             // 还没连上电脑：先记下来，等连接成功时自动补发，免得用户白分享一次
             pendingShareFiles = items
             Toast.makeText(this, "还没连上电脑，连接成功后会自动发送", Toast.LENGTH_LONG).show()

@@ -1,5 +1,9 @@
 package com.phonehub
 
+import com.phonehub.core.model.ChannelType
+import com.phonehub.core.model.ConnectionState
+
+
 
 
 import com.phonehub.MainActivity.Companion.TAG_MIRROR_TF
@@ -10,15 +14,15 @@ import com.phonehub.MainActivity.Companion.MIRROR_CONSENT_TAP_Y
 import com.phonehub.MainActivity.Companion.MIRROR_CONSENT_TAP_DELAY_MS
 import com.phonehub.MainActivity.UrlHistoryItem
 import com.phonehub.MainActivity.PageDrag
-import com.phonehub.MainActivity.FuncInfo
+import com.phonehub.core.model.FuncInfo
 import com.phonehub.MainActivity.RevealSnapshot
 import com.phonehub.MainActivity.SlideSnapshot
 import com.phonehub.MainActivity.FileHistoryItem
 import com.phonehub.MainActivity.BrushOp
-import com.phonehub.MainActivity.ArrowOp
+import com.phonehub.core.model.ArrowOp
 import com.phonehub.MainActivity.RectOp
-import com.phonehub.MainActivity.TextOp
-import com.phonehub.MainActivity.MosaicOp
+import com.phonehub.core.model.TextOp
+import com.phonehub.core.model.MosaicOp
 import com.phonehub.MainActivity.PcAudioBridge
 import android.app.Activity
 import android.content.ClipData
@@ -848,17 +852,17 @@ import java.util.Calendar
     /** 组装电脑状态的实时展示文本 */
     internal fun MainActivity.buildPcStatusText(): String {
         val stateName = when (ConnectionManager.connectionState.value) {
-            ConnectionManager.ConnectionState.CONNECTED -> "已连接"
-            ConnectionManager.ConnectionState.CONNECTING -> "连接中"
+            ConnectionState.CONNECTED -> "已连接"
+            ConnectionState.CONNECTING -> "连接中"
             else -> {
                 val m = ConnectionManager.connectionMessage.value
                 if (!m.isNullOrBlank() && m != "未连接") m else "未连接"
             }
         }
         val channelName = when (ConnectionManager.currentChannel.value) {
-            ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
-            ConnectionManager.ChannelType.PAW -> "Cloudflare 隧道"
-            ConnectionManager.ChannelType.ADB -> "adb通道"
+            ChannelType.WIFI -> "WiFi 直连"
+            ChannelType.PAW -> "Cloudflare 隧道"
+            ChannelType.ADB -> "adb通道"
             else -> ""
         }
         val ip = ConnectionManager.getPcIp()

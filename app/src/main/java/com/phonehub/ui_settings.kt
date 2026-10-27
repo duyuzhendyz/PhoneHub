@@ -1,17 +1,21 @@
 package com.phonehub
 
+import com.phonehub.core.model.ChannelType
+import com.phonehub.core.model.ConnectionState
+
+
 
 import com.phonehub.MainActivity.UrlHistoryItem
 import com.phonehub.MainActivity.PageDrag
-import com.phonehub.MainActivity.FuncInfo
+import com.phonehub.core.model.FuncInfo
 import com.phonehub.MainActivity.RevealSnapshot
 import com.phonehub.MainActivity.SlideSnapshot
 import com.phonehub.MainActivity.FileHistoryItem
 import com.phonehub.MainActivity.BrushOp
-import com.phonehub.MainActivity.ArrowOp
+import com.phonehub.core.model.ArrowOp
 import com.phonehub.MainActivity.RectOp
-import com.phonehub.MainActivity.TextOp
-import com.phonehub.MainActivity.MosaicOp
+import com.phonehub.core.model.TextOp
+import com.phonehub.core.model.MosaicOp
 import com.phonehub.MainActivity.PcAudioBridge
 import android.app.Activity
 import android.content.ClipData
@@ -125,11 +129,11 @@ import java.util.Calendar
         val infoIp = v.findViewById<TextView>(R.id.infoIp)
 
         when (state) {
-            ConnectionManager.ConnectionState.CONNECTED -> {
+            ConnectionState.CONNECTED -> {
                 infoStatus?.text = "状态: 已连接"
                 infoStatus?.setTextColor(0xFF7BD88F.toInt())
             }
-            ConnectionManager.ConnectionState.CONNECTING -> {
+            ConnectionState.CONNECTING -> {
                 infoStatus?.text = "状态: 连接中..."
                 infoStatus?.setTextColor(0xFFFFB900.toInt())
             }
@@ -141,9 +145,9 @@ import java.util.Calendar
 
         val channel = ConnectionManager.currentChannel.value
         val channelName = when (channel) {
-            ConnectionManager.ChannelType.WIFI -> "WiFi 直连"
-            ConnectionManager.ChannelType.PAW -> "Cloudflare 隧道"
-            ConnectionManager.ChannelType.ADB -> "adb通道"
+            ChannelType.WIFI -> "WiFi 直连"
+            ChannelType.PAW -> "Cloudflare 隧道"
+            ChannelType.ADB -> "adb通道"
             else -> "无"
         }
         infoChannel?.text = "通道: $channelName"

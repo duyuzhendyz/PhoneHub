@@ -1,17 +1,20 @@
 package com.phonehub
 
+import com.phonehub.core.model.PcStatus
+
+
 
 import com.phonehub.MainActivity.UrlHistoryItem
 import com.phonehub.MainActivity.PageDrag
-import com.phonehub.MainActivity.FuncInfo
+import com.phonehub.core.model.FuncInfo
 import com.phonehub.MainActivity.RevealSnapshot
 import com.phonehub.MainActivity.SlideSnapshot
 import com.phonehub.MainActivity.FileHistoryItem
 import com.phonehub.MainActivity.BrushOp
-import com.phonehub.MainActivity.ArrowOp
+import com.phonehub.core.model.ArrowOp
 import com.phonehub.MainActivity.RectOp
-import com.phonehub.MainActivity.TextOp
-import com.phonehub.MainActivity.MosaicOp
+import com.phonehub.core.model.TextOp
+import com.phonehub.core.model.MosaicOp
 import com.phonehub.MainActivity.PcAudioBridge
 import android.app.Activity
 import android.content.ClipData
@@ -119,14 +122,14 @@ import java.util.Calendar
     }
 
     /**
-     * 把一份 [ConnectionManager.PcStatus] 填进主页「电脑状态」四宫格。
+     * 把一份 [PcStatus] 填进主页「电脑状态」四宫格。
      *
      * 抽出来是因为有两条路径要填同一组控件：
      *   1. pcStatus 状态流每次推送（运行期刷新）；
      *   2. 主页视图刚建好时垫一次当前值（[seedHomePcStats]）。
      * 两处格式必须一致，所以只留这一份实现，别再各写一遍。
      */
-    internal fun MainActivity.fillHomePcStats(page: View, st: ConnectionManager.PcStatus) {
+    internal fun MainActivity.fillHomePcStats(page: View, st: PcStatus) {
         page.findViewById<TextView>(R.id.pcCpuText)?.text =
             if (st.cpu > 0f) "${st.cpu.toInt()}%" else "--"
         page.findViewById<TextView>(R.id.pcMemText)?.text =
