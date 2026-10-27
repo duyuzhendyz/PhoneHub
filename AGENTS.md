@@ -10,9 +10,11 @@ PhoneHub 是手机-电脑互联管理套件，两个组件：
 
 - **Android App**（`app/`）：Kotlin 源码在 `app/src/main/java/com/phonehub/`，包名 `com.phonehub`。
   AGP 8.5.2，compile/target SDK 36，min SDK 24，JDK 17，versionName `2.0` / versionCode `2`。
-  **Kotlin 文件共 66 个**（2026-10-28 分块重构后：原 37 个 + 拆出的 29 个域文件）。
-  顶层 `com/phonehub/*.kt` 54 个（`cm_*` = ConnectionManager 分域、`ui_*` = MainActivity 分页、
-  `mirror_*` = 投屏引擎分链路）+ `livemap/`(4) + `toolbox/`(8)。详见
+  **Kotlin 文件共 77 个**（2026-10-28 分块重构 + `core/` 分层后：顶层 55 + `livemap/`4 +
+  `toolbox/`8 + `core/`10，合计 30,794 行 —— 数字会随改动漂移，**以实测为准**，
+  量法见 `.workbuddy/memory/MEMORY.md §8.6`）。
+  顶层 `com/phonehub/*.kt` 55 个（`cm_*` = ConnectionManager 分域、`ui_*` = MainActivity 分页、
+  `mirror_*` = 投屏引擎分链路）+ `livemap/`(4) + `toolbox/`(8) + `core/`(10)。详见
   `docs/重构报告-代码分块.md` 与 `tools/ktsplit/README.md`。
 - **桌面 App**（`desktop/`）：Python 3.8+ / PyQt5。控件是**原生 Qt**（主题层在 `desktop/ui/`：
   全局 QSS + `ui/compat.py` 把 qfluentwidgets 的名字转发到原生控件）。
@@ -117,8 +119,8 @@ python desktop\main.py
 | `ThemeColorTest.kt` | 5 | 深色主题关键取值 |
 | `SmokeTest.kt` | 2 | 冒烟 |
 | `MirrorFullscreenLayoutTest.kt` | 1 | 投屏全屏进出后底栏仍贴底（⚠️ Robolectric 在受限沙箱里会因创建锁文件失败而红，属环境问题） |
-| `core/AbrPolicyTest.kt` | 18 | 自适应码率纯策略（亚毫秒 RTT / 码率下限夹取 / 抗抖动硬顶） |
-| `core/CoreModelsTest.kt` | 15 | `ChannelType` 优先级与降级顺序、`PcStatus` 默认值、`TileMeta` 线上格式 |
+| `core/AbrPolicyTest.kt` | 20 | 自适应码率纯策略（亚毫秒 RTT / 码率下限夹取 / 抗抖动硬顶） |
+| `core/CoreModelsTest.kt` | 13 | `ChannelType` 优先级与降级顺序、`PcStatus` 默认值、`TileMeta` 线上格式 |
 | `core/ClipboardSearchTest.kt` | 8 | 剪贴板检索（大小写不敏感 / 顺序） |
 | `core/CoordinateMapperTest.kt` | 6 | 归一化坐标 → 像素（反控换算） |
 | `core/FileSizeTest.kt` | 6 | 文件大小四档边界（固定 Locale） |
@@ -195,8 +197,8 @@ call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" :app:testDebugUnitTest 
 - **异常**：`try/catch` + 最少日志，错误用 `Log.e()`。遗留代码有空的 catch 块，**不要新增**。
 - **字符串**：UI 文案用中文。
 - ⚠️ **`viewBinding`/`dataBinding`/`buildConfig` 全关**，界面一律手工 `findViewById`。
-- ⚠️ **2026-10-28 已做代码分块**：原来的三个巨型类拆成了 29 个域文件
-  （`mainactivity.kt` 9025→2154、`connectionmanager.kt` 6641→987、`phonemirrorservice.kt` 3360→1112）。
+- ⚠️ **2026-10-28 已做代码分块**：原来的三个巨型类拆成 29 个域文件 + 抽出 `core/` 纯逻辑层
+  （现在 `mainactivity.kt` **1982**、`connectionmanager.kt` **671**、`phonemirrorservice.kt` **1009** 行）。
   拆开后的函数是**同包顶层扩展函数** `internal fun MainActivity.xxx()` / `ConnectionManager.xxx()`，
   状态字段仍留在原类里。**改功能先按 `cm_*` / `ui_*` / `mirror_*` 域名找文件**，
   不要再按「大文件」的旧印象去 `mainactivity.kt` 里翻。
@@ -270,11 +272,13 @@ call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" :app:testDebugUnitTest 
 
 | 文件 | 用途 |
 |---|---|
-| `mainactivity.kt`（2154 行） | 主界面 + 生命周期 + `getPageView(index)` 页面工厂（页面实现已拆到 `ui_*.kt`） |
-| `connectionmanager.kt`（987 行） | 全部状态流与字段 + `init` + 内核函数（通道实现在 `cm_channels.kt`） |
-| `phonemirrorservice.kt`（1112 行） | 投屏 Service 骨架 + companion（93 个常量/状态流；链路在 `mirror_*.kt`） |
-| `cm_actions.kt` | 41 个 PC action 处理函数 + `PC_ACTIONS` 注册表（**加电脑端指令改这里**） |
-| `cm_*.kt`（8 个） | ConnectionManager 分域：通道 / 分发 / 文件 / 剪贴板 / 设备 / 电脑媒体 / FTP / 基地址 |
+| `mainactivity.kt`（**1982 行**） | 主界面 + 生命周期 + `getPageView(index)` 页面工厂（页面实现已拆到 `ui_*.kt`） |
+| `connectionmanager.kt`（**671 行**） | 全部状态流与字段 + `init` + 内核函数（通道实现在 `cm_channels.kt`） |
+| `phonemirrorservice.kt`（**1009 行**） | 投屏 Service 骨架 + companion（93 个常量/状态流；链路在 `mirror_*.kt`） |
+| `cm_actions.kt`（705 行） | 41 个 PC action 处理函数 + `PC_ACTIONS` 注册表（**加电脑端指令改这里**） |
+| `cm_dispatch.kt` | 分发器 `dispatchPcAction()`（只在改「分发机制本身」时才动它） |
+| `cm_*.kt`（**9 个**） | ConnectionManager 分域：actions / channels / dispatch / files / device / clipboard / pcmedia / pcftp / net |
+| `core/`（10 个文件 406 行） | ★ **零 Android 依赖**的纯逻辑层：`model/` + `AbrPolicy` / `CoordinateMapper` / `FileSize` / `ClipboardSearch` |
 | `ui_*.kt`（14 个） | MainActivity 分页：外壳 / 首页 / 文件 / 遥控 / 剪贴板 / 地图 / 投屏 / 相机 / 通知 / 设置 / 权限 / 截图 / 背景 / 杂项 |
 | `mirror_*.kt`（6 个） | 投屏链路：采集 / 编码 / 上传 / 音频 / ABR / 反控 |
 | `h264encoder.kt` | H.264 硬编码（VirtualDisplay → MediaCodec） |

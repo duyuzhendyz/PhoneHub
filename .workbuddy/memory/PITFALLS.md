@@ -642,3 +642,83 @@ $env:TEMP='F:\PhoneHub\.tmp'; $env:TMP='F:\PhoneHub\.tmp'
     "-Dorg.gradle.java.home=F:\PhoneHub\jdk17"
 ```
 （沙箱里 `desktop/ffmpeg`、`desktop/python` 写工作区外会被拒，`GRADLE_USER_HOME`/`TEMP` 必须指到工程内。）
+
+---
+
+## V. Kotlin 巨型文件拆分（扩展函数方案）+ `core/` 分层（2026-10-28）
+
+> 背景：`mainactivity.kt` 9025 / `connectionmanager.kt` 6641 / `phonemirrorservice.kt` 3360 行，
+> 拆成 29 个域文件 + 抽出 406 行 `core/` 纯逻辑层。工具链在 `tools/ktsplit/`（README 有六类
+> 编译错误对照表）。本节记的是**这次真踩到的**，下次拆文件前先读一遍。
+
+### V1. 一定会遇到的六类编译错误（按出现频率）
+
+| 报错 | 真因 | 修法 |
+|---|---|---|
+| `Unresolved reference: ChannelType` | 外层类的**嵌套类型**搬到别的文件后不在作用域 | 补 `import com.phonehub.Outer.Type` |
+| `Cannot access 'xxx': it is private in 'Klass'` | 状态字段没提升可见性 | `ktmove.py --promote`（**含 `@Volatile private var` 这种注解与修饰符同行的写法**） |
+| `Unresolved reference: @MainActivity` | `this@Outer` 在扩展函数里不存在 | 注入 `val self = this`，把标签换成 `self`（见 V2） |
+| `Type mismatch: Button but Context expected` | 上一条改错的后遗症（`this` 指到了 Button） | 同上 |
+| `Unresolved reference: MODE_PRIVATE` / `MEDIA_PROJECTION_SERVICE` | 这些常量继承自 `Context`，扩到类外后没了 | 显式写 `Context.MODE_PRIVATE` / `Context.MEDIA_PROJECTION_SERVICE` |
+| `None of the following functions can be called...`（`Toast.makeText(this, …)`） | 同上，`this` 变成了 Button | 同 `self` 修法 |
+
+### V2. 🔴 `this@Outer` **绝对不能**直接替换成 `this`
+
+它绝大多数出现在 `setOnClickListener { }` / `object : Runnable` 这类**自带接收者**的嵌套作用域里，
+直接写 `this` 会静默指到 Button/Lambda 上（编译期报的是"类型不匹配"，很容易改错方向）。
+唯一安全做法：在函数开头 `val self = this`，然后把 `this@Outer` 全替换成 `self`
+（词法作用域，嵌多少层都对）。本次 32 处 / 11 个函数。
+
+### V3. 成员跨度：按「下一个成员起始行 − 1」，**别按缩进/花括号配平**
+
+第一版按缩进找闭合括号，遇到多行参数表、多行字符串就切错；第二版改为「先做注释/字符串掩码
+（`strip_mask`），再按成员起始行切」，一次就对。字符串里的 `{` 一定先把掩码做掉，否则括号配平全错。
+
+### V4. 分节注释只认 `depth == 1`（类体直接成员层）
+
+函数体内部的 `// ---- xxx` 如果也当分节，会把成员切到错误的桶里。
+
+### V5. 类型移动要**连 `src/test` 一起扫**
+
+`ConnectionManager.ConnectionState` 这种限定引用，第一次只扫了 `app/src/main/java`，
+`DemoShotTest.kt` 里 3 处漏网 → `compileDebugUnitTestKotlin` 才炸。
+**重构的类型移动必须连 test 源码一起 grep。**
+
+### V6. ⛔ 拆分工具的结论必须用编译器验证
+
+第一版 `ktsplit` 报 `PendingSendInfo` 只有 2 行，实际 10 行且含 `Uri` ——
+凭扫描结论把它塞进 `core`，编译才发现。**扫描器给的"行数/纯度"是线索，不是事实。**
+
+### V7. 🔒 `core/` 退化是**静默**的 —— 必须有守卫测试
+
+往 `com.phonehub.core` 里 import `android.*` / `androidx.*`，**编译照样过**（都链 android.jar），
+但那批类从此不能在纯 JVM 单测里用。`CorePurityTest` 就是守这个的（判定前先去注释与字符串，
+否则文档注释里写 "Android" 会误报），并且**带一条自测用例**证明注释不算违规。
+
+### V8. ⚠️ 读源码的测试不写进 Gradle 输入 = **假绿**
+
+`CorePurityTest` / `PublicXmlTest` 都是"直接读源文件"的测试，Gradle 看不见这个依赖，
+改坏源文件也报 `UP-TO-DATE` 让测试根本不跑。必须把目录加进
+`app/build.gradle.kts` 的 `tasks.withType<Test> { inputs.files(...) }`（core 目录已加）。
+
+### V9. `formatFileSize` 的两个既有怪癖（测试钉住，别"顺手修"）
+
+- `1024*1024 - 1` 字节 → `"%.0f"` 会四舍五入成 `1024 KB`（不是 1023 KB）；
+- `"%.1f MB".format()` 走**默认 Locale**，法语区会变成逗号 → 单测里固定 `Locale.US`。
+  实现保持原样（不改线上表现），要改先确认下游是否依赖该格式。
+
+### V10. `floorBps` 必须全程整数
+
+原实现 `px * ABR_MIN_BPS_PER_PX` 常量是 `Int=10`，本来就是整数乘。抽到 core 时改 Double
+会引入四舍五入差异 —— 编译器（`Type mismatch`）挡住了，已改回 Long 全程整数。
+
+### V11. Robolectric 那条常红是**环境**，不是代码
+
+`MirrorFullscreenLayoutTest` 失败原因是建不了 `C:\Users\<me>\.robolectric-download-lock`
+（受限沙箱/权限），栈里 `com.phonehub` 出现 0 次、`org.robolectric` 26 次。
+**别为它改产品代码**；把新验证写成纯 JUnit（不依赖 Robolectric）才是这台机器上稳定的信号。
+
+### V12. 拆完的验收节奏
+
+`:app:compileDebugKotlin` 一轮 2~7 分钟（`assembleDebug` 更久）——**每搬一批编译一次**，
+别攒到最后：编译器按批次报错，一次改太多会互相淹没（本次拆 21.5k 行、16 轮编译验证）。

@@ -255,3 +255,107 @@ Windows 定时器精度 15.6ms 会把 `sleep(16.67ms)` 量化成 **31.2ms** → 
 `phone_start_mirror.py`（手机自动化）、`_ui_parse.py`（uiautomator XML 解析）。
 ⚠️ 写这类脚本：`HERE` 要**硬编码** `F:\PhoneHub\desktop`（放 `.tmp` 会 import 失败）；
 且必须 `PHONEHUB_LIVE_WINDOW=0` + `LIVE_AUTO_OPEN=False` 关掉幽灵第二消费者。
+
+---
+
+## 八、Android 代码分块 + `core/` 纯逻辑层（2026-10-28）—— 改功能先按**域名**找文件
+
+> 2026-10-28 另一个会话把三个巨型类拆成了域文件，并抽出零 Android 依赖的 `core/` 层。
+> 本节的数字是**当天 07:1x 逐文件实测**的，不是抄报告 —— 报告里的行数是中间态（见 8.7）。
+
+### 8.1 现在的文件地图（全部 77 个 `.kt` / 30,794 行）
+
+| 区域 | 文件数 | 行数 | 找什么来这里 |
+|---|---|---|---|
+| 顶层 `com/phonehub/*.kt` | **55** | 25,963 | 三个原巨型类的**骨架** + 域文件 |
+| ├ `cm_*.kt` | 9 | 6,731 | ConnectionManager 分域：`actions`(注册表+41 handler) `channels` `dispatch` `files` `device` `clipboard` `pcmedia` `pcftp` `net` |
+| ├ `ui_*.kt` | 14 | 8,317 | MainActivity 分页：`shell` `home` `files` `remote` `clipboard` `map` `mirror` `camera` `notify` `settings` `perm` `screenshot` `background` `misc` |
+| ├ `mirror_*.kt` | 6 | 2,672 | 投屏链路：`capture` `encode` `upload` `audio` `abr` `input` |
+| `com/phonehub/core/` | **10** | **406** | ★ 纯逻辑层（零 Android 依赖，**纯 JVM 可测**） |
+| `com/phonehub/livemap/` | 4 | 1,011 | GPS 轨迹 |
+| `com/phonehub/toolbox/` | 8 | 3,414 | `.ptim` 插件宿主 |
+
+**三巨头骨架现状**（都已不再是"改功能要翻 6000 行"）：
+
+| 文件 | 原 | 现 | 里面还剩什么 |
+|---|---|---|---|
+| `mainactivity.kt` | 9,025 | **1,982** | 生命周期、`getPageView(index)` 工厂、跨页共享状态 |
+| `connectionmanager.kt` | 6,641 | **671** | 全部状态流/字段、`init`、内核函数 |
+| `phonemirrorservice.kt` | 3,360 | **1,009** | Service 骨架 + companion（93 个常量/状态流） |
+| 合计 | 19,026 | **3,662**（-81%） | 另有 `transferinternals.kt`(33) 放平台相关的传输状态 |
+
+### 8.2 拆法：**同包顶层扩展函数**（不是拆类）
+
+```kotlin
+// 原来：private fun xxx() 在 ConnectionManager 类体内
+// 现在：cm_files.kt 里
+internal fun ConnectionManager.xxx() { … }
+```
+
+边界（踩过才定下来的）：
+- ✅ **只搬 `fun`**。`val`/`var` 一律不搬 —— Kotlin **扩展属性没有 backing field**，搬出去存不了状态。
+- ✅ 搬走的函数 `private` → `internal`，原类里被它们用到的 `private` 成员也提升（合计约 800 处）。
+- ❌ `override` 函数**不能**改扩展（编译器直接拒），留在原类。
+- ❌ `inner class` 依赖外部实例，用它的函数只能留在原类（截图批注整节因此没拆）。
+- ⚠️ 同包 ⇒ 调用点零 import；**跨包**（如 `core`）要补 import。
+
+### 8.3 PC 指令注册表：加一条电脑端 action 改哪儿？
+
+`handlePcMessage` 原来是个 523 行的大 `when`，现在：
+- **一个 action 一个函数 + 一张表**：`cm_actions.kt`（705 行，`PC_ACTIONS` 41 条）
+- 分发器：`cm_dispatch.kt`（631 行，`dispatchPcAction()`）
+
+→ **新增/修改电脑端指令 = 改 `cm_actions.kt`**；只有在改「分发机制本身」时才动 `cm_dispatch.kt`。
+⚠️ 注册表是 `mapOf("名字" to ::handler)`，漏登记 = 静默不响应（没有 else 兜底提醒），加完记得搜一遍名字。
+
+### 8.4 `core/` 铁律：零 Android 依赖
+
+```
+core/model/     ConnectionModels(44) MirrorModels(86) FileModels(48) ClipboardModels(17) UiModels(13) AnnotationModels(16)
+core/mirror/    AbrPolicy(110)        ← 自适应码率：sanitizeRtt / ewma / floorBps / decide
+core/input/     CoordinateMapper(34)  ← 归一化坐标 → 像素
+core/text/      FileSize(23)          ← formatFileSize
+core/clipboard/ ClipboardSearch(25)   ← 历史/收藏检索
+                合计 10 文件 406 行，android/androidx import = 0
+```
+
+- ⛔ **core 下不许 import `android.*` / `androidx.*`**，也禁止内联 `android.xxx` 全限定名。
+- 🔒 守卫测试：`CorePurityTest`（判定前先去注释/字符串，所以文档里写 "Android" 不算违规）。
+  **为什么必须有它**：往 core import android **编译照样过**（都链着 android.jar），但那批类就再也
+  不能在纯 JVM 测试里用了 —— 这种退化是**静默的**。
+- ⚠️ 守卫靠 `build.gradle.kts` 的 `tasks.withType<Test> { inputs.files(core 目录) }` 才真会跑；
+  否则 Gradle 报 `UP-TO-DATE` → **假绿**（`PublicXmlTest` 当年就栽在这）。
+- 能不能往 core 加东西的判据：**只依赖纯 Kotlin/Java 类型？**
+  · 纯数据（无 `Uri`/`Notification`/`View`/`Bitmap`）→ `core/model`
+  · 纯策略/算术（ABR、坐标、格式化、检索、编解码）→ `core/<域>`
+  · 需要 `Uri`/`File`/`CompletableDeferred` 的传输内部状态 → 留 `com.phonehub`（例：`transferinternals.kt`）
+
+### 8.5 测试现状（这台没有硬件虚拟化，纯 JVM 是唯一自动验证手段）
+
+| 组 | 用例 | 说明 |
+|---|---|---|
+| core 纯 JVM | **57** | AbrPolicy 20 / CoreModels 13 / ClipboardSearch 8 / CoordinateMapper 6 / FileSize 6 / CorePurity 4 |
+| 原有 Robolectric | 16 | PublicXml 8 / ThemeColor 5 / Smoke 2 / MirrorFullscreenLayout 1 |
+| 合计 | **73** | 另 `DemoShotTest`(2) 被 `excludeTestsMatching` 排除 |
+| 唯一常红 | `MirrorFullscreenLayoutTest` | **环境问题**：Robolectric 建不了 `~\.robolectric-download-lock`，栈里 `com.phonehub` 出现 0 次 |
+
+### 8.6 数字会漂移 —— 自己量，别抄文档
+
+AGENTS.md / HISTORY.md / `docs/重构报告-代码分块.md` 里的行数是**各自提交时的中间态**
+（例：`mainactivity.kt` 报告写 2154，实测 1982；AGENTS 写 2154/987/1112，实测 1982/671/1009）。
+要准确数字就现量（PowerShell，注意 `Measure-Object -Line` 会漏空行，别用它数行）：
+
+```powershell
+cd F:\PhoneHub\app\src\main\java\com\phonehub
+(Get-ChildItem -Filter *.kt).Count                      # 顶层文件数
+(Get-Content mainactivity.kt).Count                     # 行数（对着文件数）
+Get-ChildItem -Filter cm_*.kt | Measure-Object | % Count  # 分组文件数
+```
+
+### 8.7 相关文档 & 工具
+
+- `docs/重构报告-代码分块.md` —— 三个巨型类怎么拆的（扩展函数方案 + 六类编译错误）
+- `docs/core分层报告.md` —— core 层判据、搬了什么、**刻意没搬什么**（10 条）、下一步可下沉清单
+- `tools/ktsplit/README.md` —— 拆分工具链（`ktsplit.py` /`ktmove.py` /`split_apply.py` /
+  `fiximports.py` / `fix_companion.py` / `make_registry.py`）+ 六类编译错误对照表
+- 踩坑细节见 `PITFALLS.md §V`
