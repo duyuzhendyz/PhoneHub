@@ -1,0 +1,114 @@
+[
+ {
+  "file": "ui_background",
+  "sections": [
+   "自定义界面背景"
+  ]
+ },
+ {
+  "file": "ui_shell",
+  "sections": [
+   "Tab 栏",
+   "圆形揭示转场",
+   "底部导航栏"
+  ]
+ },
+ {
+  "file": "ui_home",
+  "sections": [
+   "首页"
+  ]
+ },
+ {
+  "file": "ui_files",
+  "sections": [
+   "文件传输",
+   "文件管理",
+   "APK 安装",
+   "应用管理"
+  ]
+ },
+ {
+  "file": "ui_remote",
+  "sections": [
+   "遥控",
+   "完整键盘",
+   "文字发送弹窗"
+  ]
+ },
+ {
+  "file": "ui_clipboard",
+  "sections": [
+   "剪贴板（已合并历史/收藏）"
+  ]
+ },
+ {
+  "file": "ui_map",
+  "sections": [
+   "移动路线图（LiveMap 控制台）",
+   "移动路线图：起停",
+   "移动路线图：查看轨迹",
+   "移动路线图：状态"
+  ]
+ },
+ {
+  "file": "ui_mirror",
+  "sections": [
+   "手机 → 电脑投屏（参考工程引擎）",
+   "投屏",
+   "电脑画面：缩放 / 平移 / 鼠标",
+   "投屏页的档位与连接（UI 逻辑来自参考工程）"
+  ]
+ },
+ {
+  "file": "ui_camera",
+  "sections": [
+   "摄像头",
+   "S8c: 摄像头控制弹窗"
+  ]
+ },
+ {
+  "file": "ui_notify",
+  "sections": [
+   "通知"
+  ]
+ },
+ {
+  "file": "ui_misc",
+  "sections": [
+   "电源管理",
+   "推送网页",
+   "电脑声音（WebView 自动收听）"
+  ]
+ },
+ {
+  "file": "ui_settings",
+  "sections": [
+   "设置",
+   "动画速度",
+   "后台任务显示开关"
+  ]
+ },
+ {
+  "file": "ui_perm",
+  "sections": [
+   "首次使用授权（无障碍 / 通知使用权）"
+  ]
+ },
+ {
+  "file": "ui_screenshot",
+  "sections": [
+   "截图"
+  ]
+ },
+ {
+  "file": null,
+  "sections": [
+   "Flow 收集",
+   "连接",
+   "工具箱（底栏「工具」，tab 18）",
+   "ToolboxHost 实现（工具箱要宿主提供的能力，就这 4 个）",
+   "截图批注"
+  ]
+ }
+]

@@ -1,0 +1,38 @@
+[
+ {
+  "file": "mirror_abr",
+  "funcs": ["measureRtt", "resetAbrState", "maybeAdaptBitrate", "senderSnapshot",
+            "clearStatsLine", "reportStats"]
+ },
+ {
+  "file": "mirror_capture",
+  "funcs": ["startMirror", "setupDisplay", "requestRebuildDisplay", "currentRotation",
+            "onRotationMaybeChanged", "startRotationWatch", "stopRotationWatch",
+            "applySettingsAndRebuild", "notifyPcMode", "teardownDisplay",
+            "releaseCapture", "acquireKeepAwake", "releaseKeepAwake",
+            "compressFrameWithCap", "rememberFrame", "compressJpeg", "realScreenSize",
+            "wantsVideoCapture", "mirrorStatusText"]
+ },
+ {
+  "file": "mirror_encode",
+  "funcs": ["onH264Nal", "encodeQueuePush", "startEncoder", "stopEncoder",
+            "encodeAndEnqueue", "diffTiles", "tileDiffers", "mergeDirtyRects",
+            "encodeRects", "encodeTiles", "enqueue", "imageToSendBitmap",
+            "obtainPaddedBitmap", "releasePaddedBitmap", "concatNal", "flushH264Batch"]
+ },
+ {
+  "file": "mirror_upload",
+  "funcs": ["startUploaders", "uploadLoop", "handleUploadResult", "uploadFrame",
+            "stopUploaders", "finishLoop", "sendResult"]
+ },
+ {
+  "file": "mirror_audio",
+  "funcs": ["startAudioCapture", "pcmPeak16", "audioLoop", "audioSenderLoop",
+            "stopAudioCapture", "postAudioStart", "postAudioChunk"]
+ },
+ {
+  "file": "mirror_input",
+  "funcs": ["ctrlReady", "execRemoteCmds", "handleRemoteTap", "handleRemoteSwipe",
+            "showTapMarker"]
+ }
+]

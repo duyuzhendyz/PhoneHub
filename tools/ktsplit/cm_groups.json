@@ -1,0 +1,55 @@
+[
+ {
+  "file": "cm_dispatch",
+  "funcs": ["handlePcMessage", "handleCommand", "reportCmdResult", "runAccessibilityCmd",
+            "hintImeOnce", "tryCommitViaIme", "legacyKeyFallback", "retryCommitViaImeAsync",
+            "handleKeyInputFromPc"]
+ },
+ {
+  "file": "cm_channels",
+  "sections": ["连接", "ADB 检测", "IP 缓存", "生命周期", "底层发送"],
+  "funcs": ["startChannel", "switchChannelImmediate", "startStatusPolling", "startMsgPolling",
+            "handlePollFailure", "testPawConnection", "probePawStatus", "channelName",
+            "getPawUrl", "getSecretToken", "setPawConfig", "persistSecretToken",
+            "pawBaseWithPort", "pawRoot", "pawBase", "loadPawConfig"]
+ },
+ {
+  "file": "cm_clipboard",
+  "sections": ["剪贴板", "剪贴板历史 / 收藏", "Task 12: 文字接收通知"]
+ },
+ {
+  "file": "cm_files",
+  "sections": ["文件传输", "Task: 文件接收通知（PC→手机）", "文件管理", "应用列表"],
+  "funcs": ["requestPcFile", "resolveWritableReceiveDir", "isDirWritable",
+            "isPublicDownloadDir", "publishToPublicDownload", "guessMimeType",
+            "findPublicDownloadUri"]
+ },
+ {
+  "file": "cm_pcmedia",
+  "sections": ["电脑画面拉取（save.md 功能7 电脑→手机）", "电脑音频拉取与播放",
+               "电脑声音媒体通知", "电脑声音后台保活锁",
+               "电脑摄像头画面拉取（save.md 功能8）", "S8b: 电脑摄像头控制（手机→PC）"]
+ },
+ {
+  "file": "cm_device",
+  "sections": ["截图", "网页推送", "电源指令", "位置数据",
+               "远程控制（归一化坐标→像素坐标）", "通知监听", "正在播放上报",
+               "媒体信息监控", "状态上报"],
+  "funcs": ["isNotificationListenerEnabled", "requestNotificationListenerRebind",
+            "openNotificationSettings"]
+ },
+ {
+  "file": "cm_pcftp",
+  "sections": ["PC 端文件访问：走常驻 FTP（5430）"]
+ },
+ {
+  "file": "cm_net",
+  "sections": ["自研投屏/音频传输"]
+ },
+ {
+  "file": null,
+  "funcs": ["init", "emitAutoOpen", "getPcIp", "isPcAdbOk", "hasReceivedPcCpu",
+            "hasStoragePermission", "openStorageSettings", "runOnUiThread",
+            "isAppInForeground"]
+ }
+]

@@ -1,5 +1,34 @@
 # HISTORY.md — PhoneHub
 
+## 2026-10-28：安卓端代码分块重构（三个巨型类拆成 29 个域文件）
+
+**动机**：`mainactivity.kt` 9025 行、`connectionmanager.kt` 6641 行、`phonemirrorservice.kt` 3360 行，
+三个文件占安卓代码 68%。改任何功能都要在 6000 行里找；`connectionmanager.kt` 里连一个辅助类都没有，
+41 个电脑端 action 分支全挤在一个 523 行的函数里。
+
+**做法（零逻辑改动）**：只搬 `fun`，`val/var/class` 全部留在原类（Kotlin 扩展属性没有 backing field）。
+搬走的函数改成 `internal fun 类名.xxx()`（同包顶层扩展），**调用点零改动**。
+原类 `private` → `internal`（合计 800 处）。第 4 阶段把 `handlePcMessage` 的 41 分支 `when`
+改成「一 action 一函数 + `PC_ACTIONS` 注册表」。
+
+**结果**：
+- 文件数 37 → 66；最大文件 9025 → 2154；三个巨型类合计 19,026 → 4,253 行（-78%）
+- 新增 8 个 `cm_*`（ConnectionManager 分域）、14 个 `ui_*`（MainActivity 分页）、6 个 `mirror_*`（投屏链路）、1 个 `cm_actions.kt`（注册表）
+- 工具链入库 `tools/ktsplit/`（6 个脚本 + README，含六类必踩编译错误对照表）
+- 完整报告：`docs/重构报告-代码分块.md`
+
+**踩坑（已写进 README）**：
+1. `this@MainActivity` 不能直接替换成 `this` —— 它多在 `setOnClickListener { }` 这类自带接收者的
+   嵌套作用域里，直接换会变成 Button；必须注入局部别名 `val self = this`（32 处 / 11 个函数）。
+2. 外层类的**嵌套类型**与 **companion 成员**跨文件都要显式 import。
+3. 继承自 Context 的常量（`MODE_PRIVATE`、`MEDIA_PROJECTION_SERVICE`）要写成 `Context.XXX`。
+4. `override` 函数不能做扩展；`inner class` 用到的函数只能留在原类（截图批注整节未拆）。
+5. 分支边界必须按**花括号配平**判，不能按缩进 —— 分支体里的注释同样是 12 空格缩进。
+
+**验证**：16 轮 `:app:compileDebugKotlin`（每阶段绿了才提交）；`assembleDebug` 成功
+（APK 12,867,621 B）；16 个单测 15 通过、1 个（Robolectric）因受限环境无法创建下载锁文件而失败
+（失败栈里 `com.phonehub` 出现 0 次，属环境问题）。**运行期行为需装机确认**（本机无虚拟化）。
+
 ## 2026-09-12：屏幕镜像（Screen Mirroring）并入主工程
 
 将 `cs_apps/Screen_mirroring/` 验证过的投屏能力移植进主工程 PhoneHub（原则：**换引擎、留管道**）。
