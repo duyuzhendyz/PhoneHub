@@ -1,5 +1,10 @@
 package com.phonehub
 
+import com.phonehub.core.model.ChannelType
+import com.phonehub.core.model.ConnectionState
+import com.phonehub.core.model.PcStatus
+
+
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -100,14 +105,14 @@ class DemoShotTest {
     /** 注入「已连接」状态，让界面显示真实的工作态而不是空壳。 */
     private fun injectConnected() {
         val cm = ConnectionManager
-        setFlow(cm, "_connectionState", ConnectionManager.ConnectionState.CONNECTED)
-        setFlow(cm, "_currentChannel", ConnectionManager.ChannelType.WIFI)
+        setFlow(cm, "_connectionState", ConnectionState.CONNECTED)
+        setFlow(cm, "_currentChannel", ChannelType.WIFI)
         setFlow(cm, "_connectionMessage", "已连接 — WiFi 直连")
         setFlow(cm, "_connectionLatency", 12L)
         setFlow(cm, "_phoneMemUsage", 38f)
         setFlow(
             cm, "_pcStatus",
-            ConnectionManager.PcStatus(
+            PcStatus(
                 cpu = 23f, mem = 45f,
                 netSent = 131072L, netRecv = 2516582L,
                 at = System.currentTimeMillis()

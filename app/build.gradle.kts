@@ -85,7 +85,10 @@ android {
             "src/main/res/values/public.xml",
             "src/main/res/values/styles.xml",
             "src/main/res/values-night/styles.xml",
-            "src/main/AndroidManifest.xml"
+            "src/main/AndroidManifest.xml",
+            // core 层纯度守卫测试（CorePurityTest）直接读这个目录下的 .kt 源码，
+            // 不声明成输入的话，往 core 里塞 android import 也会报 UP-TO-DATE 而不跑测试。
+            project.fileTree("src/main/java/com/phonehub/core")
         ).withPropertyName("themeAndIdSourceFiles")
         // 这些是校验对象，输出变了没有意义；关掉 up-to-date 的输出快照省时间
         outputs.upToDateWhen { false }
