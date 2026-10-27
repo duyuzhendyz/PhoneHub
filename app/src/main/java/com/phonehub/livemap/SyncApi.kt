@@ -1,6 +1,8 @@
 package com.phonehub.livemap
 
 import android.content.Context
+import com.phonehub.ConnectionManager
+import com.phonehub.getLiveMapBaseUrl
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
