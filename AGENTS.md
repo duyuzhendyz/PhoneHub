@@ -109,14 +109,20 @@ python desktop\main.py
 
 ### 测试（Android）
 
-**16 个纯 JVM 用例**（JUnit 4.13.2 + Robolectric 4.16）：
+**73 个纯 JVM 用例**（JUnit 4.13.2 + Robolectric 4.16）：
 
 | 文件 | 用例 | 覆盖 |
 |---|---|---|
 | `PublicXmlTest.kt` | 8 | `public.xml` 固定 ID 表 |
 | `ThemeColorTest.kt` | 5 | 深色主题关键取值 |
 | `SmokeTest.kt` | 2 | 冒烟 |
-| `MirrorFullscreenLayoutTest.kt` | 1 | 投屏全屏进出后底栏仍贴底 |
+| `MirrorFullscreenLayoutTest.kt` | 1 | 投屏全屏进出后底栏仍贴底（⚠️ Robolectric 在受限沙箱里会因创建锁文件失败而红，属环境问题） |
+| `core/AbrPolicyTest.kt` | 18 | 自适应码率纯策略（亚毫秒 RTT / 码率下限夹取 / 抗抖动硬顶） |
+| `core/CoreModelsTest.kt` | 15 | `ChannelType` 优先级与降级顺序、`PcStatus` 默认值、`TileMeta` 线上格式 |
+| `core/ClipboardSearchTest.kt` | 8 | 剪贴板检索（大小写不敏感 / 顺序） |
+| `core/CoordinateMapperTest.kt` | 6 | 归一化坐标 → 像素（反控换算） |
+| `core/FileSizeTest.kt` | 6 | 文件大小四档边界（固定 Locale） |
+| `core/CorePurityTest.kt` | 4 | **架构守卫**：`core/` 禁止 android/androidx 依赖 |
 
 ```batch
 call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" :app:testDebugUnitTest --offline -Pkotlin.compiler.execution.strategy=in-process
@@ -195,6 +201,16 @@ call "F:\PhoneHub\gradle-dist\gradle-8.9\bin\gradle.bat" :app:testDebugUnitTest 
   状态字段仍留在原类里。**改功能先按 `cm_*` / `ui_*` / `mirror_*` 域名找文件**，
   不要再按「大文件」的旧印象去 `mainactivity.kt` 里翻。
   拆分类工具的用法与六类必踩编译错误见 `tools/ktsplit/README.md`。
+- ⭐ **`com.phonehub.core` 是唯一允许被纯 JVM 单测直接使用的层**，硬规则：
+  **core 下不许 import `android.*` / `androidx.*`**（`CorePurityTest` 守着，改坏会红）。
+  往 core 加东西的判据：这段逻辑是否**只依赖纯 Kotlin/Java 类型**？
+  · 纯数据（无 `Uri`/`Notification`/`View`/`Bitmap`）→ 放 `core/model`
+  · 纯策略/算术（ABR、坐标换算、格式化、检索、编解码）→ 放 `core/<域>`
+  · 需要 `Uri`/`File`/`CompletableDeferred` 的传输内部状态 → 留在 `com.phonehub`
+    （例：`transferinternals.kt`），别硬塞进 core。
+  ⚠️ 新增读源码的测试时，必须把被读的目录加进 `build.gradle.kts` 的
+  `tasks.withType<Test> { inputs.files(...) }`（core 目录已加），否则 Gradle 会报
+  UP-TO-DATE 让测试根本不跑。
 
 ---
 
@@ -573,6 +589,9 @@ $env:LOCALAPPDATA="F:\PhoneHub\.localappdata"; $env:TEMP="F:\PhoneHub\.tmp"
 ## 文档与记忆
 
 - `HISTORY.md` —— 按日期的改动记录
+- `docs/重构报告-代码分块.md` —— 三个巨型类怎么拆的（扩展函数方案 + 六类编译错误）
+- `docs/core分层报告.md` —— `core/` 纯逻辑层：判据、搬了什么、刻意没搬什么、守卫测试
+- `tools/ktsplit/README.md` —— 拆分工具链（下次再遇到巨型文件直接复用）
 - `news.md` —— 工具箱（`.ptim`）需求文档
 - `.workbuddy/memory/` —— 每日工作日志 + `MEMORY.md` + `PITFALLS.md`（**动投屏/`public.xml` 前先读**）
 - `README.md` —— 面向用户的功能与上手说明

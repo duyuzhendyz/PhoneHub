@@ -1,5 +1,36 @@
 # HISTORY.md — PhoneHub
 
+## 2026-10-28（第二轮）：抽出 `core/` 纯逻辑层 + 57 个纯 JVM 用例
+
+**动机**：本机没有硬件虚拟化（跑不了模拟器），**纯 JVM 单测是唯一能自动验证行为的手段**。
+但 ABR 策略、反控坐标、文件大小格式化这些纯算术原来都长在扩展函数里，
+体内混着「读 flow / 写编码器 / 打日志」，想测算的部分必须先造一个 Service —— 纯 JVM 里做不到。
+
+**做法**：
+- 建立 `com.phonehub.core`，硬规则：**零 Android 依赖**（`import android.*` / `androidx.*` 一律禁止）。
+- 搬 24 个纯数据类型 → `core/model`（从三个巨型类的嵌套类型搬出，字段一字未改）。
+- 抽出 4 个纯策略模块：`AbrPolicy`（sanitizeRtt / ewma / floorBps / decide）、
+  `CoordinateMapper`、`FileSize`、`ClipboardSearch`。
+- 接线时**只换实现不动语义**，原注释块（尤其 P1-3 抗抖动说明）原样保留。
+
+**结果**：core 10 文件 406 行 / 0 Android 引用；`connectionmanager.kt` 988→659、
+`mainactivity.kt` 2155→1973、`phonemirrorservice.kt` 1113→1007；
+**纯 JVM 用例 16 → 73**（新增 57 全绿）。
+
+**守卫**：新增 `CorePurityTest` —— 扫 `core/**/*.kt`（先去注释/字符串）断言无 android 引用。
+它必须配上 `build.gradle.kts` 的 `inputs.files(core 目录)`，否则改坏 core 也报 UP-TO-DATE 不跑。
+
+**踩坑**：
+1. 纯度扫描被错误的成员跨度骗过（`PendingSendInfo` 报 2 行实际 10 行且含 `Uri`）→
+   **扫描结论必须用编译验证**。
+2. 限定引用 `ConnectionManager.ConnectionState` 第一次只扫了 main，漏了 test（`DemoShotTest.kt` 3 处）。
+3. `floorBps` 第一版写成 Double 运算被编译器挡下 —— 原实现是整数乘（常量 `Int=10`）。
+4. 单测抓到 `formatFileSize` 边界怪癖：`1024*1024-1` 字节被 `%.0f` 四舍五入成 `1024 KB`（既有行为，钉住）。
+5. `"%.1f MB".format()` 走默认 Locale，单测里必须固定 `Locale.US`。
+
+**验证**：全量 73 用例 72 过（唯一失败是 Robolectric 环境问题，与代码无关）；
+`assembleDebug` 成功。报告：`docs/core分层报告.md`。
+
 ## 2026-10-28：安卓端代码分块重构（三个巨型类拆成 29 个域文件）
 
 **动机**：`mainactivity.kt` 9025 行、`connectionmanager.kt` 6641 行、`phonemirrorservice.kt` 3360 行，
