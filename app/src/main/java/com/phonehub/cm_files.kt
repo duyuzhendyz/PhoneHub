@@ -1,4 +1,5 @@
 package com.phonehub
+import com.phonehub.core.text.formatFileSize
 
 
 import com.phonehub.core.model.PcStatus
@@ -627,16 +628,6 @@ import java.util.Locale
         pendingFileTransfer = null
         clearPersistedPendingFile()
         _pendingFileReceive.tryEmit(null)
-    }
-
-    /** 格式化文件大小（用于通知显示） */
-    internal fun ConnectionManager.formatFileSize(b: Long): String {
-        return when {
-            b >= 1024L * 1024 * 1024 -> "%.2f GB".format(b / (1024.0 * 1024 * 1024))
-            b >= 1024L * 1024 -> "%.1f MB".format(b / (1024.0 * 1024))
-            b >= 1024L -> "%.0f KB".format(b / 1024.0)
-            else -> "$b B"
-        }
     }
 
     // ============================== 状态上报 ==============================

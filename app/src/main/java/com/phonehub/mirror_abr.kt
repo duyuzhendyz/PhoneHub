@@ -1,4 +1,5 @@
 package com.phonehub
+import com.phonehub.core.mirror.AbrPolicy
 
 
 
@@ -90,16 +91,11 @@ import java.util.concurrent.atomic.AtomicLong
      */
     internal fun PhoneHubMirrorService.measureRtt(t0: Long, t1: Long) {
         if (!usingH264) return
-        var rtt = (t1 - t0).toDouble()
-        if (rtt <= 0.0 || rtt > ABR_RTT_MAX_MS) return   // 时钟异常 / 超时失败：丢弃
-        // 亚毫秒采样记成下限值（见上面的说明），否则好链路永远采不到样本
-        if (rtt < ABR_RTT_FLOOR_MS) rtt = ABR_RTT_FLOOR_MS
+        // 过滤（≤0 / 超时丢弃）+ 亚毫秒下限：见 core/mirror/AbrPolicy.sanitizeRtt 注释
+        val rtt = AbrPolicy.sanitizeRtt((t1 - t0).toDouble(), ABR_RTT_FLOOR_MS, ABR_RTT_MAX_MS)
+            ?: return
         synchronized(abrLock) {
-            if (abrRttCount == 0) {
-                abrRttEwma = rtt            // 第一个样本直接当基准
-            } else {
-                abrRttEwma = abrRttEwma * 0.8 + rtt * 0.2
-            }
+            abrRttEwma = AbrPolicy.ewma(abrRttEwma, rtt, abrRttCount)
             abrRttCount++
         }
     }
@@ -131,10 +127,7 @@ import java.util.concurrent.atomic.AtomicLong
                 abrMin = ABR_ECO_MIN_BPS
                 abrMax = ECO_MAX_BPS
             } else {
-                val pxFloor = (px * ABR_MIN_BPS_PER_PX)
-                val safeFloor = minOf(maxOf(ABR_MIN_BPS.toLong(), pxFloor),
-                                      (ABR_MAX_BPS / 2).toLong())
-                abrMin = safeFloor.toInt()
+                abrMin = AbrPolicy.floorBps(px, ABR_MIN_BPS, ABR_MIN_BPS_PER_PX, ABR_MAX_BPS)
                 abrMax = ABR_MAX_BPS
             }
             abrRttCount = 0
@@ -160,23 +153,23 @@ import java.util.concurrent.atomic.AtomicLong
             if (now - abrLastChangeAt < ABR_MIN_INTERVAL_MS) return
 
             val rtt = abrRttEwma
-            var target = abrBitrate
-            if (rtt > ABR_RTT_HIGH_MS) {
-                // 拥塞：立即降（0.8），并清零"连续好"计数
-                target = (target * ABR_DOWN_FACTOR).toInt()
-                abrGoodStreak = 0
-            } else if (rtt < ABR_RTT_GOOD_MS) {
-                abrGoodStreak++
-                if (abrGoodStreak >= ABR_UP_STABLE) {
-                    // 连续够多次"好"才升一档（1.1），升完清零重新攒
-                    target = (target * ABR_UP_FACTOR).toInt()
-                    abrGoodStreak = 0
-                }
-            } else {
-                // 中间区间：不动；同时让好样本计数缓慢回落，
-                // 避免"好一下坏一下"也能攒够升档次数
-                if (abrGoodStreak > 0) abrGoodStreak--
-            }
+            // 纯策略在 core/mirror/AbrPolicy.kt（可单测）：升降档 + clamp + 抗抖动硬顶
+            val decision = AbrPolicy.decide(
+                currentBps = abrBitrate,
+                rttEwmaMs = rtt,
+                goodStreak = abrGoodStreak,
+                minBps = abrMin,
+                maxBps = abrMax,
+                ecoActive = isEcoTierActive,
+                ecoMaxBps = ECO_MAX_BPS,
+                rttHighMs = ABR_RTT_HIGH_MS,
+                rttGoodMs = ABR_RTT_GOOD_MS,
+                upStable = ABR_UP_STABLE,
+                downFactor = ABR_DOWN_FACTOR,
+                upFactor = ABR_UP_FACTOR
+            )
+            // 好样本计数无论如何都要回写（迁移前的行为：码率没变也更新 streak）
+            abrGoodStreak = decision.goodStreak
 
             // ══════════════════════════════════════════════════════════
             // 【P1-3】抗抖动档必须**硬顶** ECO_MAX_BPS。
@@ -199,14 +192,12 @@ import java.util.concurrent.atomic.AtomicLong
             // 现在：除了 coerceIn，再显式取一次 min(ECO_MAX_BPS)，
             // 保证抗抖动档下**任何路径**都不会超过 800k。
             // ══════════════════════════════════════════════════════════
-            target = target.coerceIn(abrMin, abrMax)
-            if (isEcoTierActive) target = minOf(target, ECO_MAX_BPS)
-            if (target == abrBitrate) return
-            abrBitrate = target
+            if (!decision.changed) return
+            abrBitrate = decision.nextBitrateBps
             abrLastChangeAt = now
-            enc.setBitrate(target)
+            enc.setBitrate(decision.nextBitrateBps)
             Log.i(TAG, "[ABR] RTT ewma=%.1fms → 码率 %d kbps%s"
-                    .format(rtt, target / 1000,
+                    .format(rtt, decision.nextBitrateBps / 1000,
                             if (isEcoTierActive) "（抗抖动档硬顶 ${ECO_MAX_BPS / 1000}k）" else ""))
         }
     }

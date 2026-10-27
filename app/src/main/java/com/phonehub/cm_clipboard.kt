@@ -1,4 +1,5 @@
 package com.phonehub
+import com.phonehub.core.clipboard.ClipboardSearch
 
 
 import com.phonehub.core.model.PcStatus
@@ -665,15 +666,11 @@ import java.util.Locale
         }
     }
 
-    fun ConnectionManager.searchClipboardHistory(query: String): List<ClipboardItem> {
-        val q = query.lowercase()
-        return _clipboardHistory.value.filter { it.content.lowercase().contains(q) }
-    }
+    fun ConnectionManager.searchClipboardHistory(query: String): List<ClipboardItem> =
+        ClipboardSearch.filter(_clipboardHistory.value, query)
 
-    fun ConnectionManager.searchClipboardFavorites(query: String): List<ClipboardItem> {
-        val q = query.lowercase()
-        return _clipboardFavorites.value.filter { it.content.lowercase().contains(q) }
-    }
+    fun ConnectionManager.searchClipboardFavorites(query: String): List<ClipboardItem> =
+        ClipboardSearch.filter(_clipboardFavorites.value, query)
 
     internal fun ConnectionManager.sendClipboardHistoryToPc() {
         scope.launch {

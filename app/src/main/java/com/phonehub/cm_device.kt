@@ -1,4 +1,5 @@
 package com.phonehub
+import com.phonehub.core.input.mapNormalizedToPixel
 
 
 import com.phonehub.core.model.PcStatus
@@ -729,8 +730,9 @@ import java.util.Locale
         val screenHeight = metrics.heightPixels
         LogUtil.connD("屏幕尺寸: ${screenWidth}x${screenHeight}")
         
-        val px = (normX * screenWidth).toInt() + offx
-        val py = (normY * screenHeight).toInt() + offy
+        val point = mapNormalizedToPixel(normX, normY, screenWidth, screenHeight, offx, offy)
+        val px = point.x
+        val py = point.y
         LogUtil.connI("归一化坐标 (${normX}, ${normY}) +偏移($offx,$offy) -> 像素坐标 ($px, $py)")
         
         val acc = PhoneHubAccessibilityService.instance
