@@ -31,6 +31,16 @@
 **验证**：全量 73 用例 72 过（唯一失败是 Robolectric 环境问题，与代码无关）；
 `assembleDebug` 成功。报告：`docs/core分层报告.md`。
 
+**真机安装验证（2026-10-28 12:06，荣耀 9X / HLK-AL10 / Android 10，WiFi ADB `192.168.3.60:5555`）**：
+- `adb install -r app-debug.apk` → **Success**（19.7s）。**覆盖安装，数据保留**：
+  `firstInstallTime=2026-10-23 00:59`、`lastUpdateTime=2026-10-28 12:06`（没走卸载）。
+- 拉起 `com.phonehub/.MainActivity` → 进程存活（pid 25217），**`logcat -b crash` 全空**，
+  主日志无 `FATAL EXCEPTION`。
+- 随后用户切到抖音，PhoneHub 转后台仍在正常跑（日志可见剪贴板轮询、
+  `MediaSessionService` 检查 `com.phonehub.NotificationListener`、GPS 活跃），
+  说明分块后的服务/监听器注册链路没断。
+- 这也是三轮重构（拆 29 个域文件 + 抽 core）后**第一次真机启动**，此前只有编译/单测/打包三重验证。
+
 ## 2026-10-28：安卓端代码分块重构（三个巨型类拆成 29 个域文件）
 
 **动机**：`mainactivity.kt` 9025 行、`connectionmanager.kt` 6641 行、`phonemirrorservice.kt` 3360 行，
