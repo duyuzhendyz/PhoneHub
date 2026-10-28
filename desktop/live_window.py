@@ -1460,6 +1460,11 @@ class LiveWindow(QWidget):
         self.scrcpy_host.setStyleSheet("background:#000;")
         self.scrcpy_host.setVisible(False)
         root.addWidget(self.scrcpy_host, 1)
+        # 子窗口模式：容器尺寸一变就立刻把 scrcpy 子窗口摆正（见 eventFilter）
+        try:
+            self.scrcpy_host.installEventFilter(self)
+        except Exception:
+            pass
 
         # 底部两行：上行=声音**状态文本** + 录制开关；下行=控制面板 + 两点滑动
         bottom = QFrame()
@@ -1605,15 +1610,37 @@ class LiveWindow(QWidget):
     #: scrcpy 窗口标题（用来 FindWindow 找到它）
     SCRCPY_TITLE = "PhoneHubScrcpy"
 
-    # ── #13 清晰度档位：(key, 标签, -m 最大边长, -b 码率上限) ──────────────────
+    # ── 清晰度档位：(key, 标签, -m 最大边长, -b 码率上限, 该档追加参数) ────────────
+    #  2026-10-28（用户给定命令行，三档固定）：
+    #    标清：scrcpy -m 1080 -b 4M --video-codec=h264 --stay-awake -K --no-clipboard-autosync
+    #    高清：scrcpy -m 1920 -b 8M --video-codec=h264 --stay-awake -K --no-clipboard-autosync
+    #    原生：scrcpy -m 2340 -b 8M --video-codec=h264 --video-encoder=c2.android.avc.encoder
+    #          --stay-awake -K --no-clipboard-autosync
+    #  ⚠️ 原生档必须指定 **软件编码器 c2.android.avc.encoder**：本机（荣耀 9X / 麒麟 810）
+    #     的厂商硬编码 OMX.hisi.video.encoder.avc 长边上限 1920，`-m 2340` 用它会直接
+    #     编码失败；软件编码器才能出 1080x2336（实测，见 _smoke_scrcpy_geom.py）。
     #  持久化在 ~/PhoneHub/data/scrcpy_prefs.json（兼容 settings.json 的 scrcpy_clarity），
     #  跟随定时器每秒 stat 一次 → 设置页改完**不用重启桌面 app**，热重启 scrcpy 就生效。
     SCRCPY_CLARITY_TIERS = (
-        ("low",    "流畅 720p",  720,  "3M"),
-        ("medium", "均衡 1080p", 1080, "8M"),
-        ("high",   "高清 1440p", 1440, "16M"),
+        ("sd",     "标清 1080p", 1080, "4M", ()),
+        ("hd",     "高清 1920p", 1920, "8M", ()),
+        ("native", "原生 2340p", 2340, "8M",
+         ("--video-encoder=c2.android.avc.encoder",)),
     )
-    SCRCPY_CLARITY_DEFAULT = "medium"
+    SCRCPY_CLARITY_DEFAULT = "hd"
+    #: 老档位 key 的迁移表（low/medium/high 是 2026-10-26 之前的命名）
+    #: low=720 / medium=1080 / high=1440 → 就近映射：前两个落到"标清 1080"，
+    #: high 落到"高清 1920"（继续走**硬件**编码器；原生档要用户显式选）。
+    SCRCPY_CLARITY_ALIASES = {
+        "low": "sd", "medium": "sd", "high": "hd",
+        "480": "sd", "720": "sd", "1080": "sd", "1440": "hd", "1920": "hd", "2340": "native",
+        "标清": "sd", "高清": "hd", "原生": "native",
+    }
+    #: 键盘模式参数（用户 2026-10-28 给定的命令行里是 `-K` = `--keyboard=uhid`）。
+    #: ⚠️ uhid 会让 Android 认为接了**物理键盘** —— 部分 ROM 上手机软键盘不再自动弹出。
+    #:    真遇到这个问题时**不用改代码**：设环境变量 PHONEHUB_SCRCPY_KEYBOARD=disabled
+    #:    （或 sdk）即可，取值 disabled / sdk / uhid。
+    SCRCPY_KEYBOARD_DEFAULT = "uhid"
 
     # ── #16 跟随定时器周期 ────────────────────────────────────────────────
     #  原来写死 5ms = 200 次/秒唤醒，每一拍约 7 次 Win32 调用（最贵的是
@@ -1625,6 +1652,27 @@ class LiveWindow(QWidget):
     FOLLOW_BURST_MS = 8
     FOLLOW_BURST_SECS = 0.5
     FOLLOW_HIDDEN_MS = 100
+    #: 子窗口模式下的稳定态周期：子窗口只需要"发现被 scrcpy 自己改了尺寸"这一件事，
+    #:  50ms（20Hz）足够，还能少一半唤醒。
+    FOLLOW_CHILD_MS = 50
+
+    #: ╔══════════════════════════════════════════════════════════════════════════╗
+    #: ║ **scrcpy 子窗口模式**（2026-10-28，用户 #1/#2 要求）                        ║
+    #: ║                                                                          ║
+    #: ║ True（默认）= scrcpy 的窗口被 SetParent 到 [scrcpy_host] 里，变成**子窗口**：║
+    #: ║   · 拖动/缩放本窗口 → 画面**天生**跟着走（Windows 子窗口语义，没有跟随逻辑）║
+    #: ║   · 缩放本窗口 → 画面**天生**跟着变大变小（scrcpy 按窗口尺寸缩放视频）      ║
+    #: ║   · 不再需要 owner 补挂 / 双向同步 / 屏幕夹取 / 画布重排那一整套启发式      ║
+    #: ║                                                                          ║
+    #: ║ ⚠️ 2026-10-22 曾判定"SetParent 会让 SDL/GL 停止绘制 → 纯黑"，**已被实测推翻**：║
+    #: ║   当时的黑屏是因为只 SetParent 而没有把窗口样式改成 WS_CHILD（缺这一步时   ║
+    #: ║   窗口仍是 WP_POPUP，Windows 不会把它当子窗口绘制）。现在按                 ║
+    #: ║   `WS_CHILD` + `SWP_FRAMECHANGED` 正确收养，direct3d/opengl/software 三个   ║
+    #: ║   render driver 都实测有画面（`desktop/_smoke_scrcpy_geom.py` 可复验）。    ║
+    #:                                                                          ║
+    #: ║ 一键回退：置 False → 回到老的双向几何跟随（`_follow_scrcpy` 的老分支）。    ║
+    #: ╚══════════════════════════════════════════════════════════════════════════╝
+    SCRCPY_CHILD_MODE = True
 
     #: 清晰度改完 → 等旧 scrcpy 真退出后再起新的（避免两个 scrcpy 抢同一台手机）
     _scrcpy_restart = pyqtSignal()
@@ -1673,11 +1721,27 @@ class LiveWindow(QWidget):
                 sig.append(None)
         return tuple(sig)
 
+    @classmethod
+    def _norm_clarity(cls, v):
+        """把任意写法归一成合法档位 key（含老 key / 数字 / 中文标签）；不合法返回 None。"""
+        s = str(v or "").strip().lower()
+        if not s:
+            return None
+        if s in [t[0] for t in cls.SCRCPY_CLARITY_TIERS]:
+            return s
+        # 老 prefs 里可能写成 "标清 1080p" 这种整标签
+        for t in cls.SCRCPY_CLARITY_TIERS:
+            if s == t[1].lower():
+                return t[0]
+        for alias, key in cls.SCRCPY_CLARITY_ALIASES.items():
+            if s == alias.lower():
+                return key
+        return None
+
     def _load_scrcpy_clarity(self):
         """读清晰度档位：环境变量 > settings.json:scrcpy_clarity > scrcpy_prefs.json:clarity。"""
-        valid = [t[0] for t in self.SCRCPY_CLARITY_TIERS]
-        env = (os.environ.get("PHONEHUB_SCRCPY_CLARITY") or "").strip().lower()
-        if env in valid:
+        env = self._norm_clarity(os.environ.get("PHONEHUB_SCRCPY_CLARITY"))
+        if env:
             return env
         prefs, settings = self._prefs_paths()
         # settings.json 是设置页（ui-window #13 UI）写的主路径，优先读它；
@@ -1686,20 +1750,41 @@ class LiveWindow(QWidget):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f) or {}
-                v = str(data.get(key) or "").strip().lower()
-                if v in valid:
+                v = self._norm_clarity(data.get(key))
+                if v:
                     return v
             except Exception:
                 continue
         return self.SCRCPY_CLARITY_DEFAULT
 
     def scrcpy_clarity(self):
-        """当前清晰度档位 → (key, 标签, -m 最大边长, -b 码率)。"""
+        """当前清晰度档位 → (key, 标签, -m 最大边长, -b 码率, 该档追加参数)。"""
         key = getattr(self, "_scrcpy_clarity", None) or self._load_scrcpy_clarity()
+        key = self._norm_clarity(key) or self.SCRCPY_CLARITY_DEFAULT
         for t in self.SCRCPY_CLARITY_TIERS:
             if t[0] == key:
                 return t
         return self.SCRCPY_CLARITY_TIERS[1]
+
+    @classmethod
+    def scrcpy_keyboard_mode(cls):
+        """scrcpy 的键盘模式：uhid（默认，= 用户命令里的 `-K`）/ sdk / disabled。"""
+        env = (os.environ.get("PHONEHUB_SCRCPY_KEYBOARD") or "").strip().lower()
+        if env in ("uhid", "sdk", "disabled"):
+            return env
+        return cls.SCRCPY_KEYBOARD_DEFAULT
+
+    def _scrcpy_keyboard_args(self):
+        """→ scrcpy 的键盘参数。
+
+        用户给定的命令行是 `-K`（= --keyboard=uhid）：PC 键盘按键以**虚拟 HID 设备**
+        注入手机，不需要无障碍/输入法配合。代价：Android 认为接了物理键盘，个别
+        ROM 上手机软键盘不再自动弹出 → 那种情况用 PHONEHUB_SCRCPY_KEYBOARD=disabled 起。
+        """
+        mode = self.scrcpy_keyboard_mode()
+        if mode == "uhid":
+            return ["-K"]
+        return ["--keyboard=%s" % mode]
 
     def set_scrcpy_clarity(self, key, restart=True):
         """设置清晰度并持久化（#13）。restart=True 时立刻热重启 scrcpy 让它生效。
@@ -1707,9 +1792,8 @@ class LiveWindow(QWidget):
         供设置页 / 任何 UI 调用；也可以直接改 JSON 文件 —— `_maybe_reload_scrcpy_clarity`
         每秒 stat 一次，改完自动生效（不用重启桌面 app）。
         """
-        key = str(key or "").strip().lower()
-        valid = [t[0] for t in self.SCRCPY_CLARITY_TIERS]
-        if key not in valid:
+        key = self._norm_clarity(key)
+        if not key:
             return False
         self._save_scrcpy_prefs(key)
         self._scrcpy_clarity = key
@@ -1800,6 +1884,36 @@ class LiveWindow(QWidget):
         except Exception:
             pass
 
+    def _restart_scrcpy_for_size(self):
+        """窗口尺寸变了 → 按新尺寸静默重建 scrcpy（与清晰度热重启同一条收尾链）。"""
+        if getattr(self, "_scrcpy_proc", None) is None:
+            return
+        if getattr(self, "_size_restarting", False) or getattr(self, "_clarity_restarting", False):
+            return
+        self._size_restarting = True
+        self._scrcpy_restart_wanted = True      # 收尾结束由 _resume_scrcpy_after_stop 补起
+        try:
+            self._stop_scrcpy(quiet=True)
+        except Exception as e:
+            self._size_restarting = False
+            _log("[投屏B] 按新尺寸重建 scrcpy 失败: %r" % (e,))
+            return
+        # 与清晰度那条同款看门狗：收尾回调万一丢了也不能把闸门焊死
+        try:
+            QTimer.singleShot(5000, self._size_restart_watchdog)
+        except Exception:
+            pass
+
+    def _size_restart_watchdog(self):
+        if not getattr(self, "_size_restarting", False):
+            return
+        self._size_restarting = False
+        self._scrcpy_stopping = False
+        try:
+            _log("[投屏B] 尺寸重建看门狗触发（5s 未完成）→ 强行解闸")
+        except Exception:
+            pass
+
     def _clarity_watchdog(self):
         """看门狗：清晰度热重启若 5 秒后还卡在"重启中"，解闸并提示（ui-window P1-1）。"""
         if not getattr(self, "_clarity_restarting", False):
@@ -1836,6 +1950,7 @@ class LiveWindow(QWidget):
         """
         self._scrcpy_stopping = False
         self._clarity_restarting = False
+        self._size_restarting = False
         want = bool(getattr(self, "_scrcpy_restart_wanted", False)
                     or getattr(self, "_scrcpy_pending_start", False))
         serial = getattr(self, "_scrcpy_pending_serial", None)
@@ -1864,8 +1979,8 @@ class LiveWindow(QWidget):
         正是用户说的"信息显示不对"。手机分辨率只有 adb `wm size` 真拿到时才写；
         拿不到就整段省略（不猜、不填 0）。
         """
-        _key, label, _msize, _br = self.scrcpy_clarity()
-        parts = ["scrcpy H.265", "清晰度:%s" % label]
+        _key, label, _msize, _br, _extra = self.scrcpy_clarity()
+        parts = ["scrcpy H.264", "清晰度:%s" % label]
         res = getattr(self, "_phone_res", None)
         if res:
             parts.append("手机 %s" % res)
@@ -1978,7 +2093,10 @@ class LiveWindow(QWidget):
         elif now < getattr(self, "_burst_until", 0.0):
             want = self.FOLLOW_BURST_MS
         else:
-            want = self.FOLLOW_MS
+            # 子窗口模式没有"追几何"的活，稳定态可以慢一点（少唤醒 = 少抢 CPU）
+            want = (self.FOLLOW_CHILD_MS
+                    if (self.SCRCPY_CHILD_MODE and getattr(self, "_child_ready", False))
+                    else self.FOLLOW_MS)
         if want != getattr(self, "_follow_ms", None):
             self._follow_ms = want
             t = getattr(self, "_follow_timer", None)
@@ -2014,6 +2132,12 @@ class LiveWindow(QWidget):
                     alive = bool(u.IsWindowVisible(int(hwnd)))
             except Exception:
                 alive = True
+            # ★ 2026-10-28 子窗口模式：收养之后它**不再是顶层窗口**，
+            #   FindWindowW（只枚举顶层窗口）永远找不到它 → 不能走下面"重新按标题找"
+            #   那条路，否则每 1s 就会把缓存作废一次、跟随逻辑当场"看不见"自己的窗口。
+            if alive and self.SCRCPY_CHILD_MODE and int(hwnd) == int(
+                    getattr(self, "_child_hwnd", 0) or 0):
+                return int(hwnd)
             if alive and now - getattr(self, "_hwnd_ts", 0.0) <= 1.0:
                 return int(hwnd)
             if not alive:
@@ -2084,6 +2208,8 @@ class LiveWindow(QWidget):
         long_side, short_side = max(pw, ph), min(pw, ph)
         v_long = int(min(long_side, limit)) if limit > 0 else int(long_side)
         align = self.VIDEO_WH_ALIGN
+        # 长边也要按 8 对齐：-m 2340 时 scrcpy 实际给 2336（2340/8=292.5 → 292）
+        v_long = max(align, int(round(v_long / float(align))) * align)
         v_short = int(round(short_side * v_long / float(long_side)))
         v_short = max(align, int(round(v_short / float(align))) * align)
         if v_short > v_long:              # 极端档位保护
@@ -2548,27 +2674,28 @@ class LiveWindow(QWidget):
         # #13：清晰度档位（用户可调，持久化在 ~/PhoneHub/data/，改完热重启生效）
         self._scrcpy_clarity = self._load_scrcpy_clarity()
         self._clarity_sig = self._prefs_sig()
-        _ckey, _clabel, _cmax, _cbr = self.scrcpy_clarity()
+        _ckey, _clabel, _cmax, _cbr, _cextra = self.scrcpy_clarity()
+        # ── 命令行（2026-10-28 用户给定三档，这里按档位拼装；其余参数是本程序的固定项）──
+        #   标清：-m 1080 -b 4M --video-codec=h264 --stay-awake -K --no-clipboard-autosync
+        #   高清：-m 1920 -b 8M …   原生：-m 2340 -b 8M --video-encoder=c2.android.avc.encoder …
         args = [
             exe, "-s", serial,
             "-m", str(_cmax),                   # 最大边长（清晰度档位，见 SCRCPY_CLARITY_TIERS）
-            "--video-codec=h265",               # 用户指定 H.265
+            "-b", str(_cbr),                    # 码率上限（同上）
+            "--video-codec=h264",               # 用户指定 H.264
+            "--stay-awake",                     # 用户指定：投屏期间手机不息屏
+        ] + list(_cextra) + [                    # 原生档：软件编码器（硬件编码器长边上限 1920）
             "--no-audio",                       # Android 10 上 scrcpy 给不了音频
             # ★ 2026-10-23（解决高负载下延迟无上限）：
             #   scrcpy 来不及渲染会丢帧，但**编码器和 TCP 发送缓冲不会丢** ——
             #   码率一高，WiFi 上行堵住，延迟就只增不减堆到 10 秒以上。
             #   码率封顶 + 限制帧率，才能让排队有上界（画质几乎看不出区别）。
             "--max-fps=60",
-            "-b", str(_cbr),                    # 码率上限（清晰度档位，见 SCRCPY_CLARITY_TIERS）
-            # ★★ 2026-10-23：键盘**一律交给本程序自己转发**，scrcpy 不接管。
-            #   --keyboard=sdk 会让 Android 认为接了物理键盘 → 手机软键盘 +
-            #   键盘切换器里那条一起消失（用户实测反馈）。
-            #   本窗口有「实体键盘转发」（keyPressEvent + _KB_KEYMAP）：
-            #     按键 → _main_cmd("key") → 58627 → 手机 performKeyInput。
-            "--keyboard=disabled",
-            # ★ 2026-10-24（用户再定案）：scrcpy 显示窗口**去掉标题栏**，跟随本窗口
+            # 用户指定：别和电脑剪贴板自动同步（PhoneHub 自己有剪贴板通道）
+            "--no-clipboard-autosync",
+        ] + self._scrcpy_keyboard_args() + [
+            # scrcpy 自己的窗口：无边框 + 固定标题（标题只用于 FindWindowW 找到它）
             "--window-borderless",
-            # 只为「能找到它的窗口」加标题，**不影响渲染/画质**
             "--window-title=" + self.SCRCPY_TITLE,
         ]
         # ★ #6（2026-10-26 用户："scrcpy 模式的窗口还大，原始投屏的还小"）：
@@ -2576,11 +2703,17 @@ class LiveWindow(QWidget):
         #   自己的"屏高 90%"定尺寸（实测 664x1440 的视频给 291x631），我们摆好的
         #   225x488 被它顶掉 → 两种带画面模式窗口一大一小。
         try:
-            _cw, _ch = self._canonical_canvas()
+            _ovr = getattr(self, "_scrcpy_win_override", None)
+            _cw, _ch = _ovr or self._canonical_canvas()
+            # override 只用一次：清掉它，避免以后重建时还拿一个"很久以前"的窗口尺寸
+            self._scrcpy_win_override = None
             if _cw >= 120 and _ch >= 120:
                 args += ["--window-width=%d" % int(_cw),
                          "--window-height=%d" % int(_ch)]
-                _log("[投屏B] scrcpy 启动尺寸 = 标准画布 %dx%d（壳定尺寸，免得它自己改大）"
+                # 记下"这一轮 scrcpy 是以多大尺寸建的窗"：子窗口摆位不主动超过它，
+                # 容器变大时走"按新尺寸重建"（见 _maybe_restart_scrcpy_for_size）
+                self._child_built = (int(_cw), int(_ch))
+                _log("[投屏B] scrcpy 启动尺寸 = %dx%d（画面区尺寸，免得它自己定大小）"
                      % (int(_cw), int(_ch)))
         except Exception:
             pass
@@ -2647,6 +2780,11 @@ class LiveWindow(QWidget):
         self._geo_prog_ts = 0.0
         self._scrcpy_serial = serial         # 转屏后重探分辨率要用
         self._scrcpy_hwnd = None
+        # 子窗口模式（2026-10-28）：新进程 = 新 HWND，收养状态必须清零重来
+        self._child_hwnd = None
+        self._child_ready = False
+        self._child_rect = None
+        self._child_landscape = False
         self._hwnd_ts = 0.0
         self._hwnd_lookup_ts = 0.0
         self._topbar_last = None
@@ -3407,12 +3545,12 @@ class LiveWindow(QWidget):
             self._scrcpy_docked = False
 
     def _embed_scrcpy(self):
-        """不做任何嵌入 —— 投屏B 直接用 scrcpy 自己的窗口（2026-10-22 用户要求）。
+        """**已废弃**：真正的嵌入在 `_scrcpy_child_adopt()`（2026-10-28 起，子窗口模式）。
 
-        历史教训（同一天连续踩了两次）：
-          · SetParent 成子窗口 → SDL2/GL 表面停止绘制 → **纯黑**；
-          · 改成 owner + 位置跟随 → 拖窗口时明显**不跟手**，清晰度也受影响。
-        结论：**不要碰 scrcpy 的窗口**。它原生渲染就是最优解。
+        ⚠️ 2026-10-22 这里曾写着"SetParent → SDL2/GL 停止绘制 → 纯黑"，**那个结论是错的**：
+        当时只 `SetParent` 而**没有把窗口样式改成 `WS_CHILD`**，Windows 因此不按子窗口绘制。
+        正确姿势（`WS_CHILD` + `SWP_FRAMECHANGED`）下，direct3d / opengl / software
+        三个 render driver 都实测正常出画（见 `desktop/_smoke_scrcpy_geom.py`）。
         """
         return
 
@@ -3807,6 +3945,298 @@ class LiveWindow(QWidget):
             pass
         return True
 
+    # ══════════════════ scrcpy 子窗口（2026-10-28） ══════════════════
+    #
+    #  用户 2026-10-28 的两条要求：
+    #    ①「scrcpy 模式投屏下的窗口要随着窗口的移动而移动」
+    #    ②「投屏下的画面要随着窗口大小的变化而改变」
+    #  老做法是让 scrcpy 保持**独立顶层窗口**，再用 20ms 定时器 + 一堆启发式
+    #  （谁动了？_decide_sync_src / _scrcpy_selfresized / _user_resized / owner 补挂 /
+    #   画布重排 / 屏幕夹取）去追几何 —— 追不准、还互相打架。
+    #  现在改成：SetParent 成 [scrcpy_host] 的**子窗口**，于是
+    #    · 移动：子窗口坐标相对父窗口 → 父窗口动，画面天然跟着动（0 延迟、0 逻辑）；
+    #    · 缩放：容器 resize 时 SetWindowPos 一次 → scrcpy 按新窗口尺寸缩放视频；
+    #  定时器只剩一件事：发现"scrcpy 自己把窗口改回它的自然尺寸"并重新拉回铺满。
+
+    _WS_CHILD = 0x40000000
+    _WS_POPUP = 0x80000000
+    _WS_CAPTION = 0x00C00000
+    _GWL_STYLE = -16
+    _SWP_NOZORDER = 0x0004
+    _SWP_NOACTIVATE = 0x0010
+    _SWP_FRAMECHANGED = 0x0020
+    _SWP_SHOWWINDOW = 0x0040
+    _SW_HIDE = 0
+    _SW_SHOWNA = 8
+
+    @classmethod
+    def _win32(cls):
+        """user32 + 子窗口收养要用的函数签名（签名不对 php 会把 HWND 截断成 int32）。"""
+        u = cls._user32()
+        if getattr(cls, "_w32_sig_ok", False):
+            return u
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+            u.SetParent.restype = wintypes.HWND
+            u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            u.ShowWindow.restype = wintypes.BOOL
+            u.GetWindowLongPtrW.restype = ctypes.c_void_p
+            u.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            u.SetWindowLongPtrW.restype = ctypes.c_void_p
+            u.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                       ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            u.SetWindowPos.restype = wintypes.BOOL
+            cls._w32_sig_ok = True
+        except Exception:
+            pass
+        return u
+
+    def _scrcpy_child_adopt(self, u, hwnd):
+        """把 scrcpy 的顶层窗口收养成本窗口 [scrcpy_host] 的子窗口。
+
+        三个必须做的动作（少一个就是"黑块"或"画面飞出去"）：
+          ① 样式：`WS_POPUP` → `WS_CHILD`（不改成 WS_CHILD 时 Windows 不按子窗口绘制，
+             历史"纯黑"就是这么来的）；
+          ② `SetParent` 到宿主容器；
+          ③ `SWP_FRAMECHANGED` 让样式变更生效，再按容器尺寸摆一次。
+        """
+        host = getattr(self, "scrcpy_host", None)
+        if host is None:
+            return False
+        try:
+            import ctypes
+            # 画面区先切成 scrcpy_host（`view` 藏起来），并让布局先算完尺寸
+            self._show_chain_content("scrcpy")
+            try:
+                self._ensure_chrome_visible()
+            except Exception:
+                pass
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+            host_hwnd = int(host.winId())
+            # 收养前先记下 scrcpy **自己**给的窗口形状 → 视频是竖屏还是横屏（转屏判据）
+            nat = self._win_rect(int(hwnd))
+            self._child_landscape = bool(nat and nat[2] > nat[3])
+            u.ShowWindow(int(hwnd), self._SW_HIDE)      # 先藏：避免收养瞬间闪一下
+            style = int(u.GetWindowLongPtrW(int(hwnd), self._GWL_STYLE) or 0)
+            new_style = (style & ~self._WS_POPUP & ~self._WS_CAPTION) | self._WS_CHILD
+            u.SetWindowLongPtrW(int(hwnd), self._GWL_STYLE, ctypes.c_void_p(new_style))
+            u.SetParent(int(hwnd), host_hwnd)
+            self._child_hwnd = int(hwnd)
+            self._child_ready = True
+            self._child_rect = None
+            self._child_verify_ts = 0.0
+            self._child_relaced = 0
+            self._follow_ready = True
+            self._scrcpy_following = True
+            self._scrcpy_docked = False
+            self._child_place_now = True
+            self._scrcpy_child_place(force=True)
+            u.ShowWindow(int(hwnd), self._SW_SHOWNA)
+            try:
+                self._scrcpy_ui_lock(True)
+            except Exception:
+                pass
+            _log("[投屏B] scrcpy 窗口已收养为子窗口（host=%s 容器=%dx%d）"
+                 % (host_hwnd, host.width(), host.height()))
+            return True
+        except Exception as e:
+            _log("[投屏B] 收养 scrcpy 窗口失败: %r" % (e,))
+            return False
+
+    def _scrcpy_child_aspect(self):
+        """视频宽高比（宽/高）。拿不到手机分辨率时返回 None。"""
+        try:
+            wh = self._video_wh()
+            if wh:
+                s, l = float(wh[0]), float(wh[1])
+                return (l / s) if getattr(self, "_child_landscape", False) else (s / l)
+        except Exception:
+            pass
+        return None
+
+    def _scrcpy_child_fit(self, cw, ch):
+        """容器内按**视频比例**取最大居中矩形 → (x, y, w, h)。
+
+        ⚠️ 子窗口的宽高比必须 == 视频宽高比，不能"铺满容器"：
+          scrcpy 3.3.3 在窗口被**外部**改尺寸后，会拿旧的内容矩形去画新窗口
+          （实测：300x600 时画面 267x587 正确，改成 480x600 后变成 400x587 —— 拉伸）。
+          只要窗口本身始终保持视频比例，拉伸就是**等比缩放**（看不出变形），
+          黑边由容器自己的黑底提供。
+        """
+        aspect = self._scrcpy_child_aspect()
+        if not aspect or aspect <= 0.05 or aspect > 20:
+            return (0, 0, cw, ch)
+        if cw / float(ch) > aspect:
+            h = ch
+            w = int(round(ch * aspect))
+        else:
+            w = cw
+            h = int(round(cw / aspect))
+        w = max(16, w)
+        h = max(16, h)
+        return ((cw - w) // 2, (ch - h) // 2, w, h)
+
+    def _child_restart_needed(self, fit):
+        """容器"装画面的位置"和 scrcpy 窗口创建时的尺寸差太多 → 需要重建 scrcpy。
+
+        为什么要重建：外部 SetWindowPos 改 scrcpy 窗口会让它画出**拉伸**的画面
+        （scrcpy 3.3.3 的已知行为，顶层/子窗口都一样），只有重新起一个进程、
+        让它以新尺寸建窗，画面才严格按比例。重建代价 ≈2s，所以只在
+        "放大 >12% / 缩小 >30%" 时做，并且等窗口尺寸**稳定**后再做。
+        """
+        bw, bh = getattr(self, "_child_built", (0, 0)) or (0, 0)
+        if bw <= 0 or fit[2] <= 0:
+            return False
+        return (fit[2] > bw * 1.12) or (fit[2] < bw * 0.70)
+
+    def _maybe_restart_scrcpy_for_size(self, now):
+        """窗口尺寸稳定变化后，按新尺寸重建 scrcpy（详见 `_child_restart_needed`）。"""
+        host = getattr(self, "scrcpy_host", None)
+        if host is None or not getattr(self, "_child_ready", False):
+            return
+        if getattr(self, "_scrcpy_stopping", False):
+            return
+        try:
+            dpr = float(host.devicePixelRatioF() or 1.0)
+            cw = int(round(host.width() * dpr))
+            ch = int(round(host.height() * dpr))
+        except Exception:
+            return
+        if cw < 32 or ch < 32:
+            return
+        fit = self._scrcpy_child_fit(cw, ch)
+        if not self._child_restart_needed(fit):
+            self._child_size_settle_ts = 0.0
+            return
+        if not getattr(self, "_child_size_settle_ts", 0.0):
+            self._child_size_settle_ts = now
+            return
+        if now - self._child_size_settle_ts < 0.9:      # 还在拖 → 等它稳定
+            return
+        if now - float(getattr(self, "_child_restart_ts", 0.0)) < 4.0:
+            return
+        self._child_restart_ts = now
+        self._child_size_settle_ts = 0.0
+        self._child_built = (int(fit[2]), int(fit[3]))
+        # 下一轮 scrcpy 直接以"新的画面区尺寸"建窗 → 画面严格按比例、不拉伸
+        self._scrcpy_win_override = (int(fit[2]), int(fit[3]))
+        _log("[投屏B] 窗口尺寸变化（容器 %dx%d → 画面 %dx%d）→ 按新尺寸重建 scrcpy（避免拉伸）"
+             % (cw, ch, fit[2], fit[3]))
+        try:
+            self._restart_scrcpy_for_size()
+        except Exception as e:
+            _log("[投屏B] 重建 scrcpy 失败: %r" % (e,))
+
+    def _scrcpy_child_place(self, force=False):
+        """把子窗口摆成**容器内按视频比例居中**（容器 resize / scrcpy 自己改尺寸后都要来一次）。"""
+        hwnd = getattr(self, "_child_hwnd", None)
+        host = getattr(self, "scrcpy_host", None)
+        if not hwnd or host is None or not getattr(self, "_child_ready", False):
+            return False
+        try:
+            if not host.isVisible():
+                return False
+            dpr = float(host.devicePixelRatioF() or 1.0)
+        except Exception:
+            dpr = 1.0
+        # Win32 用的是**物理像素**，Qt 的 width() 是逻辑像素 → 有缩放时必须换算
+        cw = max(16, int(round(host.width() * dpr)))
+        ch = max(16, int(round(host.height() * dpr)))
+        if cw < 32 or ch < 32:
+            return False
+        fit = self._scrcpy_child_fit(cw, ch)
+        # 不主动放大子窗口：放大一律走"按新尺寸重建 scrcpy"（外部改尺寸会拉伸画面）。
+        # 但容器装不下时必须**缩小**，否则会被父窗口裁掉。
+        want = fit
+        bw, bh = getattr(self, "_child_built", (0, 0)) or (0, 0)
+        if bw > 0 and bw <= fit[2]:
+            aspect = self._scrcpy_child_aspect()
+            w = int(bw)
+            h = int(round(w / aspect)) if aspect else int(bh or fit[3])
+            w = min(w, fit[2])
+            h = min(h, fit[3])
+            want = ((cw - w) // 2, (ch - h) // 2, max(16, w), max(16, h))
+        now = time.monotonic()
+        need = bool(force) or want != getattr(self, "_child_rect", None)
+        if not need and now - float(getattr(self, "_child_verify_ts", 0.0)) >= 0.5:
+            # 容器没变，但 scrcpy 可能又把窗口改成它自己的"自然尺寸"→ 每 0.5s 核一次
+            self._child_verify_ts = now
+            rc = self._win_rect(hwnd)
+            if rc and (abs(int(rc[2]) - want[2]) > 2 or abs(int(rc[3]) - want[3]) > 2):
+                # 形状差得离谱（>35%）→ 多半是手机转屏了：翻一次方向假设再重算
+                try:
+                    if rc[3] > 20 and want[3] > 20:
+                        cur = rc[2] / float(rc[3])
+                        tgt = want[2] / float(want[3])
+                        if (abs(cur - tgt) / max(tgt, 0.01) > 0.35
+                                and now - float(getattr(self, "_child_flip_ts", 0.0)) > 2.0):
+                            self._child_flip_ts = now
+                            self._child_landscape = not bool(
+                                getattr(self, "_child_landscape", False))
+                            want = self._scrcpy_child_fit(cw, ch)
+                            _log("[投屏B] 画面形状突变（%dx%d）→ 判定手机转屏，重算画面矩形 %s"
+                                 % (rc[2], rc[3], want))
+                except Exception:
+                    pass
+                self._child_relaced = int(getattr(self, "_child_relaced", 0)) + 1
+                need = True
+                if self._child_relaced <= 3 or self._child_relaced % 30 == 0:
+                    try:
+                        _log("[投屏B] scrcpy 自己把窗口改成 %s → 拉回画面矩形 %s（第 %d 次）"
+                             % (rc, want, self._child_relaced))
+                    except Exception:
+                        pass
+        if not need:
+            return False
+        try:
+            u = self._win32()
+            u.SetWindowPos(int(hwnd), None, int(want[0]), int(want[1]),
+                           int(want[2]), int(want[3]),
+                           self._SWP_NOZORDER | self._SWP_NOACTIVATE |
+                           self._SWP_SHOWWINDOW)
+            self._child_rect = want
+            return True
+        except Exception:
+            return False
+
+    def _follow_scrcpy_child(self, u, hwnd, now):
+        """子窗口模式的每拍维护：没收养就收养；容器变了就摆正；顺带刷顶部条。"""
+        if (int(getattr(self, "_child_hwnd", 0) or 0) != int(hwnd)
+                or not getattr(self, "_child_ready", False)):
+            if not self._scrcpy_child_adopt(u, hwnd):
+                self._pace_follow(now)
+                return
+            try:
+                self._update_scrcpy_topbar(force=True)
+            except Exception:
+                pass
+        self._scrcpy_child_place()
+        try:
+            self._maybe_restart_scrcpy_for_size(now)
+        except Exception:
+            pass
+        try:
+            self._update_scrcpy_topbar()
+        except Exception:
+            pass
+        self._pace_follow(now)
+
+    def eventFilter(self, obj, ev):
+        """容器尺寸一变就立刻摆正子窗口（不等 50ms 的跟随定时器，缩放才跟手）。"""
+        try:
+            if obj is getattr(self, "scrcpy_host", None) and ev.type() == ev.Resize:
+                if getattr(self, "_child_ready", False):
+                    self._scrcpy_child_place(force=True)
+        except Exception:
+            pass
+        return False
+
     def _follow_scrcpy(self):
         """**双向跟随**：本窗口 ⇄ scrcpy 窗口（用户 2026-10-24 再定案）。
 
@@ -3886,6 +4316,11 @@ class LiveWindow(QWidget):
             hwnd = self._lookup_scrcpy_hwnd(u, now)
             if not hwnd:
                 self._pace_follow(now)
+                return
+            if self.SCRCPY_CHILD_MODE:
+                # ★ 2026-10-28：子窗口模式 —— 只有一个动作"摆正"，
+                #   移动/缩放由 Windows 的子窗口语义天然完成，不再需要下面的双向同步。
+                self._follow_scrcpy_child(u, hwnd, now)
                 return
             # #6 Round2：上一拍发现"画布比例 ≠ 视频比例（会留边）"→ 把**窗口本身**
             # 按视频比例重排一次。1s 节流，避免和用户拖动窗口打架。
@@ -4086,14 +4521,18 @@ class LiveWindow(QWidget):
         hwnd = getattr(self, "_scrcpy_hwnd", None)
         if hwnd:
             try:
-                self._user32().SetParent(int(hwnd), None)
-                # P2-1（media-panel 交叉审查）：摘掉宿主后它就是一个**普通顶层窗口**，
-                # 进程还要 ≤3.5s 才死 → 用户会看到"投屏窗口闪一下"。
-                # 先 SW_HIDE 藏起来（0 = SW_HIDE），死之前绝对看不见。
+                # ★ 2026-10-28 子窗口模式：**先藏再摘父子关系** —— 反过来的话，
+                #   SetParent(None) 会把它瞬间变成一个**可见的顶层窗口**（闪一下）。
                 self._user32().ShowWindow(int(hwnd), 0)
+                self._user32().SetParent(int(hwnd), None)
             except Exception:
                 pass
             self._scrcpy_hwnd = None
+        # 子窗口收养状态一律清零（下一个 scrcpy 是新 HWND，必须重新收养）
+        self._child_hwnd = None
+        self._child_ready = False
+        self._child_rect = None
+        self._child_landscape = False
         try:
             if getattr(self, "_scrcpy_follow", None):
                 self._scrcpy_follow.stop()
@@ -4597,6 +5036,13 @@ class LiveWindow(QWidget):
                 p.setVisible(False)
                 self._media_panel_on = False
             if chain == "scrcpy":
+                # ★ 2026-10-28 子窗口模式：scrcpy 窗口被 SetParent 到 scrcpy_host 里，
+                #   所以这里要**显示宿主容器、藏掉 view**（view 是自研链路的画面区）。
+                if self.SCRCPY_CHILD_MODE:
+                    self.scrcpy_host.setVisible(True)
+                    self.view.setVisible(False)
+                    self._ensure_chrome_visible()
+                    return
                 # P0-3（审核确认）：scrcpy 模式下本窗口内容**必须是 view** ——
                 # scrcpy 是无边框独立窗口，由 _sync_*_to_* 摆在 view 的画布区上，
                 # _canvas_offsets() 也以 view 为基准。显示 scrcpy_host 会露出
@@ -4715,12 +5161,16 @@ class LiveWindow(QWidget):
             hwnd = getattr(self, "_scrcpy_hwnd", None)
             proc = getattr(self, "_scrcpy_proc", None)
             if hwnd and proc is not None:
-                u = getattr(self, "_user32", None)
-                u = u() if callable(u) else None
-                if u is not None:
-                    self._sync_scrcpy_to_shell(u, hwnd)
-                    self._sync_last_shell = self._win_rect(int(self.winId()))
-                    self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
+                if self.SCRCPY_CHILD_MODE:
+                    # 子窗口：只需按新容器尺寸铺满（位置是相对父窗口的，不用算屏幕坐标）
+                    self._scrcpy_child_place(force=True)
+                else:
+                    u = getattr(self, "_user32", None)
+                    u = u() if callable(u) else None
+                    if u is not None:
+                        self._sync_scrcpy_to_shell(u, hwnd)
+                        self._sync_last_shell = self._win_rect(int(self.winId()))
+                        self._sync_last_scrcpy = self._scrcpy_rect(hwnd)
         except Exception:
             pass
 

@@ -212,7 +212,7 @@ class SettingsPage(QWidget):
         # 是**独立进程**，它每 2 秒 stat 一次这个文件（live_window._poll_cfg），
         # 所以改完**不用重启投屏窗口**，也不用重启桌面 app。键名与那边一一对应：
         #   · mirror_top_bar (bool, 默认 true)                     —— #18 顶部状态栏开关
-        #   · scrcpy_clarity ("low"/"medium"/"high", 默认 medium)  —— #13 scrcpy 清晰度档
+        #   · scrcpy_clarity ("sd"/"hd"/"native", 默认 hd)          —— #13 scrcpy 清晰度档
         mirror_card = CardWidget()
         mirror_layout = QVBoxLayout(mirror_card)
         mirror_layout.setContentsMargins(16, 16, 16, 16)
@@ -235,16 +235,22 @@ class SettingsPage(QWidget):
         clarity_row.addWidget(BodyLabel("scrcpy 清晰度:"))
         self.clarity_combo = ComboBox()
         self.clarity_combo.setFixedWidth(220)
-        # 值的键名必须和 live_window.SCRCPY_CLARITY_TIERS 一致，别自己改字符串
+        # 值的键名必须和 live_window.SCRCPY_CLARITY_TIERS 一致，别自己改字符串。
+        # 2026-10-28（用户给定三档命令行）：
+        #   sd     → scrcpy -m 1080 -b 4M --video-codec=h264
+        #   hd     → scrcpy -m 1920 -b 8M --video-codec=h264
+        #   native → scrcpy -m 2340 -b 8M --video-encoder=c2.android.avc.encoder（软件编码器）
         self._clarity_keys = []
-        for _key, _label in (("low", "流畅（720p，省带宽）"),
-                             ("medium", "均衡（1080p，默认）"),
-                             ("high", "高清（1440p）")):
+        for _key, _label in (("sd", "标清（1080p，省流量）"),
+                             ("hd", "高清（1920p，默认）"),
+                             ("native", "原生（2340p，最清晰）")):
             self.clarity_combo.addItem(_label, userData=_key)
             self._clarity_keys.append(_key)
-        _cur = str(self.settings_data.get("scrcpy_clarity") or "medium").lower()
+        _cur = str(self.settings_data.get("scrcpy_clarity") or "hd").lower()
+        # 老键名（low/medium/high）迁移到新键名
+        _cur = {"low": "sd", "medium": "sd", "high": "hd"}.get(_cur, _cur)
         if _cur not in self._clarity_keys:
-            _cur = "medium"
+            _cur = "hd"
         self.clarity_combo.setCurrentIndex(self._clarity_keys.index(_cur))
         self.clarity_combo.currentIndexChanged.connect(self._on_clarity_changed)
         clarity_row.addWidget(self.clarity_combo)
@@ -252,6 +258,8 @@ class SettingsPage(QWidget):
         mirror_layout.addLayout(clarity_row)
 
         _cl_desc = BodyLabel(
+            "标清/高清走手机硬件编码器；原生档要 1080×2340 全分辨率，必须用软件编码器"
+            "（硬件编码器长边上限 1920），所以原生档更吃手机 CPU。\n"
             "切换后「手机屏幕」窗口会自动重启 scrcpy 生效，画面/音频不断（不用重启程序）。")
         _cl_desc.setWordWrap(True)
         mirror_layout.addWidget(_cl_desc)
@@ -622,19 +630,19 @@ class SettingsPage(QWidget):
             pass
 
     def _on_clarity_changed(self, index):
-        """#13：scrcpy 清晰度档（low/medium/high）—— 窗口那边会静默重启 scrcpy 生效。"""
+        """#13：scrcpy 清晰度档（sd/hd/native）—— 窗口那边会静默重启 scrcpy 生效。"""
         try:
-            key = self.clarity_combo.itemData(index) or "medium"
+            key = self.clarity_combo.itemData(index) or "hd"
         except Exception:
-            key = "medium"
+            key = "hd"
         self.settings_data["scrcpy_clarity"] = key
         self._save_settings()
         try:
             InfoBar.success(
                 "scrcpy 清晰度",
                 "已切换到 %s，投屏窗口会自动重连生效"
-                % {"low": "流畅 720p", "medium": "均衡 1080p",
-                   "high": "高清 1440p"}.get(key, key),
+                % {"sd": "标清 1080p", "hd": "高清 1920p",
+                   "native": "原生 2340p"}.get(key, key),
                 parent=self, duration=3000, position=InfoBarPosition.TOP)
         except Exception:
             pass

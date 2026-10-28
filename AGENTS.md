@@ -302,7 +302,7 @@ PC 端 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考工程
 
 自研投屏链路（JPEG 瓦片 / H.264 硬编 → ffmpeg 解码 → `/stream`）**已停用**：
 
-- **电脑端画面 = 直接跑 scrcpy**（`-m 1080 --video-codec=h265 --no-audio --window-title=PhoneHubScrcpy`）；
+- **电脑端画面 = 直接跑 scrcpy**（命令行见下面的「scrcpy 子窗口模式」一节）；
   控制条（「竖条」）是 `live_window.py` 自己，贴左侧、`SetWindowPos` 原生对齐、5ms 跟随。
 - **手机端**只剩「授予权限」「连接」两个按钮，`getMirrorMode()` **恒为仅音频**，只上传内录 PCM。
 - `mirror_server.py` 的 **`SCRCPY_ONLY = True`** 让 `/upload`、`/frame.jpg` 直接返回 204；
@@ -314,6 +314,50 @@ PC 端 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考工程
 
 **取舍点**：scrcpy **强依赖 adb**，adb 一断就完全无法投屏，此时自研链路是唯一退路。
 所以别急着删掉那条"死"链路 —— 它实质上是**故障降级通道**。
+
+### 🔴 scrcpy 子窗口模式 + 三档清晰度（2026-10-28，动这块前必读）
+
+`live_window.py` 的 `SCRCPY_CHILD_MODE = True`：scrcpy 的窗口被 `SetParent` 到
+`scrcpy_host`（画布容器）里，成为**子窗口**。于是「窗口移动 / 缩放时画面跟着变」
+是 Windows 的子窗口语义**天生**给的，不再靠定时器追几何。
+
+- ⛔ **别再恢复"顶层窗口 + 双向几何跟随"那一套**（`_decide_sync_src` /
+  `_scrcpy_selfresized` / `_user_resized` / owner 补挂 / 画布重排 / 屏幕夹取）。
+  那套在 10-24、10-25、10-26 被反复报"窗口不跟手"，2026-10-28 已整体让位给子窗口模式
+  （代码保留在老分支里，`SCRCPY_CHILD_MODE=False` 可一键回退）。
+- ✅ **10-22 那条"SetParent → 纯黑"的结论已被推翻**：当时只 SetParent、没把样式改成
+  `WS_CHILD`。正确姿势 = `style & ~WS_POPUP & ~WS_CAPTION | WS_CHILD` → `SetParent`
+  → `SWP_FRAMECHANGED`。三个 render driver（direct3d/opengl/software）都实测出画。
+- ⛔ **子窗口尺寸必须锁成"视频比例"**（`_scrcpy_child_fit`），不能铺满容器：
+  scrcpy 3.3.3 被**外部** SetWindowPos 改尺寸后，会拿旧内容矩形画新窗口 → 画面**拉伸**
+  （顶层窗口也一样：300x600 时画面 267x587 正确，改成 480x600 变 400x587）。
+  只要窗口比例 == 视频比例，就退化成等比缩放，看不出变形；黑边交给容器黑底。
+- 因此"放大窗口"走**重建进程**：容器明显变大（>12%）/变小（>30%）且稳定 0.9s →
+  `_maybe_restart_scrcpy_for_size()` 静默重启（复用清晰度热重启的收尾链 + 5s 看门狗），
+  新进程用 `--window-width/height` = 新尺寸建窗。
+- 子窗口的 HWND **不再是顶层窗口** → `FindWindowW` 找不到它。`_lookup_scrcpy_hwnd()`
+  对"已收养的 HWND"直接走缓存分支，⛔ 别把那段判断删掉，否则每秒都会"看不见自己的窗口"。
+
+**三档命令行**（`SCRCPY_CLARITY_TIERS`，key = `sd`/`hd`/`native`，默认 `hd`）：
+
+| key | 标签 | 参数 |
+|---|---|---|
+| `sd` | 标清 1080p | `-m 1080 -b 4M` |
+| `hd` | 高清 1920p | `-m 1920 -b 8M` |
+| `native` | 原生 2340p | `-m 2340 -b 8M --video-encoder=c2.android.avc.encoder` |
+
+公共部分（用户 2026-10-28 给定）：`--video-codec=h264 --stay-awake -K --no-clipboard-autosync`；
+代码再补 `-s <serial> --no-audio --max-fps=60 --window-borderless --window-title=… --window-width/height`。
+
+- **原生档必须用软件编码器**：本机厂商硬编码 `OMX.hisi.video.encoder.avc` 长边上限 1920，
+  `-m 2340` 用它会编码失败；`c2.android.avc.encoder`（软件）实测出 1080×2336。
+- **`-K` = `--keyboard=uhid`**：Android 会认为接了物理键盘，个别 ROM 上手机软键盘不再自动弹。
+  真遇到就设环境变量 `PHONEHUB_SCRCPY_KEYBOARD=disabled`（或 `sdk`），**不用改代码**。
+- 环境变量 `PHONEHUB_SCRCPY_CLARITY` 可强制档位（值 sd/hd/native，也认 low/medium/high）。
+- 老 prefs 的 low/medium/high 会自动迁移（low/medium→sd、high→hd）。
+
+**验证**：`desktop/_smoke_scrcpy_tiers.py`（离屏，验命令行，秒出）与
+`desktop/_smoke_scrcpy_geom.py`（真机，验收养/居中/拖动/缩放/抓屏），都能单独复跑。
 
 ### 端口与进程模型
 

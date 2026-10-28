@@ -1,5 +1,59 @@
 # HISTORY.md — PhoneHub
 
+## 2026-10-28（第五轮）：scrcpy 窗口"收养为子窗口" + 三档清晰度命令行
+
+**用户三条要求**
+1. 「scrcpy 模式投屏下的窗口要随着窗口的移动而移动」
+2. 「投屏下的画面要随着窗口大小的变化而改变」
+3. 清晰度三档按给定命令行改：
+   `标清 -m 1080 -b 4M` / `高清 -m 1920 -b 8M` / `原生 -m 2340 -b 8M --video-encoder=c2.android.avc.encoder`
+   （三者都带 `--video-codec=h264 --stay-awake -K --no-clipboard-autosync`）
+
+**做法（结构性修复，不是又打一个补丁）**
+以前 scrcpy 是**独立顶层窗口**，靠 20ms 定时器 + 一堆启发式追几何
+（`_decide_sync_src` / `_scrcpy_selfresized` / `_user_resized` / owner 补挂 / 画布重排 / 屏幕夹取），
+追不准还互相打架（这正是 10-24、10-25、10-26 反复被报"窗口不跟手"的根因）。
+
+现在 `SCRCPY_CHILD_MODE = True`：`SetParent` 把 scrcpy 窗口变成 `scrcpy_host` 的**子窗口**
+（`WS_CHILD` + `SWP_FRAMECHANGED`）。于是
+1. **移动**：子窗口坐标相对父窗口 → 父窗口动，画面 0 延迟跟着动，一行跟随逻辑都不需要；
+2. **缩放**：容器 `resizeEvent` → 立刻按视频比例摆一次（`_scrcpy_child_place`），画面随之缩放；
+3. 定时器只剩"发现 scrcpy 自己改回它自己的尺寸 → 拉回来"（0.5s 核一次）。
+
+**⚠️ 推翻了 2026-10-22 的历史结论**：那次判定"SetParent 会让 SDL/GL 停止绘制 → 纯黑"，
+实测是**当时只 SetParent、没把窗口样式改成 `WS_CHILD`**。现在按正确姿势收养，
+direct3d / opengl / software 三个 render driver **都正常出画**（截图存证，见探针）。
+
+**scrcpy 3.3.3 的一个坑（决定了几何策略）**：窗口被**外部** SetWindowPos 改尺寸后，
+它会拿旧的内容矩形去画新窗口 → 画面**拉伸**（顶层窗口也一样，实测 300x600→267x587 正确，
+改成 480x600 后变 400x587）。所以：
+- 子窗口**始终按视频比例**摆放（等比缩放就看不出来变形，黑边由容器黑底提供）；
+- 容器明显变大（>12%）/变小（>30%）且稳定 0.9s 后 → **按新尺寸重建 scrcpy**
+  （`_maybe_restart_scrcpy_for_size`，静默重启，沿用清晰度热重启那条收尾链 + 5s 看门狗）。
+
+**三档命令行**（`SCRCPY_CLARITY_TIERS`，key 改为 sd/hd/native，默认 hd）：
+
+| key | 标签 | -m | -b | 额外 |
+|---|---|---|---|---|
+| sd | 标清 1080p | 1080 | 4M | — |
+| hd | 高清 1920p | 1920 | 8M | — |
+| native | 原生 2340p | 2340 | 8M | `--video-encoder=c2.android.avc.encoder`（软件编码器） |
+
+- 代码固定补上的参数：`-s <serial>`、`--no-audio`（Android 10 给不了音频）、`--max-fps=60`、
+  `--window-borderless`、`--window-title=PhoneHubScrcpy`、`--window-width/height`。
+- **`-K` = `--keyboard=uhid`**（用户给定）：PC 键盘以虚拟 HID 注入手机。代价是 Android 认为
+  接了物理键盘、部分 ROM 上手机软键盘不再自动弹。不想这样时**不用改代码**：
+  设 `PHONEHUB_SCRCPY_KEYBOARD=disabled`（或 `sdk`）即可。
+- 老 key（low/medium/high）自动迁移：low/medium→sd、high→hd；也接受 "标清/高清/原生" 和数字。
+- `_video_wh()` 的长边也按 8 对齐了（`-m 2340` 实际是 2336，与真机一致）。
+
+**验证脚本（新增，都可复跑）**
+- `desktop/_smoke_scrcpy_geom.py`：真机 + 真窗口探针（收养/铺满/居中/拖动跟随/放大/缩小/抓屏确认在渲染）。
+- `desktop/_smoke_scrcpy_tiers.py`：离屏自验命令行拼装 + key 迁移（不需要手机）。
+
+**同步**：旧版副本 `F:\PhoneHub_backups\PhoneHub_legacy\desktop\live_window.py` 整份拷贝、
+`pages/settings.py` 只替换清晰度那三处（UI 层各写各的）。
+
 ## 2026-10-28（第四轮）：投屏性能调优 —— 省流量档达标（有画面变化时 51~56fps）
 
 **用户诉求**：原始投屏（非 scrcpy）下，省流量档在画面大幅变化（切应用/播视频）时
