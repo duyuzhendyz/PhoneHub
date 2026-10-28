@@ -98,18 +98,32 @@ def _raise_timer_resolution():
 
 # ══════════════════════ 1. 最大熵画面生成 + 编码 ══════════════════════
 
-def make_frame(w, h, tile, rng):
-    """生成一帧：每 tile×tile 个像素一个随机颜色，块与块之间颜色不同。"""
+def make_frame(w, h, tile, rng, pattern="noise", frame_idx=0):
+    """生成一帧。
+
+    · pattern="noise"（默认，用户要求的最坏情况）：每 tile×tile 个像素一个**随机**颜色，
+      且每帧重新随机 —— 帧间预测彻底失效；
+    · pattern="blocks"：同尺寸色块，但颜色按"平滑渐变 + 每帧整体平移"变化，
+      更接近真实界面/视频（有空间相关性）——用来对照"内容熵"对链路的影响。
+    """
     import numpy as np
     # 用 ceil 取块数：w/h 不是 tile 的整数倍时，先多铺一点再裁掉右边/下边
     tw = max(1, (w + tile - 1) // tile)
     th = max(1, (h + tile - 1) // tile)
-    small = rng.integers(0, 256, size=(th, tw, 3), dtype=np.uint8)
+    if pattern == "blocks":
+        yy, xx = np.meshgrid(np.arange(th), np.arange(tw), indexing="ij")
+        ph = frame_idx * 0.05
+        r = ((xx * 7 + frame_idx * 3) % 256)
+        g = ((yy * 11 + frame_idx * 5) % 256)
+        b = ((xx + yy) * 5 + int(ph * 100)) % 256
+        small = np.stack([r, g, b], axis=2).astype(np.uint8)
+    else:
+        small = rng.integers(0, 256, size=(th, tw, 3), dtype=np.uint8)
     big = np.repeat(np.repeat(small, tile, axis=0), tile, axis=1)
     return np.ascontiguousarray(big[:h, :w])
 
 
-def build_stream(w, h, tile, fps, bps, frames, gop, out_path, log=print):
+def build_stream(w, h, tile, fps, bps, frames, gop, out_path, log=print, pattern="noise"):
     """编码 `frames` 帧最大熵画面到 H.264 裸流文件（Annex-B）。返回耗时（秒）。"""
     import numpy as np
     ff = _ffmpeg()
@@ -129,7 +143,7 @@ def build_stream(w, h, tile, fps, bps, frames, gop, out_path, log=print):
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         for i in range(frames):
-            p.stdin.write(make_frame(w, h, tile, rng).tobytes())
+            p.stdin.write(make_frame(w, h, tile, rng, pattern, i).tobytes())
         p.stdin.close()
     except Exception as e:
         log("[准备] 写编码器失败: %r" % (e,))
@@ -196,8 +210,8 @@ def prepare(cfg, args, log):
         os.makedirs(cache_dir, exist_ok=True)
     except Exception:
         cache_dir = None
-    tag = "%s_%dx%d_%dms_%dk_t%d_g%d" % (
-        args.tier, cfg["w"], cfg["h"], cfg["bps"] // 1000,
+    tag = "%s_%s_%dx%d_%dms_%dk_t%d_g%d" % (
+        args.tier, args.pattern, cfg["w"], cfg["h"], cfg["bps"] // 1000,
         args.prep_frames, args.tile, args.gop)
     path = os.path.join(cache_dir or ".", tag + ".h264")
     if os.path.exists(path) and os.path.getsize(path) > 1024 and not args.rebuild:
@@ -207,7 +221,8 @@ def prepare(cfg, args, log):
         log("[准备] 正在编码 %d 帧最大熵画面（%dx%d，块 %dpx，%d kbps）…"
             % (args.prep_frames, cfg["w"], cfg["h"], args.tile, cfg["bps"] // 1000))
         dt = build_stream(cfg["w"], cfg["h"], args.tile, args.fps, cfg["bps"],
-                          args.prep_frames, args.gop, path, log=log)
+                          args.prep_frames, args.gop, path, log=log,
+                          pattern=args.pattern)
         log("[准备] 编码完成：%d 帧用了 %.1fs（软件编码 %.1f fps，仅准备阶段）"
             % (args.prep_frames, dt, args.prep_frames / max(dt, 1e-6)))
     data = open(path, "rb").read()
@@ -438,6 +453,11 @@ def main(argv=None):
     ap.add_argument("--token", default=DEFAULT_TOKEN, help="Bearer token")
     ap.add_argument("--queue", type=int, default=60, help="本地发送队列上限（同手机 SEND_QUEUE_CAP）")
     ap.add_argument("--no-stream", action="store_true", help="不消费 /stream（只测发送侧）")
+    ap.add_argument("--pattern", default="noise", choices=["noise", "blocks"],
+                    help="画面形态：noise=整屏随机色块（最坏情况，默认）/ blocks=平滑色块（接近真实内容）")
+    ap.add_argument("--live-target", default="",
+                    help="模拟显示端画布尺寸，如 420x500（服务端会先把画面缩到这个尺寸"
+                         "再编 MJPEG）；不传=全分辨率")
     ap.add_argument("--dry", action="store_true", help="不连服务端，只验生成/编码/回放吞吐")
     args = ap.parse_args(argv)
 
@@ -482,6 +502,18 @@ def main(argv=None):
 
     base = args.url.rstrip("/")
     toggle_fallback(base, args.token, True, log)
+    # 模拟「手机屏幕」窗口把自己的画布尺寸报给服务端（解码端会先缩到这个尺寸再编 MJPEG）
+    if args.live_target:
+        try:
+            _w, _h = [int(x) for x in args.live_target.lower().split("x")]
+            r = requests.post(base + "/live_target", params={"w": _w, "h": _h},
+                              headers={"Authorization": "Bearer " + args.token},
+                              timeout=4)
+            d = r.json() if r.status_code == 200 else {}
+            log("[服务端] 显示端画布 = %dx%d → 解码输出 %s（HTTP %s）"
+                % (_w, _h, d.get("out"), r.status_code))
+        except Exception as e:
+            log("[服务端] 上报显示端画布失败: %r" % (e,))
 
     q = queue.Queue(maxsize=max(4, args.queue))
     up = Uploader(base, args.token, q, aus, data, cfg["w"], cfg["h"], log)

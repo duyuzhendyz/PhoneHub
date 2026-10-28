@@ -4237,6 +4237,42 @@ class LiveWindow(QWidget):
             pass
         return False
 
+    def _maybe_report_live_target(self):
+        """把画面区（view）尺寸报给 5423 服务：解码端会按这个尺寸输出（2026-10-28）。
+
+        为什么值得做：服务端「H.264 解码 → MJPEG 编码」是**一次 ffmpeg** 完成的，
+        代价与像素量成正比。窗口平时只有 ~420×517，让它按 888×1920 全分辨率重编码，
+        等于把 4~20 倍的算力白烧掉，而画面最后还是要缩到窗口这么大。
+        实测（最大熵噪声帧，i5-4210U）：hd 888×1920 全分辨率重编码 54.8fps、
+        `/stream` 端到端 25.9fps；改成按画布尺寸输出后 → 端到端 50.0fps。
+
+        · 1 秒最多报一次；尺寸变化 <24px 不报（避免窗口拖动时反复重启解码器）；
+        · 只有画面区真的在显示（自研链路/画面态）时才报。
+        """
+        now = time.monotonic()
+        if now - float(getattr(self, "_lt_ts", 0.0)) < 1.0:
+            return
+        self._lt_ts = now
+        try:
+            if not self.view.isVisible():
+                return
+            w = int(self.view.width())
+            h = int(self.view.height())
+            if w < 80 or h < 80:
+                return
+            last = getattr(self, "_lt_sent", None)
+            if last and abs(w - last[0]) < 24 and abs(h - last[1]) < 24:
+                return
+            self._lt_sent = (w, h)
+            requests.post(BASE + "/live_target", params={"w": w, "h": h},
+                          timeout=2, headers=AUTH_HDR)
+            try:
+                _log("[画面] 已上报画布尺寸 %dx%d（服务端按它缩解码输出）" % (w, h))
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _follow_scrcpy(self):
         """**双向跟随**：本窗口 ⇄ scrcpy 窗口（用户 2026-10-24 再定案）。
 
@@ -6133,6 +6169,14 @@ class LiveWindow(QWidget):
         #   下面的「scrcpy 跟随模式跳过渲染」会整段 return，
         #   而"手机改走原始投屏 → 收掉 scrcpy 显示画面区"正是发生在这个状态下。
         self._check_chain_switch()
+        # ★ 2026-10-28：把本窗口的**画布尺寸**报给电脑端服务（自研链路）。
+        #   解码端是 ffmpeg 一次完成「H.264 解码 + MJPEG 编码」，瓶颈在 JPEG 的像素量上；
+        #   窗口平时只有 ~420×517，全分辨率重编码纯属白烧（实测 888×1920 全分辨率
+        #   重编码 54.8fps，缩到画布尺寸后 100+fps，端到端 26→50fps）。
+        try:
+            self._maybe_report_live_target()
+        except Exception:
+            pass
         # ★ P0-2（审核确认）：轮询必须放在**所有** early return 之前 ——
         #   scrcpy 跟随模式下下面会整段 return，而这时手机可能正在
         #   「切到原始投屏」「切到仅音频」，不轮询的话 mode/capture_video 就冻结了，

@@ -1843,6 +1843,24 @@ def api_capture():
     return jsonify({"ok": True, "capture_video": _capture_video})
 
 
+@app.route("/live_target", methods=["POST"])
+def api_live_target():
+    """显示端上报自己的画布尺寸 → 解码输出按这个尺寸缩（2026-10-28）。
+
+    为什么要有它：解码端是 ffmpeg **一次完成「H.264 解码 + MJPEG 编码」**，瓶颈在
+    JPEG 编码的像素量；而「手机屏幕」窗口平时只有 ~420×500，全分辨率 JPEG 编完还要在
+    窗口里缩掉。实测 888×1920 全分辨率重编码 54.8fps，缩到 720 高后 102.8fps。
+
+    传 0 / 不传 = 恢复全分辨率输出。
+    """
+    w = request.args.get("w", "0")
+    h = request.args.get("h", "0")
+    restarted = _apply_live_target(w, h)
+    return jsonify({"ok": True, "restarted": bool(restarted),
+                    "target": [_live_target_w, _live_target_h],
+                    "out": [_live_out_w, _live_out_h]})
+
+
 @app.route("/fallback", methods=["POST"])
 def api_fallback():
     """切换"自研视频回退"开关（2026-10-24）。
@@ -2446,6 +2464,12 @@ _h264_frame_bytes = 0        # 单帧 bgr24 字节数 = w*h*3
 _h264_last_frame = None      # 最近解出的一帧（P 帧还没出图时复用）
 _h264_frames_decoded = 0
 _h264_broken = False         # 启动失败就停用，避免每帧重开
+# ★ 2026-10-28：显示端（「手机屏幕」窗口）上报的画布尺寸。0 = 不缩放，按源分辨率输出。
+#   见 `_eff_live_size()`：解码输出先缩到这个尺寸再编 MJPEG，省下 2~4 倍的重编码算力。
+_live_target_w = 0
+_live_target_h = 0
+_live_out_w = 0              # 解码器当前实际输出尺寸（/status 回显）
+_live_out_h = 0
 _h264_reader = None          # 读解码结果的线程
 _h264_reader_run = False
 _h264_last_jpg = None           # 最近一帧 JPEG（供录制/元信息用，不参与显示链路）
@@ -2709,6 +2733,84 @@ def _jpeg_size(jpg):
     return None
 
 
+def _eff_live_size(w, h):
+    """解码输出尺寸 = 源尺寸按「显示端上报的画布大小」等比缩下来（只缩不放）。
+
+    ★ 2026-10-28（最大熵压测暴露的上限）：PC 端这一段是 **ffmpeg 一次完成
+      「H.264 解码 + MJPEG 编码」**，瓶颈全在 JPEG 编码的像素量上。
+      实测（888×1920 噪声码流，90 帧，i5-4210U）：
+        · 全分辨率 `-q:v 2`  → **54.8 fps**，106 KB/帧；
+        · 仅解码不编码       → 193 fps（⇒ 解码不是瓶颈）；
+        · 缩到 720 高再编    → **102.8 fps**（像素少 4 倍，JPEG 也小 4 倍）。
+      而「手机屏幕」窗口平时只有 ~420×500，**全分辨率 JPEG 编出来还要在窗口里缩掉**——
+      这部分算力纯属白烧。所以：窗口把自己的画布尺寸报上来（`POST /live_target`），
+      解码端先 scale 到这个尺寸再编 MJPEG。
+
+    只缩不放：窗口比视频还大时仍按源尺寸（放大没有分辨率收益，只能靠窗口自己拉伸）。
+    """
+    try:
+        tw_req = int(_live_target_w or 0)
+        th_req = int(_live_target_h or 0)
+    except Exception:
+        tw_req = th_req = 0
+    if w <= 0 or h <= 0 or (tw_req <= 0 and th_req <= 0):
+        return (int(w), int(h))
+    fx = (float(w) / tw_req) if tw_req > 0 else 0.0
+    fy = (float(h) / th_req) if th_req > 0 else 0.0
+    # 「装进画布」语义：取**较大**的缩放比，画面才能整幅落在画布里（用 min 就变成
+    # 「铺满画布」，高度会超出画布、多出 1.8 倍白烧的像素 —— 2026-10-28 实测踩到）。
+    scale = max(fx, fy)
+    if scale <= 1.01:
+        return (int(w), int(h))
+    ow = int(round(w / scale))
+    oh = int(round(h / scale))
+    ow = max(2, ow - ow % 2)          # yuvj420p 要求偶数
+    oh = max(2, oh - oh % 2)
+    if ow >= w or oh >= h:
+        return (int(w), int(h))
+    # ⚠️ 缩得太少就别缩（2026-10-28 实测教训）：**噪声内容**下缩小画面后 JPEG 反而更大
+    #   （缩小引入混叠 → 高频更多：eco 540×1168@q2 是 45KB/帧，缩到 238×516 变 58~62KB），
+    #   而 /stream 是"每帧一次 socket 写"，字节变大反而更慢（52fps → 49fps）。
+    #   所以只在**收益 ≥6 倍像素**时才缩：eco(5.1×) 保持原分辨率、hd(7.8×)/native(11.6×) 缩。
+    #   实测效果（最大熵噪声，60s）：hd 26→50fps、native 28→45fps、eco 不动(52fps)。
+    if (float(w) * h) / float(ow * oh) < 6.0:
+        return (int(w), int(h))
+    return (ow, oh)
+
+
+def _apply_live_target(w, h):
+    """设置「显示端画布尺寸」，必要时按新尺寸重启解码器（会换输出分辨率）。
+
+    小变化（<32px）不折腾：窗口缩放时每帧都来一次重启会把画面打成幻灯片。
+    返回是否真的重启了解码器。
+    """
+    global _live_target_w, _live_target_h
+    try:
+        w = int(w or 0)
+        h = int(h or 0)
+    except (TypeError, ValueError):
+        return False
+    src_w, src_h = int(_h264_w or 0), int(_h264_h or 0)
+    old = _eff_live_size(src_w, src_h) if (src_w and src_h) else (0, 0)
+    _live_target_w, _live_target_h = w, h
+    if not (src_w and src_h) or _h264_proc is None:
+        return False
+    new = _eff_live_size(src_w, src_h)
+    if new == old:
+        return False
+    if abs(new[0] - old[0]) < 32 and abs(new[1] - old[1]) < 32:
+        return False
+    try:
+        with _h264_lock:
+            _h264_start_locked(src_w, src_h)
+        print("[H264] 显示端画布 %dx%d → 解码输出改为 %dx%d（重启解码器）"
+              % (w, h, new[0], new[1]))
+        return True
+    except Exception as e:
+        print(f"[H264] 按新画布重启解码器失败: {e}")
+        return False
+
+
 def _h264_kill_locked():
     """杀掉解码进程 + 停掉读取线程（调用方持 _h264_lock 或用默认值）。"""
     global _h264_proc, _h264_reader_run
@@ -2734,10 +2836,16 @@ def _h264_kill_locked():
 def _h264_start_locked(w, h):
     """按给定分辨率启动 ffmpeg 解码器 + 读取线程（调用方持 _h264_lock）。"""
     global _h264_proc, _h264_w, _h264_h, _h264_frame_bytes, _h264_broken
-    global _h264_reader, _h264_reader_run
+    global _h264_reader, _h264_reader_run, _live_out_w, _live_out_h
     _h264_kill_locked()
     if _h264_broken:
         return False
+    # ★ 2026-10-28：**先缩到显示尺寸再编 MJPEG**（见 `_eff_live_size` 的说明）。
+    out_w, out_h = _eff_live_size(w, h)
+    _scale_vf = []
+    if (int(out_w), int(out_h)) != (int(w), int(h)):
+        _scale_vf = ["-vf", "scale=%d:%d:flags=bilinear,format=yuvj420p"
+                     % (int(out_w), int(out_h))]
     cmd = [
         FFMPEG, "-hide_banner", "-loglevel", "error",
         # ⚠️ 实测排除出来的两条硬经验（2026-10-18，都踩过）：
@@ -2755,6 +2863,7 @@ def _h264_start_locked(w, h):
         #  这就是"明明 60fps 进来却只出 25~30fps、还越积越多"的根源之一。
         #  passthrough 表示"来一帧出一帧，不增不删"。
         "-vsync", "passthrough",
+    ] + _scale_vf + [
         # ⚠️⚠️ **输出 MJPEG（JPEG 帧流）而不是 rawvideo**（2026-10-18 关键修正）：
         #  rawvideo(bgr24) 每帧 540×1168×3 = 1.9MB，60fps 就是 **113MB/s** 经过管道，
         #  Python 侧还要为每帧做 3 次 1.9MB 拷贝 —— 实测解码线程根本追不上，
@@ -2791,6 +2900,7 @@ def _h264_start_locked(w, h):
         pass
     _h264_w, _h264_h = w, h
     _h264_frame_bytes = w * h * 3   # 仅用于参考（MJPEG 输出下不再按它切帧）
+    _live_out_w, _live_out_h = int(out_w), int(out_h)
     _h264_reader_run = True
     _h264_reader = threading.Thread(target=_h264_reader_loop, args=(p, w, h),
                                     daemon=True, name="h264-decode-reader")
@@ -3325,6 +3435,9 @@ def _pipeline_info(rx=None):
             "source": "h264" if running else ("tiles" if tiles else "jpeg"),
             "h264_decoder": bool(running),
             "decoder_size": [dw, dh],
+            # ★ 2026-10-28：显示端上报的画布尺寸 / 解码器实际输出尺寸
+            "live_target": [_live_target_w, _live_target_h],
+            "decoder_out": [_live_out_w, _live_out_h],
             "decoded_frames": decoded,
             # 解码端参数（定死的，只读展示；⛔ 别按这个去"优化" -q:v，见 PITFALLS §T2）
             "decoder_argv": cmd,
