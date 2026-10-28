@@ -1,5 +1,45 @@
 # HISTORY.md — PhoneHub
 
+## 2026-10-28（第三轮）：投屏流控与自救（按需 IDR + 流纪元/序号 + 积压反馈驱动 ABR）
+
+**来源**：按 LinkOS 投屏逆向清单（`F:\LinkOS_re\LinkOS投屏可借鉴清单.md`）落地 1/2/3 三项。
+⚠️ 全部只作用于**自研投屏链路**；scrcpy 是黑盒，不受影响也不适用。
+
+**① 按需 IDR**（借鉴 `video_keyframe`）
+原来丢帧/花屏只能等 `i-frame-interval=1` 的下一个 I 帧（最长糊 1 秒），PC 端 ffmpeg
+吐错数据也无恢复手段。现在 PC 端三个触发点（首个纪元 / `X-Seq` 跳变 / 解码断供 age≥400ms）
+置 `X-Need-Key: 1`，手机端读头 → `maybeRequestKeyFrame()`（1s 限流）→
+`H264Encoder.requestKeyFrame()`（沿用「置标志 + drain 线程消化」的既有模型）。
+
+**② 流纪元 + 批次序号 + 单调微秒**
+- 手机新增 `X-Gen`（`setupDisplay()` 每次 +1）与 `X-Ts-Us`
+  （`elapsedRealtimeNanos/1000`，单调；`X-Capture-Ts` 墙钟保留给老 PC 端）。
+- PC 端纪元**只允许单调前进**：旧纪元的在途批次返回 200 + `dropped=stale_gen` 且不喂解码器
+  （以前这种帧会被贴到新底图 = 切清晰度瞬间花一下）。
+- `X-Ts-Us` 用最小偏移法估单向延迟（两机单调时钟不同源，只取相对值）→ `/status.xfer.one_way_ms`。
+
+**③ 积压反馈驱动 ABR**（借鉴 `video_feedback`）
+- PC 端每个 `/upload` 响应回 `X-Queued-Bytes`（自上次解出帧以来喂进管道的字节数）与
+  `X-Receiver-Age-Ms`（距上次解出帧的毫秒数）。
+- `core/mirror/AbrPolicy.decide(..., flow = FlowSignal(q, age))`：坏 = ≥512KiB 或 ≥180ms；
+  好 = <64KiB 且 <60ms；中间区不动、计数回落。阈值取自 LinkOS 实测。
+  `AbrDecision.signal` 标注本次是 FLOW 还是 RTT 判的。
+- 手机端 1Hz 采样 + 换档后 5s 驻留；反馈超 2s 未更新**自动退回 RTT 判据**。
+
+**兼容性**：全是新增头。老 APK 不带 `X-Gen/X-Seq` → PC 跳过校验；老 PC 不回流控头 →
+手机 ABR 退回纯 RTT。两边不要求同时升级。
+
+**自测**
+- PC 端：`tools/mirror/selftest_flow.py`（Flask `test_client()` 真打 `/upload` + `/status`）
+  22 项断言全过。自测抓出一个真 bug：`one_way_ms` 第一版算成了「手机时间戳」而不是相对延迟
+  （漏了「本次偏移 − 最小偏移」），已修。
+- 手机端：`AbrPolicyTest` 新增 9 个积压判据用例（含"给了积压就完全忽略 RTT"、
+  "积压降档不跌破下限"、"无反馈退回 RTT"），core 用例全绿。
+- `mirror_server.py` 按 AGENTS 规矩整份同步到旧版副本，两侧各自 `py_compile` 通过。
+
+**真机**：`assembleDebug` 成功（12,856,225 B）→ `adb install -r` Success（荣耀 9X / WiFi ADB）
+→ 启动冒烟：进程存活、`logcat -b crash` 全空。
+
 ## 2026-10-28（第二轮）：抽出 `core/` 纯逻辑层 + 57 个纯 JVM 用例
 
 **动机**：本机没有硬件虚拟化（跑不了模拟器），**纯 JVM 单测是唯一能自动验证行为的手段**。

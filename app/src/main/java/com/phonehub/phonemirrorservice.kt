@@ -175,6 +175,25 @@ class PhoneHubMirrorService : Service() {
         internal const val ABR_UP_FACTOR = 1.1
         /** 两次改码率的最小间隔（ms）。改太频会让画质"呼吸"。 */
         internal const val ABR_MIN_INTERVAL_MS = 500L
+
+        // ── 积压判据的节流参数（2026-10-28，数值取自 LinkOS 的实测经验）──
+        /** 积压判据的采样间隔（ms）。LinkOS 是 1Hz —— 积压抖动大，采样太密会乱跳。 */
+        internal const val ABR_BACKLOG_SAMPLE_MS = 1000L
+        /**
+         * 换档后的**最小驻留时间**（ms）。
+         *
+         * 为什么需要：积压判据比 RTT 更容易"来回横跳"（积压是瞬时量，RTT 是平滑量）。
+         * 换档后 5 秒内不再动，避免码率抖动把画面搞成"呼吸灯"。
+         * LinkOS 同款 5s。
+         */
+        internal const val ABR_MIN_DWELL_MS = 5000L
+        /**
+         * 积压反馈的**有效期**（ms）。超过就当"没有反馈"退回 RTT 判据 ——
+         * PC 端停止推流 / 老版本 PC 不回这个头时必须能自动回退，不能拿旧值一直判。
+         */
+        internal const val ABR_FLOW_FRESH_MS = 2000L
+        /** 请求关键帧的最小间隔（ms）。IDR 比 P 帧大 2~3 倍，请求太频会自己把自己堵死。 */
+        internal const val KEY_REQ_MIN_INTERVAL_MS = 1000L
         /**
          * ABR 的码率上下限。为什么下限是 800k：
          *   540p@60fps 下 800k 实测仍可看清文字（H.264 比 JPEG 省太多），
@@ -691,6 +710,24 @@ class PhoneHubMirrorService : Service() {
     internal var abrMin = ABR_MIN_BPS
     internal var abrMax = ABR_MAX_BPS
     internal var abrLastChangeAt = 0L        // 上次改码率的时刻（限流用）
+
+    // ══════════════════════════════════════════════════════════════════
+    // 【流控与自救状态，2026-10-28】借鉴 LinkOS 的 video_feedback / video_keyframe
+    // ------------------------------------------------------------------
+    // 三个东西：
+    //   ① 流纪元 [streamGeneration]：每建一次虚拟屏 +1，随 `X-Gen` 上行。
+    //      PC 端据此丢弃"重建前那一刻还在路上的旧帧"（以前会贴在底图上，
+    //      表现为切清晰度瞬间画面花一下）。
+    //   ② [lastQueuedBytes] / [lastReceiverAgeMs]：PC 端在每个 `/upload` 响应头里
+    //      回给我们的积压水位，喂给 AbrPolicy 当判据（不再只看 RTT 猜）。
+    //   ③ [lastKeyReqAt] / [lastNeedKeyAt]：PC 说"要关键帧"时的限流时间戳。
+    // ══════════════════════════════════════════════════════════════════
+    @Volatile internal var streamGeneration = 0        // 流纪元（单调递增）
+    @Volatile internal var lastQueuedBytes = -1L       // 最近一次回报的积压字节（-1 = 无反馈）
+    @Volatile internal var lastReceiverAgeMs = -1L     // 最近一次回报的接收端延迟
+    @Volatile internal var lastFlowAt = 0L             // 上面两个值的采集时刻（elapsedRealtime）
+    internal var abrLastBacklogSampleAt = 0L           // 积压判据的采样节流（1Hz）
+    internal var lastKeyReqAt = 0L                     // 上次请求 IDR 的时刻（限流）
 
     // ── 发送侧：支持同时向多台 PC 推流（采集一份，每台 PC 独立队列/独立线程）──
     internal class PcSender(val ip: String, val port: Int) {

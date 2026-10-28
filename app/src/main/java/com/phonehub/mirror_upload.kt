@@ -244,6 +244,14 @@ import java.util.concurrent.atomic.AtomicLong
             conn.setRequestProperty("X-Capture-Ts", tsMs.toString())
             conn.setRequestProperty("X-Seq", seq.toString())
             conn.setRequestProperty("X-Ctrl", if (ctrlReady()) "1" else "0")
+            // ★ 2026-10-28：流纪元 + 单调微秒（借鉴 LinkOS 的 generation / timeUs）。
+            //   · X-Gen：每建一次虚拟屏 +1。PC 端据此丢弃"重建前那一刻还在路上"的旧帧，
+            //     否则切清晰度瞬间会把旧帧贴到新底图上（画面花一下）。
+            //   · X-Ts-Us：用 elapsedRealtimeNanos（**开机以来单调**），不是墙钟 ——
+            //     墙钟会被 NTP 校时拉跳，算单向延迟会算出负数。X-Capture-Ts 保留给老 PC 端。
+            conn.setRequestProperty("X-Gen", streamGeneration.toString())
+            conn.setRequestProperty("X-Ts-Us",
+                (SystemClock.elapsedRealtimeNanos() / 1000L).toString())
             if (isH264) {
                 // H.264 裸流片段（Annex-B）。电脑端据此走 ffmpeg 解码。
                 // X-Key=1 表示这段是关键帧（自带 SPS/PPS，可从它起解）。
@@ -287,6 +295,10 @@ import java.util.concurrent.atomic.AtomicLong
 
             val code = conn.responseCode
             val t1 = SystemClock.elapsedRealtime()
+            // ★ 2026-10-28：先把流控头读掉（积压水位 / 是否需要关键帧）。
+            //   必须在读 body 之前拿头：HttpURLConnection 读流之后部分头仍可读，
+            //   但先读语义更清楚，也不受 body 是否为空影响。
+            applyFlowFeedback(conn)
             var resp: ByteArray? = null
             try {
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -312,6 +324,37 @@ import java.util.concurrent.atomic.AtomicLong
             } else "HTTP $code"
         } catch (e: Exception) {
             "${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    /**
+     * 解析 PC 端在 `/upload` 响应头里回的流控信息（2026-10-28，借鉴 LinkOS 的 video_feedback）。
+     *
+     * 三个头：
+     *   · `X-Queued-Bytes`     积压代理量（喂进解码器但还没解出的字节数）
+     *   · `X-Receiver-Age-Ms`  距 PC 上次成功解出帧的毫秒数
+     *   · `X-Need-Key`         "1" = 请立刻编一个 IDR
+     *
+     * 前两个存成 [lastQueuedBytes]/[lastReceiverAgeMs]，由
+     * [maybeAdaptBitrate] 交给 `AbrPolicy.decide(flow=…)` 当判据。
+     *
+     * ⚠️ 老 PC 端不带这些头 → 全部跳过，ABR 自动退回纯 RTT 判据（行为与以前一致）。
+     *    这个回退是刻意的：手机端和 PC 端不保证同时升级。
+     */
+    private fun PhoneHubMirrorService.applyFlowFeedback(conn: java.net.HttpURLConnection) {
+        try {
+            val q = conn.getHeaderField("X-Queued-Bytes")?.toLongOrNull()
+            val a = conn.getHeaderField("X-Receiver-Age-Ms")?.toLongOrNull()
+            if (q != null && a != null && q >= 0 && a >= 0) {
+                lastQueuedBytes = q
+                lastReceiverAgeMs = a
+                lastFlowAt = SystemClock.elapsedRealtime()
+            }
+            if (conn.getHeaderField("X-Need-Key") == "1") {
+                maybeRequestKeyFrame("PC 回报解码断供或批次序号跳变")
+            }
+        } catch (_: Exception) {
+            // 头解析失败绝不能影响主链路（投屏继续，只是这次没有反馈）
         }
     }
 

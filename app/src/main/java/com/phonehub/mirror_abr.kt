@@ -1,5 +1,7 @@
 package com.phonehub
 import com.phonehub.core.mirror.AbrPolicy
+import com.phonehub.core.mirror.AbrSignal
+import com.phonehub.core.mirror.FlowSignal
 
 
 
@@ -13,6 +15,10 @@ import com.phonehub.PhoneHubMirrorService.Companion.ABR_UP_STABLE
 import com.phonehub.PhoneHubMirrorService.Companion.ABR_DOWN_FACTOR
 import com.phonehub.PhoneHubMirrorService.Companion.ABR_UP_FACTOR
 import com.phonehub.PhoneHubMirrorService.Companion.ABR_MIN_INTERVAL_MS
+import com.phonehub.PhoneHubMirrorService.Companion.ABR_BACKLOG_SAMPLE_MS
+import com.phonehub.PhoneHubMirrorService.Companion.ABR_MIN_DWELL_MS
+import com.phonehub.PhoneHubMirrorService.Companion.ABR_FLOW_FRESH_MS
+import com.phonehub.PhoneHubMirrorService.Companion.KEY_REQ_MIN_INTERVAL_MS
 import com.phonehub.PhoneHubMirrorService.Companion.ABR_MIN_BPS
 import com.phonehub.PhoneHubMirrorService.Companion.ABR_MIN_BPS_PER_PX
 import com.phonehub.PhoneHubMirrorService.Companion.ABR_MAX_BPS
@@ -134,6 +140,13 @@ import java.util.concurrent.atomic.AtomicLong
             abrRttEwma = 0.0
             abrGoodStreak = 0
             abrLastChangeAt = 0L
+            // ★ 2026-10-28：流控状态也必须复位 —— 上一次投屏残留的积压水位
+            //   如果不清，新会话第一个决策就会拿旧值判（可能一上来就误降档）。
+            lastQueuedBytes = -1L
+            lastReceiverAgeMs = -1L
+            lastFlowAt = 0L
+            abrLastBacklogSampleAt = 0L
+            lastKeyReqAt = 0L
             Log.i("PhoneHubMirror", "abr-reset bitrate=$bps min=$abrMin max=$abrMax px=$px eco=$eco")
         }
     }
@@ -148,9 +161,26 @@ import java.util.concurrent.atomic.AtomicLong
         if (!usingH264) return
         val enc = h264 ?: return
         synchronized(abrLock) {
-            if (abrRttCount < ABR_MIN_SAMPLES) return     // 样本不够，先攒
             val now = SystemClock.elapsedRealtime()
-            if (now - abrLastChangeAt < ABR_MIN_INTERVAL_MS) return
+
+            // ── 判据选择（2026-10-28）：有新鲜的积压反馈就用它，否则退回 RTT ──
+            // 为什么优先积压：RTT 只反映"链路快不快"，不反映"对端吃不吃得下"。
+            // PC 解码慢时 RTT 依然很低，RTT 判据会误判为链路良好 → 继续升码率
+            // → 积压更高 → 延迟涨 → 最后整段延迟爆掉（就是我们 28fps 那一类）。
+            val flowFresh = lastFlowAt > 0 && (now - lastFlowAt) <= ABR_FLOW_FRESH_MS
+            val flow = if (flowFresh && lastQueuedBytes >= 0)
+                FlowSignal(lastQueuedBytes, lastReceiverAgeMs) else null
+
+            if (flow == null) {
+                // 老路径（与迁移前逐字一致）：样本够 + 距上次改码 ≥ 500ms
+                if (abrRttCount < ABR_MIN_SAMPLES) return     // 样本不够，先攒
+                if (now - abrLastChangeAt < ABR_MIN_INTERVAL_MS) return
+            } else {
+                // 新路径：1Hz 采样 + 换档后 5s 驻留（积压是瞬时量，不管住会来回横跳）
+                if (now - abrLastBacklogSampleAt < ABR_BACKLOG_SAMPLE_MS) return
+                abrLastBacklogSampleAt = now
+                if (now - abrLastChangeAt < ABR_MIN_DWELL_MS) return
+            }
 
             val rtt = abrRttEwma
             // 纯策略在 core/mirror/AbrPolicy.kt（可单测）：升降档 + clamp + 抗抖动硬顶
@@ -166,7 +196,8 @@ import java.util.concurrent.atomic.AtomicLong
                 rttGoodMs = ABR_RTT_GOOD_MS,
                 upStable = ABR_UP_STABLE,
                 downFactor = ABR_DOWN_FACTOR,
-                upFactor = ABR_UP_FACTOR
+                upFactor = ABR_UP_FACTOR,
+                flow = flow
             )
             // 好样本计数无论如何都要回写（迁移前的行为：码率没变也更新 streak）
             abrGoodStreak = decision.goodStreak
@@ -196,10 +227,37 @@ import java.util.concurrent.atomic.AtomicLong
             abrBitrate = decision.nextBitrateBps
             abrLastChangeAt = now
             enc.setBitrate(decision.nextBitrateBps)
-            Log.i(TAG, "[ABR] RTT ewma=%.1fms → 码率 %d kbps%s"
-                    .format(rtt, decision.nextBitrateBps / 1000,
+            // 判据来源写进日志：排障时一眼看出是"积压"判的还是"RTT"判的
+            val why = if (decision.signal == AbrSignal.FLOW)
+                "积压 ${lastQueuedBytes / 1024}KB/延迟 ${lastReceiverAgeMs}ms" else "RTT ewma=%.1fms".format(rtt)
+            Log.i(TAG, "[ABR] $why → 码率 %d kbps%s"
+                    .format(decision.nextBitrateBps / 1000,
                             if (isEcoTierActive) "（抗抖动档硬顶 ${ECO_MAX_BPS / 1000}k）" else ""))
         }
+    }
+
+    /**
+     * 请求编码器立刻编一个 IDR（关键帧）。
+     *
+     * 由 PC 端的 `X-Need-Key: 1` 响应头触发（2026-10-28，借鉴 LinkOS 的 video_keyframe）。
+     *
+     * 为什么需要：原来丢帧/花屏只能等 `i-frame-interval=1` 的下一个 I 帧，
+     * **最长要糊 1 秒**；PC 端 ffmpeg 中途吐错数据时也没有任何恢复手段。
+     * 现在 PC 端一说"要关键帧"，下一帧立刻是 IDR。
+     *
+     * ⚠️ 必须限流（[KEY_REQ_MIN_INTERVAL_MS]）：IDR 比 P 帧大 2~3 倍，
+     *    连续请求会把"恢复"本身变成拥塞源。真正下 `setParameters` 的动作
+     *    由 [H264Encoder.requestKeyFrame] 转交给 drain 线程（见那里关于 OMX 的说明）。
+     */
+    internal fun PhoneHubMirrorService.maybeRequestKeyFrame(reason: String = "") {
+        val enc = h264 ?: return
+        val now = SystemClock.elapsedRealtime()
+        synchronized(abrLock) {
+            if (now - lastKeyReqAt < KEY_REQ_MIN_INTERVAL_MS) return
+            lastKeyReqAt = now
+        }
+        enc.requestKeyFrame()
+        Log.i(TAG, "[自救] PC 请求关键帧 → 已排队 IDR${if (reason.isEmpty()) "" else "（$reason）"}")
     }
 
     /**

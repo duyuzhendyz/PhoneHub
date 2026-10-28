@@ -16,16 +16,43 @@ package com.phonehub.core.mirror
  *    （否则 `coerceIn(min, max)` 在 min > max 时抛异常）；
  *  · 抗抖动档必须**硬顶**，任何路径都不许超过 `ecoMaxBps`。
  */
+/**
+ * 接收端回报的拥塞信号（借鉴 LinkOS 的 `video_feedback`）。
+ *
+ * 为什么不能只看 RTT：RTT 小 ≠ 对端吃得下。PC 端 ffmpeg 解码慢、`/stream` 抢不到
+ * GIL、窗口渲染卡的时候，POST 往返依然很快，而解码在悄悄积压 —— 此时 RTT 判据
+ * 会认为"链路很好"继续升码率，把积压推得更高。
+ *
+ * @param queuedBytes    积压代理量：喂进解码器但还没解出成帧的字节数
+ * @param receiverAgeMs  距上次成功解出帧的毫秒数（解码断供会一直涨）
+ */
+data class FlowSignal(val queuedBytes: Long, val receiverAgeMs: Long)
+
+/** 这次决策用的是哪路信号（写进日志/统计，排障时一眼看出是"积压"还是"RTT"判的）。 */
+enum class AbrSignal { RTT, FLOW }
+
 data class AbrDecision(
     /** 决策后的目标码率（已 clamp） */
     val nextBitrateBps: Int,
     /** 决策后的「连续好样本」计数（无论码率是否变化都要回写） */
     val goodStreak: Int,
     /** 码率是否真的变了；false 表示调用方不必重设编码器、不必更新"上次变更时间" */
-    val changed: Boolean
+    val changed: Boolean,
+    /** 本次判据来源：有积压反馈就是 FLOW，否则退回 RTT */
+    val signal: AbrSignal = AbrSignal.RTT
 )
 
 object AbrPolicy {
+
+    // ── 积压判据的阈值（来自 LinkOS 的实测经验值，2026-10-28）──────────────
+    //  · 坏：积压 ≥ 512 KiB 或 距上次解帧 ≥ 180ms
+    //  · 好：积压 < 64 KiB 且 距上次解帧 < 60ms
+    //  这两对数字之间是"中间区"：不动码率、让好样本计数缓慢回落，
+    //  避免"好一下坏一下"也攒够升档次数（与 RTT 判据的中间区语义一致）。
+    const val FLOW_QUEUED_BAD_BYTES = 524_288L      // 512 KiB
+    const val FLOW_QUEUED_GOOD_BYTES = 65_536L      // 64 KiB
+    const val FLOW_AGE_BAD_MS = 180L
+    const val FLOW_AGE_GOOD_MS = 60L
 
     /**
      * 校验一次 RTT 采样。
@@ -63,10 +90,19 @@ object AbrPolicy {
     /**
      * 一次 ABR 决策（纯算术，无副作用）。
      *
-     * 规则（与迁移前逐字一致）：
+     * **判据优先级**：给了 [flow]（接收端回报的积压水位）就用它，否则退回 [rttEwmaMs]。
+     * 这是 2026-10-28 加的分支 —— 老路径（只看 RTT）逐字未改，所以
+     * PC 端没升级 / 没回报积压时行为与以前**完全一致**。
+     *
+     * RTT 判据（老路径）：
      *   rtt > [rttHighMs] → 立即降 `downFactor`，好样本计数清零；
      *   rtt < [rttGoodMs] → 好样本 +1，攒够 [upStable] 次才升 `upFactor` 并清零；
-     *   中间区间        → 码率不动，好样本计数缓慢回落（避免"好一下坏一下"也攒够）。
+     *   中间区间        → 码率不动，好样本计数缓慢回落。
+     *
+     * 积压判据（新路径，阈值见 [FLOW_QUEUED_BAD_BYTES] 等）：
+     *   坏 = 积压 ≥ [queuedBadBytes] **或** 延迟 ≥ [ageBadMs] → 立即降档 + 清零；
+     *   好 = 积压 < [queuedGoodBytes] **且** 延迟 < [ageGoodMs] → 好样本 +1（攒够才升）；
+     *   中间            → 不动；计数回落。
      *
      * 之后一律 clamp 到 `[minBps, maxBps]`；`ecoActive` 时再硬顶 [ecoMaxBps]。
      */
@@ -82,16 +118,31 @@ object AbrPolicy {
         rttGoodMs: Double,
         upStable: Int,
         downFactor: Double,
-        upFactor: Double
+        upFactor: Double,
+        flow: FlowSignal? = null,
+        queuedBadBytes: Long = FLOW_QUEUED_BAD_BYTES,
+        queuedGoodBytes: Long = FLOW_QUEUED_GOOD_BYTES,
+        ageBadMs: Long = FLOW_AGE_BAD_MS,
+        ageGoodMs: Long = FLOW_AGE_GOOD_MS
     ): AbrDecision {
         var target = currentBps
         var streak = goodStreak
+        val signal = if (flow != null) AbrSignal.FLOW else AbrSignal.RTT
+        val congested: Boolean
+        val healthy: Boolean
+        if (flow != null) {
+            congested = flow.queuedBytes >= queuedBadBytes || flow.receiverAgeMs >= ageBadMs
+            healthy = flow.queuedBytes < queuedGoodBytes && flow.receiverAgeMs < ageGoodMs
+        } else {
+            congested = rttEwmaMs > rttHighMs
+            healthy = rttEwmaMs < rttGoodMs
+        }
         when {
-            rttEwmaMs > rttHighMs -> {
+            congested -> {
                 target = (target * downFactor).toInt()
                 streak = 0
             }
-            rttEwmaMs < rttGoodMs -> {
+            healthy -> {
                 streak++
                 if (streak >= upStable) {
                     target = (target * upFactor).toInt()
@@ -104,6 +155,6 @@ object AbrPolicy {
         }
         target = target.coerceIn(minBps, maxBps)
         if (ecoActive) target = minOf(target, ecoMaxBps)
-        return AbrDecision(target, streak, target != currentBps)
+        return AbrDecision(target, streak, target != currentBps, signal)
     }
 }

@@ -1,6 +1,8 @@
 package com.phonehub.core
 
 import com.phonehub.core.mirror.AbrPolicy
+import com.phonehub.core.mirror.AbrSignal
+import com.phonehub.core.mirror.FlowSignal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -189,5 +191,108 @@ class AbrPolicyTest {
     fun `抗抖动档下当前码率已低于硬顶时保持不变`() {
         val d = decide(current = 500_000, rtt = 35.0, streak = 0, eco = true, min = 100_000)
         assertEquals(500_000, d.nextBitrateBps)
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // 积压判据（2026-10-28，借鉴 LinkOS 的 video_feedback）
+    // ──────────────────────────────────────────────────────────────
+    // 为什么必须单测这一段：它取代 RTT 成为主判据，而 PC 端真实积压很难在
+    // 开发机上复现（要真投屏 + 真卡顿）。阈值一旦写错，表现是「码率乱跳」，
+    // 或者「积压再多也不降档」—— 后者会让延迟一路涨到不可用。
+    // ══════════════════════════════════════════════════════════════
+
+    private fun decideFlow(
+        current: Int,
+        queued: Long,
+        age: Long,
+        streak: Int = 0,
+        eco: Boolean = false,
+        min: Int = minBps,
+        max: Int = maxBps
+    ) = AbrPolicy.decide(
+        currentBps = current, rttEwmaMs = 0.0, goodStreak = streak,
+        minBps = min, maxBps = max, ecoActive = eco, ecoMaxBps = ecoMax,
+        rttHighMs = rttHigh, rttGoodMs = rttGood, upStable = upStable,
+        downFactor = downFactor, upFactor = upFactor,
+        flow = FlowSignal(queuedBytes = queued, receiverAgeMs = age)
+    )
+
+    @Test
+    fun `积压超过 512KiB 立即降档`() {
+        val d = decideFlow(current = 2_000_000, queued = 524_288, age = 10)
+        assertEquals(1_600_000, d.nextBitrateBps)
+        assertEquals(AbrSignal.FLOW, d.signal)
+        assertEquals(0, d.goodStreak)
+    }
+
+    @Test
+    fun `接收端延迟超过 180ms 也降档（即使积压很小）`() {
+        // RTT 判据抓不到的场景：网络很快，但 PC 端解码/渲染跟不上
+        val d = decideFlow(current = 2_000_000, queued = 1024, age = 180)
+        assertEquals(1_600_000, d.nextBitrateBps)
+        assertEquals(AbrSignal.FLOW, d.signal)
+    }
+
+    @Test
+    fun `积压与延迟都健康时攒好样本`() {
+        val d = decideFlow(current = 2_000_000, queued = 65_535, age = 59, streak = 3)
+        assertEquals(2_000_000, d.nextBitrateBps)   // 没攒够 12 次，不升
+        assertEquals(4, d.goodStreak)
+        assertFalse(d.changed)
+        assertEquals(AbrSignal.FLOW, d.signal)
+    }
+
+    @Test
+    fun `积压判据下连续好样本也会升档`() {
+        val d = decideFlow(current = 2_000_000, queued = 1024, age = 20, streak = upStable - 1)
+        assertEquals(2_200_000, d.nextBitrateBps)
+        assertEquals(0, d.goodStreak)
+        assertTrue(d.changed)
+    }
+
+    @Test
+    fun `积压在中间区时不动并回落计数`() {
+        // 100 KiB / 100 ms 落在 [64KiB,512KiB) 与 [60ms,180ms) 之间
+        val d = decideFlow(current = 3_000_000, queued = 102_400, age = 100, streak = 5)
+        assertEquals(3_000_000, d.nextBitrateBps)
+        assertEquals(4, d.goodStreak)
+        assertFalse(d.changed)
+    }
+
+    @Test
+    fun `积压判据同样受抗抖动档硬顶约束`() {
+        val d = decideFlow(current = 6_000_000, queued = 0, age = 0,
+                           streak = upStable - 1, eco = true)
+        assertTrue("抗抖动档必须硬顶到 800k，实际 ${d.nextBitrateBps}", d.nextBitrateBps <= ecoMax)
+    }
+
+    @Test
+    fun `没有积压反馈时退回 RTT 判据`() {
+        // flow = null = 老 PC 端 / 反馈已过期，行为必须与迁移前完全一致
+        val d = decide(current = 2_000_000, rtt = 50.0, streak = 7)
+        assertEquals(1_600_000, d.nextBitrateBps)
+        assertEquals(AbrSignal.RTT, d.signal)
+    }
+
+    @Test
+    fun `给了积压就完全忽略 RTT`() {
+        // RTT 爆表但积压健康 → 不该降档（这正是"链路快但对端慢"的反向情形）
+        val d = AbrPolicy.decide(
+            currentBps = 2_000_000, rttEwmaMs = 999.0, goodStreak = 0,
+            minBps = minBps, maxBps = maxBps, ecoActive = false, ecoMaxBps = ecoMax,
+            rttHighMs = rttHigh, rttGoodMs = rttGood, upStable = upStable,
+            downFactor = downFactor, upFactor = upFactor,
+            flow = FlowSignal(queuedBytes = 1024, receiverAgeMs = 20)
+        )
+        assertEquals(AbrSignal.FLOW, d.signal)
+        assertEquals(2_000_000, d.nextBitrateBps)
+        assertEquals(1, d.goodStreak)
+    }
+
+    @Test
+    fun `积压降档不会跌破下限`() {
+        val d = decideFlow(current = minBps, queued = 999_999, age = 500)
+        assertEquals(minBps, d.nextBitrateBps)
+        assertFalse(d.changed)
     }
 }

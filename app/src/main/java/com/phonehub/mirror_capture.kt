@@ -225,6 +225,17 @@ import java.util.concurrent.atomic.AtomicLong
     internal fun PhoneHubMirrorService.setupDisplay(): Boolean {
         val mp = mediaProjection ?: return false
 
+        // ★ 2026-10-28：流纪元 +1（随每批帧的 `X-Gen` 上行）。
+        //
+        // 为什么在这里：setupDisplay 是**每一次开始投屏 / 切清晰度重建虚拟屏**的唯一入口。
+        // PC 端用纪元判断"这批帧属于哪一代流"：
+        //   · 纪元变大 → 新流开始，要求一个 IDR 起解；
+        //   · 纪元比它当前的小 → 重建前那一刻还在路上的旧帧，**直接丢弃**。
+        // 没有这个字段时，切清晰度会在新底图上贴一帧旧尺寸的图，表现为"花一下"。
+        // 放在最前面（而不是成功建好虚拟屏之后）：这样即使本次重建失败回退，
+        // 纪元也已经前进了，PC 端不会把"上一代的残余帧"当成当前流。
+        streamGeneration++
+
         val dm = resources.displayMetrics
         var realW = dm.widthPixels
         var realH = dm.heightPixels

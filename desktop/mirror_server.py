@@ -2454,6 +2454,162 @@ _h264_last_jpg = None           # 最近一帧 JPEG（供录制/元信息用，�
 #   不做任何逻辑判断；**别拿它去动态改命令**（PITFALLS §T2 那个坑踩过一次了）。
 _h264_cmd = []
 
+# ══════════════════════════════════════════════════════════════════
+# 【手机→PC 流控与自救，2026-10-28】借鉴 LinkOS 的 video_feedback / video_keyframe
+# ------------------------------------------------------------------
+# 为什么加：我们的 ABR 原来**只看 RTT**。但 RTT 小 ≠ 对端吃得下 ——
+#   PC 端 ffmpeg 解码慢、/stream 抢不到 GIL、窗口渲染卡的时候，
+#   POST 往返依然很快，而解码在悄悄积压。这正是「28fps 目标但只到 23~28」里
+#   跨不过去的那一类：链路好、对端吃不下。
+#
+# 三个东西（都在每个 /upload 响应的头上回给手机）：
+#   ① X-Queued-Bytes     积压代理量 = 自上次解出帧以来喂进管道的字节数
+#   ② X-Receiver-Age-Ms  接收端延迟 = 距上次解出帧的毫秒数（解码断供会一直涨）
+#   ③ X-Need-Key         需要手机**立刻**编一个 IDR（1=要）
+# 手机端据此换 ABR 判据（core/mirror/AbrPolicy.decide(flow=...)），
+# 而不是继续拿 RTT 猜对端状态。
+#
+# 另外手机端批次带了 X-Gen（流纪元）/ X-Seq（批次序号）/ X-Ts-Us（单调微秒）：
+#   · 纪元比当前小 → 旧纪元的在途批次，**直接丢弃**（切清晰度重建后的旧帧，
+#     以前会被当成新流的一帧贴上去）
+#   · 序号跳变 → 有批次没到（TCP 下意味着连接重建/超时），要一个 IDR 兜底
+#   · X-Ts-Us 用「最小偏移法」估单向延迟（两台机器的单调时钟不同源，
+#     只能取 min(PC-PHONE) 当基准，相对值有意义、绝对值没有）
+# ══════════════════════════════════════════════════════════════════
+_flow_lock = threading.Lock()
+_h264_inflight_bytes = 0      # 自上次解出帧以来喂进管道的字节数
+_h264_last_decode_ts = 0.0    # 最近一次解出帧的 monotonic 时间
+_h264_need_key = False        # 待下发的 IDR 请求
+_h264_need_key_ts = 0.0       # 上次下发时刻（限流用）
+_phone_gen = -1               # 手机端当前流纪元（X-Gen，单调递增）
+_phone_seq = -1               # 最近一批次的序号（X-Seq）
+_flow_seq_gaps = 0            # 序号跳变次数（/status 诊断）
+_flow_stale_gen = 0           # 旧纪元批次被丢弃的次数
+_flow_need_key_count = 0      # 累计请求 IDR 次数
+_ts_min_offset_ms = None      # 单向延迟基准：min(PC 单调 ms − 手机单调 ms)
+_ts_last_offset_ms = None     # 最近一次观测到的同式偏移（用来算"相对于最快路径"的延迟）
+
+
+def _flow_mark_decoded():
+    """解码线程解出一帧后调用：清积压 + 刷新解码时间戳。"""
+    global _h264_inflight_bytes, _h264_last_decode_ts
+    with _flow_lock:
+        _h264_inflight_bytes = 0
+        _h264_last_decode_ts = time.monotonic()
+
+
+def _flow_note_push(nbytes):
+    """成功把一段裸流写进解码器管道后调用。"""
+    global _h264_inflight_bytes
+    with _flow_lock:
+        _h264_inflight_bytes += int(nbytes)
+
+
+def _flow_request_key(reason=""):
+    """要求手机立刻编一个 IDR。
+
+    ⚠️ 必须限流：IDR 帧比 P 帧大 2~3 倍，请求太频会把"恢复"本身变成拥塞源。
+       这里 2 秒内最多一次。
+    """
+    global _h264_need_key, _h264_need_key_ts, _flow_need_key_count
+    now = time.monotonic()
+    with _flow_lock:
+        if _h264_need_key_ts > 0 and (now - _h264_need_key_ts) < 2.0:
+            return False
+        _h264_need_key = True
+        _h264_need_key_ts = now
+        _flow_need_key_count += 1
+    if reason:
+        print(f"[流控] 请求关键帧：{reason}")
+    return True
+
+
+def _flow_snapshot(consume_key=False):
+    """返回 (queued_bytes, receiver_age_ms, need_key)；consume_key=True 时清标志。"""
+    global _h264_need_key
+    now = time.monotonic()
+    with _flow_lock:
+        queued = _h264_inflight_bytes
+        age = 0 if _h264_last_decode_ts <= 0 else \
+            int(max(0.0, now - _h264_last_decode_ts) * 1000)
+        need = _h264_need_key
+        if consume_key:
+            _h264_need_key = False
+    return queued, age, need
+
+
+def _flow_note_seq(gen, seq):
+    """校验手机端的流纪元/批次序号。
+
+    返回 (是否接受, 需要 IDR 的原因)。
+
+    ⚠️ 纪元只允许**单调前进**：手机端切清晰度重建时 +1。若我们见到的纪元比当前小，
+       说明这是重建前那一刻还在路上的旧帧 —— 直接丢弃（以前会贴在底图上）。
+    """
+    global _phone_gen, _phone_seq, _flow_seq_gaps, _flow_stale_gen
+    if gen is None and seq is None:
+        return True, None                      # 老 APK：不校验，行为完全不变
+    with _flow_lock:
+        if gen is not None:
+            if _phone_gen < 0:
+                _phone_gen = gen
+                _phone_seq = -1
+                return True, "首个纪元"          # 首帧必须是 IDR
+            if gen < _phone_gen:
+                _flow_stale_gen += 1
+                return False, None               # 旧纪元在途批次：丢弃
+            if gen > _phone_gen:
+                _phone_gen = gen
+                _phone_seq = -1
+                return True, f"纪元 {gen}（重建）"
+        if seq is None:
+            return True, None
+        prev = _phone_seq
+        _phone_seq = seq
+        if prev >= 0 and seq != prev + 1:
+            _flow_seq_gaps += 1
+            return True, f"批次序号跳变 {prev}→{seq}"
+    return True, None
+
+
+def _flow_attach(resp):
+    """给 /upload 响应挂上流控头（手机端由此获得积压水位与 IDR 请求）。"""
+    q, age, need = _flow_snapshot(consume_key=True)
+    resp.headers["X-Queued-Bytes"] = str(q)
+    resp.headers["X-Receiver-Age-Ms"] = str(age)
+    resp.headers["X-Need-Key"] = "1" if need else "0"
+    return resp
+
+
+def _flow_note_phone_ts(raw_us):
+    """用手机端单调微秒更新单向延迟基准（最小偏移法）。"""
+    global _ts_min_offset_ms, _ts_last_offset_ms
+    if not raw_us:
+        return
+    try:
+        phone_ms = int(raw_us) / 1000.0
+    except (TypeError, ValueError):
+        return
+    off = time.monotonic() * 1000.0 - phone_ms
+    with _flow_lock:
+        if _ts_min_offset_ms is None or off < _ts_min_offset_ms:
+            _ts_min_offset_ms = off
+        _ts_last_offset_ms = off
+
+
+def _flow_one_way_ms():
+    """相对单向延迟 = 本次偏移 − 观测到的最小偏移。
+
+    ⚠️ 两台机器的单调时钟**不同源**（手机是 elapsedRealtime，PC 是开机后
+       QPC），绝对值毫无意义。取"最快见过的一次"当零基准，得到的是
+       **相对于最优路径多花了多少毫秒** —— 这个量能反映排队/积压变化，
+       正是自适应码率需要的。
+    """
+    with _flow_lock:
+        if _ts_min_offset_ms is None or _ts_last_offset_ms is None:
+            return None
+        return round(_ts_last_offset_ms - _ts_min_offset_ms, 1)
+
 
 # ══════════════════════════════════════════════════════════════════
 # Miracast 接收入口（2026-10-18）
@@ -2693,6 +2849,9 @@ def _h264_reader_loop(p, w, h):
             # 记账 + 覆盖最新帧（内部自己加 _live_lock，别在持锁时调）。
             # 尺寸用 JPEG 里的**真实**宽高，而不是请求头上的值（见 _jpeg_size 说明）。
             _update_live(jpg, _jpeg_size(jpg) or (w, h))
+            # ★ 2026-10-28：解出一帧 = 解码器跟上了 → 清积压、刷新"最后一次解出"时间戳。
+            #   /upload 响应里的 X-Queued-Bytes / X-Receiver-Age-Ms 就靠这两个值。
+            _flow_mark_decoded()
 
 
 def _h264_push(data):
@@ -2734,6 +2893,8 @@ def _h264_push(data):
         with _h264_lock:
             _h264_kill_locked()
         return True, []
+    # ★ 2026-10-28：写入成功才计积压（写失败那段没进管道，不该算）
+    _flow_note_push(len(data))
     return True, []
 
 
@@ -2942,6 +3103,32 @@ def upload_frame():
     # 解码的活交给 PC —— 实测目标机 i5-13500H 负载才 5%，完全吃得下。
     # ══════════════════════════════════════════════════════════════════
     if request.headers.get("X-H264") == "1":
+        # ── 流纪元 / 批次序号校验（2026-10-28，借鉴 LinkOS 的 generation+sequence）──
+        # 老 APK 不带这两个头 → gen/seq 为 None → 走原路径，行为完全不变。
+        try:
+            _gen = int(request.headers.get("X-Gen") or -1)
+            if _gen < 0:
+                _gen = None
+        except (TypeError, ValueError):
+            _gen = None
+        try:
+            _seq = int(request.headers.get("X-Seq") or -1)
+            if _seq < 0:
+                _seq = None
+        except (TypeError, ValueError):
+            _seq = None
+        accepted, key_reason = _flow_note_seq(_gen, _seq)
+        _flow_note_phone_ts(request.headers.get("X-Ts-Us"))
+        if not accepted:
+            # 旧纪元的在途批次：**丢弃但不报错**（手机端不该把它当失败，
+            # 否则统计里一片红，而它本来就是重建前发出的正常数据）。
+            _note_client(ip)
+            return _flow_attach(jsonify({"ok": True, "h264": True,
+                                         "dropped": "stale_gen",
+                                         "gen": _phone_gen}))
+        if key_reason:
+            _flow_request_key(key_reason)
+
         ok, err = _h264_push(data)
         if not ok:
             return jsonify({"error": err}), 400
@@ -2964,12 +3151,18 @@ def upload_frame():
                     phone_ts = None
             _rec_h264_submit(t_recv, phone_ts)
         _note_h264_frame()
+        # ── 解码断供检测（2026-10-28）──
+        # 还在喂数据但很久没解出帧 → 解码器卡住/丢参考帧，要一个 IDR 自救。
+        # 400ms 是保守值：正常 30fps 时 age 应该 < 60ms，只有真卡住才会到这里。
+        _q, _age, _ = _flow_snapshot()
+        if _age >= 400 and _q > 0:
+            _flow_request_key(f"解码断供 {_age}ms（积压 {_q}B）")
         d = {"ok": True, "h264": True, "decoded": _h264_frames_decoded,
-             "received": _frame_count}
+             "received": _frame_count, "gen": _phone_gen, "seq": _phone_seq}
         cmds = _drain_remote_cmds()
         if cmds:
             d["cmds"] = cmds
-        return jsonify(d)
+        return _flow_attach(jsonify(d))
 
     tiles_hdr = request.headers.get("X-Tiles")
     if tiles_hdr:
@@ -3175,6 +3368,19 @@ def api_status():
     # ★ Round2 #1：rx 快照也只在这里算一次，pipeline 复用它（同一个数字口径）。
     rx = _rx_snapshot()
     pipe = _pipeline_info(rx=rx)
+    # ★ 2026-10-28：流控/自救快照（同样在不持 _lock 时算，_flow_lock 只护自己那几个计数）
+    _fq, _fage, _fneed = _flow_snapshot()
+    xfer = {
+        "gen": _phone_gen,              # 手机端当前流纪元（重建时 +1）
+        "seq": _phone_seq,              # 最近收到的批次序号
+        "seq_gaps": _flow_seq_gaps,     # 序号跳变次数（>0 说明有批次没到）
+        "stale_gen": _flow_stale_gen,   # 旧纪元在途批次被丢弃的数量
+        "queued_bytes": _fq,            # 积压代理量（喂进解码器但还没解出）
+        "receiver_age_ms": _fage,       # 距上次解出帧的毫秒数
+        "need_key_pending": _fneed,     # 是否还有待下发的 IDR 请求
+        "need_key_count": _flow_need_key_count,
+        "one_way_ms": _flow_one_way_ms(),   # 相对单向延迟（最小偏移法，绝对值无意义）
+    }
 
     with _lock:
         return jsonify({
@@ -3207,6 +3413,8 @@ def api_status():
             #   判据：仅音频时 video_bytes_per_s 必须是 0；不为 0 = 手机还在发画面。
             #   含被 204 丢掉的部分（video_dropped_*），否则"发了但被丢"看不见。
             "rx": rx,
+            # ★ 2026-10-28：流控与自救（画质自适应现在靠它，不再只看 RTT）
+            "xfer": xfer,
             "last_files": _recorded_files[:5],
             "audio": {
                 "recording": _audio_active,
