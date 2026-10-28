@@ -60,6 +60,15 @@ app = QCoreApplication([])
 
 def start_mirror_server():
     from waitress import serve
+    # ⚠️ 必须先把 Windows 定时器粒度提到 1ms —— `start_server_thread()` 里会调，
+    #    但本测试台是**直接**用 waitress 起 app（绕过了那个函数）；漏调的话
+    #    /stream 的 `time.sleep(1/60)` 会被 15.6ms 粗定时器量化成 ~31ms，
+    #    帧率被钉在 32fps 以下，测出来的"卡"其实是测试台自己造成的。
+    try:
+        MS._raise_timer_resolution()
+        print("[rig] 已把 Windows 定时器粒度提到 1ms", flush=True)
+    except Exception as e:
+        print("[rig] 定时器提频失败: %r" % (e,), flush=True)
     print(f"[rig] 5423 启动（LIVE_AUTO_OPEN={MS.LIVE_AUTO_OPEN}）", flush=True)
     serve(MS.app, host="0.0.0.0", port=MS.PORT, threads=8,
           channel_timeout=120, connection_limit=200)

@@ -54,6 +54,44 @@ python suite.py eco video    # 只跑某个场景
 | `measure_e2e.py` | 同时量「解码帧率」和「/stream 推流帧率」，定位瓶颈在手机还是 PC |
 | `bench_pc.py` | **不依赖手机**的 PC 链路基准：用真 ffmpeg 量 H.264→MJPEG 的帧率天花板 |
 | `selftest_flow.py` | 用 Flask `test_client()` 打 `/upload`，验证流控/纪元/序号/IDR 逻辑（不需要手机） |
+| `sim_phone.py` | **模拟手机端**：生成"每 8×8 像素一个随机色块、每帧重新随机"的最大熵画面，按手机同一套协议推给 PC，跑满 60 秒并统计端到端帧率（**不需要手机**） |
+
+---
+
+## 最大熵压力测试（`sim_phone.py`，2026-10-28）
+
+真实投屏画面有大量相似区域，H.264 帧间预测能压得很小；**整屏随机色块**是链路的最坏情况。
+它自己也相当于"一台假手机"：按档位的分辨率/码率编码 H.264，再用和手机**完全相同**的协议
+（`POST /upload` + `X-H264/X-Key/X-Frame-WH/X-Seq/X-Gen/X-Ts-Us`，多帧合并成批次）推给 PC。
+
+```bash
+python rig_pc.py                          # 先起 PC 测试台（另一个窗口）
+python sim_phone.py --tier eco            # 540x1168 @3M，跑 60 秒
+python sim_phone.py --tier hd             # 888x1920 @8M
+python sim_phone.py --tier native         # 1080x2336 @8M
+python sim_phone.py --list-tiers
+python sim_phone.py --dry --tier eco      # 不连服务端，只验生成/编码/节拍
+```
+
+两阶段实现（**别改成边编边发**）：本机 i5-4210U 用 libx264 软件编码 1080×2336 跑不到 60fps，
+边编边发的瓶颈会落在模拟器身上，测出来的帧率毫无意义。所以先编码 `--prep-frames` 帧到
+`.tmp/sim/*.h264`（只做一次，会缓存），再按 60fps 精确回放 —— 每帧本来就是随机噪声，
+循环回放在负载上与"每帧都不一样"等价。
+
+**实测基线**（2026-10-28，i5-4210U / 本机 loopback / 每档 60 秒）：
+
+| 档位 | 分辨率 @码率 | 模拟器发送 | 服务端 H.264 解码 | **`/stream` 端到端** | MJPEG 单帧 |
+|---|---|---|---|---|---|
+| eco | 540×1168 @3M | 59.4 fps / 3.9 Mbps | 60 fps | **52.2 fps**（最低 44） | 40 KB |
+| hd | 888×1920 @8M | 52.4 fps / 8.8 Mbps | 51 fps | **25.9 fps** | 110 KB |
+| native | 1080×2336 @8M | 49.7 fps / 7.1 Mbps | 46 fps | **27.6 fps** | 182 KB |
+
+读数要点：
+- **eco 档在最大熵画面下仍有 52fps**，达到「省流量档 ≥50fps」的目标；
+- hd/native 的上限**不在网络也不在 H.264 解码**，而是 PC 端「解码→MJPEG 重编码」这一段
+  （`-q:v 2` 下 1080p 噪声帧 182KB/帧，光写 `/stream` 就 5.2MB/s）。这是**自研回退链**的上限；
+  日常投屏走的是 scrcpy（硬件/GPU 直接渲染，不经 MJPEG），不受这条限制。
+- ⛔ 不要为了这个数字去调 `-q:v`：`PITFALLS` 里写过，qscale 一调大就"糊成屎"（用户实测投诉）。
 
 ---
 
@@ -71,3 +109,7 @@ python suite.py eco video    # 只跑某个场景
 4. **改完 Kotlin 常量后先确认真机真的跑新代码**：Gradle 增量缓存出现过
    对内容变更报 `UP-TO-DATE` 的情况，用 `--rerun-tasks` 强制重编，
    再核对真机日志里的参数（如 `H.264 硬编码启动 540x1168 @60fps 3000kbps`）。
+5. **`rig_pc.py` 绕过 `start_server_thread()` 直接起 waitress** → 必须自己调
+   `MS._raise_timer_resolution()`（已加）。漏调时 Windows 15.6ms 粗定时器会把
+   `/stream` 的 `time.sleep(1/60)` 量化成 ~31ms，**帧率被钉在 39fps 左右**，
+   看上去像"链路很卡"，其实是测试台自己造成的（同一坑在 `live_window` 里也踩过）。

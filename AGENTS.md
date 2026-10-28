@@ -459,7 +459,15 @@ PC 端 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考工程
 ```bash
 python tools/mirror/rig_pc.py      # PC 端测试台（5423+58627，关掉电脑画面推流/音频回环）
 python tools/mirror/suite.py eco    # 自动：连接→授权→起服务→三场景测速
+
+# 最大熵压力测试（不需要手机）：每 8×8 像素一个随机色块、每帧重新随机 → 最坏画面
+python tools/mirror/sim_phone.py --tier eco --seconds 60
 ```
+
+**最大熵基线**（2026-10-28，60 秒）：eco 540×1168@3M → `/stream` 端到端 **52.2 fps**（达标）；
+hd 888×1920@8M → 25.9；native 1080×2336@8M → 27.6。后两档的上限在
+「PC 解码→MJPEG 重编码」（`-q:v 2` 下 1080p 噪声帧 182KB/帧），**不是网络也不是 H.264 解码**。
+这是**自研回退链**的上限；日常 scrcpy 走硬件渲染，不经 MJPEG。
 
 **关键常量**（`phonemirrorservice.kt`）：
 `ECO_TARGET_W=540`、`ECO_MAX_BPS=3_000_000`、`ABR_ECO_MIN_BPS=3_000_000`（=上限 ⇒ 省流量档固定码率）、
