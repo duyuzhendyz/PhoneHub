@@ -397,6 +397,47 @@ PC 端 = `desktop/mirror_server.py` + `desktop/live_window.py`（≈参考工程
 但真实 `mirror_server.stream` 比结构完全相同的复刻版慢一半（23~28 vs 54.5）。
 动这块前先读 `PITFALLS.md` §T3/T4 与 `.workbuddy/memory/2026-10-18.md` §六。
 
+### 🔴 自研链路性能基线与调优（2026-10-28 实测，动投屏前必读）
+
+**当前基线**（荣耀 9X / 麒麟 810 / 同一套自动压测，详见 `docs/投屏性能调优报告.md`）：
+
+| 档位 | 分辨率 / 码率 | 滚动（活跃 fps） | 60fps 视频 | 切应用过渡 |
+|---|---|---|---|---|
+| 省流量 eco | 540×1168 @ **3 Mbps 固定** | 55.4 | 51.2 | ~20（平台限制） |
+| 原生 native | **884×1920** @ 5.66 Mbps | 50.4 | — | — |
+
+⚠️ **测帧率必须分两个口径**：`平均 fps` 含静止画面，而 **MediaProjection 在画面不变时
+根本不产帧**（静止页 live.fps ≈ 1~2），所以切静态页面时平均值必然低，**那不是掉帧**。
+判断流畅度看「活跃时段 fps」（只统计有帧到达的区间）。`tools/mirror/suite.py` 两个都打印。
+
+**压测工具**：`tools/mirror/`（README 写了完整流程与 4 个坑）。最小用法：
+
+```bash
+python tools/mirror/rig_pc.py      # PC 端测试台（5423+58627，关掉电脑画面推流/音频回环）
+python tools/mirror/suite.py eco    # 自动：连接→授权→起服务→三场景测速
+```
+
+**关键常量**（`phonemirrorservice.kt`）：
+`ECO_TARGET_W=540`、`ECO_MAX_BPS=3_000_000`、`ABR_ECO_MIN_BPS=3_000_000`（=上限 ⇒ 省流量档固定码率）、
+`SEND_QUEUE_CAP=60`、`BATCH_MAX_BYTES=48*1024`、`BATCH_MAX_COUNT=12`。
+⛔ 别再把省流量档压回 800kbps：720×1560@800k = **0.012 bit/像素/帧**，必然每帧花屏。
+
+**设备硬限制**（换机前别浪费时间）：
+- **编码器长边 ≤ 1920**：1080×2340 / 918×1988 configure 一律失败，所以"原生档"实际是 884×1920（82%）。
+  `H264Encoder.candidateSpecs()` 里已有「长边 1920」候选，别删。
+- **应用切换过渡只能到 ~20fps**：合成发生在**面板分辨率**（1080×2340），与采集尺寸无关。
+  实测降采集尺寸（540→480→360）、加大发送队列（8→24→60）、提线程优先级、固定码率**全部无效**。
+  这是麒麟 810 + 该 ROM 的上限，应用层无解。
+
+**两个新踩的坑**：
+1. ⚠️ **Gradle 增量缓存会卡死**：源码改了，`:app:compileDebugKotlin` 仍报 `UP-TO-DATE`，
+   真机跑的旧常量（日志一直 800kbps）。修法：`--rerun-tasks` 强制重编，
+   然后**核对真机日志里的实际参数**（`H.264 硬编码启动 540x1168 @60fps 3000kbps`）。
+2. ⚠️ **华为 ROM 拦 manifest 广播**：`am broadcast -n 包/接收者` 收不到（连自带 `BootReceiver` 都收不到），
+   所以 `DebugTriggerReceiver`（debug 包专用测试钩子）在这台机器上没用。
+   自动化只能走「盲点坐标 + `dumpsys activity` 判断授权框」；用不了 `uiautomator dump`
+   （界面动画常驻 → 拿不到 idle，dump 出来是旧文件）。
+
 ### ⚠️ 「手机屏幕」窗口的显示性能（live_window.py）
 
 - `tick()`（QTimer **8ms**）**在 UI 线程里同步跑 `render()`**，Qt 不会排队过期帧。

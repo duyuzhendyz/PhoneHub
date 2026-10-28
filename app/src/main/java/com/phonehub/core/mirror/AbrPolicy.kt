@@ -131,7 +131,13 @@ object AbrPolicy {
         val congested: Boolean
         val healthy: Boolean
         if (flow != null) {
-            congested = flow.queuedBytes >= queuedBadBytes || flow.receiverAgeMs >= ageBadMs
+            // ⚠️ 2026-10-28 修（自测发现的误判环路）：
+            //   receiverAgeMs 单独变大**不代表**对端拥塞 —— 手机没在发帧（息屏、静止画面、
+            //   编码器抖动）时 age 同样会涨。把它当成"坏"，会让 ABR 一路降档，
+            //   降档又让编码器更吃力 → 更卡，形成正反馈。
+            //   所以：只有**确实有数据积压在接收端**（queued > 0）时，age 才算证据。
+            congested = flow.queuedBytes >= queuedBadBytes ||
+                (flow.queuedBytes > 0 && flow.receiverAgeMs >= ageBadMs)
             healthy = flow.queuedBytes < queuedGoodBytes && flow.receiverAgeMs < ageGoodMs
         } else {
             congested = rttEwmaMs > rttHighMs

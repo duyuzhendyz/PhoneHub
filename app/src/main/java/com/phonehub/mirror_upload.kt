@@ -77,7 +77,18 @@ import java.util.concurrent.atomic.AtomicLong
         Log.i(TAG, "上传线程/台 PC = $threadsPerPc" + if (usingH264) "（H.264 单线程保序）" else "（JPEG 多线程并行）")
         for (s in senderSnapshot()) {
             for (i in 0 until threadsPerPc) {
-                val t = Thread({ uploadLoop(s) }, "mirror-upload-${s.ip}-$i")
+                val t = Thread({
+                    // ★ 2026-10-28：上传线程也提优先级。
+                    //   切应用/播视频时系统抢占 CPU，上传线程拿不到时间片 →
+                    //   发送队列（SEND_QUEUE_CAP）堆满 → **丢帧**（表现为 fps 掉到 20~30）。
+                    //   网络 IO 本身不费 CPU，这里要的是"及时被调度去发"。
+                    try {
+                        android.os.Process.setThreadPriority(
+                            android.os.Process.THREAD_PRIORITY_DISPLAY)
+                    } catch (_: Exception) {
+                    }
+                    uploadLoop(s)
+                }, "mirror-upload-${s.ip}-$i")
                 t.isDaemon = true
                 t.start()
                 uploaders.add(t)

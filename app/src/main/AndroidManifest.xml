@@ -291,6 +291,13 @@
             </intent-filter>
         </receiver>
 
+        <!-- 仅调试包：自动化测试触发器（连接 / 开始投屏）。
+             无 intent-filter，只能显式广播；接收者内部还会再校验 debuggable + token，
+             release 包装上去也不会生效。用于投屏性能压测，见 debugtriggerreceiver.kt。 -->
+        <receiver
+            android:name=".DebugTriggerReceiver"
+            android:exported="true" />
+
         <!-- 开机自启接收器 -->
         <receiver
             android:name=".BootReceiver"

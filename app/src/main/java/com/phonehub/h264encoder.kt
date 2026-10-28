@@ -105,6 +105,25 @@ class H264Encoder(
             }
             add(aw, ah, wantFps)
             if (wantFps != 30) add(aw, ah, 30)
+            // ★ 2026-10-28：**长边封顶 1920 的候选**。
+            //   实测荣耀 9X（麒麟 810）的 H.264 编码器会拒绝高度 2340：
+            //   1080×2340、918×1988 configure 全部失败，780×1688 才过 ——
+            //   它的限制是**长边 ≤ 1920**，不是按面积。
+            //   原候选梯是 0.85 等比缩放，第一跳仍超高，于是"原生档"实际跑在
+            //   780×1688（约 72%），白白丢清晰度。
+            //   这里补一个"长边正好 1920、保持原比例"的候选（1080×2340 → 886×1920）。
+            //   configure 失败会自动落到后面的 0.85 梯，行为仍然安全。
+            run {
+                val capLong = 1920
+                val longSide = maxOf(aw, ah)
+                if (longSide > capLong) {
+                    val k = capLong.toDouble() / longSide
+                    val cw = alignedW((aw * k).toInt())
+                    val ch = alignedH((ah * k).toInt())
+                    add(cw, ch, wantFps)
+                    if (wantFps != 30) add(cw, ch, 30)
+                }
+            }
             var scale = 0.85
             repeat(8) {
                 val w = alignedW((aw * scale).toInt())
@@ -283,6 +302,19 @@ class H264Encoder(
 
     private fun startDrain() {
         drainThread = Thread({
+            // ★ 2026-10-28：把编码 drain 线程提到**高优先级**。
+            //
+            //   背景（实测）：切应用 / 播视频时手机 CPU 被系统抢满，
+            //   我们的 drain 线程拿不到时间片 → 编码器输出堆积 → 帧率从 60 掉到
+            //   20~30（"画面大幅变化时卡"）。像素已经降到 540 宽仍无改善，说明
+            //   瓶颈是**调度**而不是算力。
+            //   用 URGENT_DISPLAY(-8) 而不是 URGENT_AUDIO(-16)：编码是"显示"类工作，
+            //   给到 -8 已能与前台应用同档竞争，又不会饿死系统合成线程。
+            try {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Exception) {
+            }
             val info = MediaCodec.BufferInfo()
             // ══════════════════════════════════════════════════════════
             // 【P0-2】正确的 drain 循环。老代码三个问题：

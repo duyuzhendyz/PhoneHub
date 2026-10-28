@@ -2567,8 +2567,14 @@ def _flow_note_seq(gen, seq):
         prev = _phone_seq
         _phone_seq = seq
         if prev >= 0 and seq != prev + 1:
+            # ⚠️ 2026-10-28 修正：这里**只统计，不再要关键帧**。
+            #   原因：`X-Seq` 是**帧序号**，而一个 POST 批次通常含多帧
+            #   （实测 55~65 帧/秒、每批 1~3 帧），所以"相邻批次序号不连续"是
+            #   正常现象，不是丢包。第一版把它当丢包 → 每 3 秒要一次 IDR，
+            #   IDR 比 P 帧大 2~3 倍，反而把链路压糊（用户报"更卡 + 每帧花屏"）。
+            #   真正的丢包判定只能靠 generation 变化或解码断供。
             _flow_seq_gaps += 1
-            return True, f"批次序号跳变 {prev}→{seq}"
+            return True, None
     return True, None
 
 
@@ -3152,11 +3158,14 @@ def upload_frame():
             _rec_h264_submit(t_recv, phone_ts)
         _note_h264_frame()
         # ── 解码断供检测（2026-10-28）──
-        # 还在喂数据但很久没解出帧 → 解码器卡住/丢参考帧，要一个 IDR 自救。
-        # 400ms 是保守值：正常 30fps 时 age 应该 < 60ms，只有真卡住才会到这里。
+        # 判据只看**积压量**，不看时间：
+        #   · 手机屏幕静止时 MediaProjection 本来就不产帧，`age` 会一路涨到几秒；
+        #     第一版用 age 判定 → 静止画面下每 3 秒白要一次 IDR（实测 keyreq 涨到 288），
+        #     IDR 比 P 帧大 2~3 倍，反而把画面压糊（用户报"更卡 + 每帧花屏"）。
+        #   · 真卡住时队列会迅速堆起来：3Mbps 下 400KB ≈ 0.13 秒就能攒到。
         _q, _age, _ = _flow_snapshot()
-        if _age >= 400 and _q > 0:
-            _flow_request_key(f"解码断供 {_age}ms（积压 {_q}B）")
+        if _q >= 400_000:
+            _flow_request_key(f"解码断供（积压 {_q}B，已 {_age}ms 没解出帧）")
         d = {"ok": True, "h264": True, "decoded": _h264_frames_decoded,
              "received": _frame_count, "gen": _phone_gen, "seq": _phone_seq}
         cmds = _drain_remote_cmds()

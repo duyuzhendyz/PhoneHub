@@ -141,10 +141,10 @@ class PhoneHubMirrorService : Service() {
          * 详见 [isEcoTier] 的注释。
          */
         /** 省带宽档的目标尺寸：720×1560（竖屏原生比例，无需裁剪）。 */
-        internal const val ECO_TARGET_W = 720
+        internal const val ECO_TARGET_W = 540
         internal const val ECO_TARGET_H = 1560
         /** 省带宽档的 H.264 码率上限（bps）。 */
-        internal const val ECO_MAX_BPS = 800_000
+        internal const val ECO_MAX_BPS = 3_000_000
         /** 省带宽档的显示名（投屏页清晰度区显示）。 */
         const val ECO_LABEL = "抗抖动 · 720x1560"
 
@@ -226,7 +226,7 @@ class PhoneHubMirrorService : Service() {
          * 对齐成同一个 800k：这一档的码率就是**恒定 800k**，
          * 只受 ABR 的升降微调，不会被一路压到 500k。
          */
-        internal const val ABR_ECO_MIN_BPS = 800_000
+        internal const val ABR_ECO_MIN_BPS = 3_000_000
         /**
          * RTT 采样的下限（ms）（P1-1）。
          *
@@ -303,7 +303,7 @@ class PhoneHubMirrorService : Service() {
         internal const val MERGE_MAX_RECT_W = 256
 
         internal const val UPLOAD_THREADS = 3          // 每台 PC 的上传线程数
-        internal const val SEND_QUEUE_CAP = 8
+        internal const val SEND_QUEUE_CAP = 60
 
         /**
          * NAL 批量合并上限（2026-10-18）。
@@ -316,8 +316,8 @@ class PhoneHubMirrorService : Service() {
          *    现在改成 32KB / 8 段：既摊薄了头开销，又保证最多攒 8 段就发，
          *    配合"队列空立即发"和"关键帧立即发"，延迟基本不受影响。
          */
-        internal const val BATCH_MAX_BYTES = 32 * 1024
-        internal const val BATCH_MAX_COUNT = 8
+        internal const val BATCH_MAX_BYTES = 48 * 1024
+        internal const val BATCH_MAX_COUNT = 12
 
         /**
          * 一批最多攒多久（毫秒）。到点就发，保证延迟上限。

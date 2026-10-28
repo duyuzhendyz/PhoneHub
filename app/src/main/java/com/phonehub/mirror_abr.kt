@@ -140,6 +140,14 @@ import java.util.concurrent.atomic.AtomicLong
             abrRttEwma = 0.0
             abrGoodStreak = 0
             abrLastChangeAt = 0L
+            // ★ 2026-10-28 修：下限不得高于"本次实际能跑起来的码率"。
+            //   实测原生档：编码器退到 884x1920 后按面积算出 bps=5.66M，
+            //   而按像素算的下限算出来是 7M（ABR_MAX_BPS/2 封顶）→ min > 起点。
+            //   后果：ABR 第一次决策就把码率**猛抬到 7M**（coerceIn 的力量），
+            //   画面会"开投屏几百毫秒后突然变清晰并抖一下"，还更容易顶满带宽。
+            //   现在：下限最多让步到起点码率，宁可少一点保守。
+            if (bps < abrMin) abrMin = bps
+            abrBitrate = bps.coerceIn(abrMin, abrMax)
             // ★ 2026-10-28：流控状态也必须复位 —— 上一次投屏残留的积压水位
             //   如果不清，新会话第一个决策就会拿旧值判（可能一上来就误降档）。
             lastQueuedBytes = -1L

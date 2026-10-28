@@ -1478,10 +1478,17 @@ class MainActivity : AppCompatActivity(), com.phonehub.toolbox.ToolboxHost {
                             mirrorButtonsRefresh?.invoke()
                         } else {
                             if (PhoneHubAccessibilityService.instance == null) {
-                                Toast.makeText(this@MainActivity, "无障碍服务未开启，正在引导开启...", Toast.LENGTH_LONG).show()
-                                try {
-                                    startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                } catch (_: Exception) {}
+                                // ⚠️ 2026-10-28 修：这里原来会 `startActivity(ACCESSIBILITY_SETTINGS)`
+                                //   把用户硬拽到系统设置页。副作用是：PC 端刚发来 mirror_start，
+                                //   系统 MediaProjection 授权框同时弹出，**设置页会把授权框盖住**
+                                //   → 用户点不到「允许」→ 投屏起不来（自动化测试里 100% 复现）。
+                                //   而且无障碍只是"反控"需要，投屏本身不需要。
+                                //   现在：只提示，不劫持界面。用户想反控时自己进设置开。
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "无障碍未开启：投屏可用，但电脑无法反向控制手机",
+                                    Toast.LENGTH_LONG
+                                ).show()
                             }
                             startMirrorFlow(cmd.ip, cmd.port)
                         }
