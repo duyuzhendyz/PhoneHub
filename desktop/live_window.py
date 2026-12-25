@@ -1010,6 +1010,69 @@ def _pil_to_pixmap(img):
     return QPixmap.fromImage(qimg.copy())
 
 
+def _qt_plugin_dirs():
+    """返回 PyQt5 自带的 plugins 与 platforms 目录（纯 Python 拼路径，支持中文）。"""
+    try:
+        import PyQt5
+        root = os.path.join(os.path.dirname(os.path.abspath(PyQt5.__file__)), "Qt5", "plugins")
+        return root, os.path.join(root, "platforms")
+    except Exception:
+        return None, None
+
+
+def _fix_qt_plugin_path():
+    """修复中文路径下 Qt 找不到 platform plugin（windows）导致 QApplication 直接退出。
+
+    根因：Qt5Core.dll 走 ANSI 8 位路径推导插件目录，`E:\杜昱贞\...` 变成乱码，
+    `QCoreApplication.libraryPaths()` 实测为 `[]`。
+    两道保险一起做：
+      1) 环境变量 QT_QPA_PLATFORM_PLUGIN_PATH 指向 platforms 目录；
+      2) QCoreApplication.addLibraryPath(plugins)。
+    本函数定义在本文件内，不依赖 `main`（main.py 只是壳，函数在 main.pyw 里，
+    以前 `from main import _fix_qt_plugin_path` 一直 ImportError 被吞掉）。
+    """
+    root, plat = _qt_plugin_dirs()
+    if not root or not os.path.isdir(root):
+        return
+    if plat and os.path.isdir(plat):
+        os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plat
+        os.environ.setdefault("QT_PLUGIN_PATH", root)
+    try:
+        from PyQt5.QtCore import QCoreApplication
+        norm = os.path.normcase(os.path.normpath(root))
+        existing = {os.path.normcase(os.path.normpath(p))
+                    for p in QCoreApplication.libraryPaths()}
+        if norm not in existing:
+            QCoreApplication.addLibraryPath(root)
+    except Exception:
+        pass
+
+
+def _install_crash_logger():
+    """未捕获异常写进 ~/PhoneHub/log_desktop.txt（本地实现，避免 import main 壳）。"""
+    import datetime
+    import traceback
+    log_path = os.path.join(os.path.expanduser("~"), "PhoneHub", "log_desktop.txt")
+
+    def _hook(exc_type, exc, tb):
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write("\n%s  [CRASH] 槽函数里抛出未捕获异常（Qt 即将终止进程）\n"
+                        % datetime.datetime.now().strftime("%H:%M:%S"))
+                traceback.print_exception(exc_type, exc, tb, file=f)
+                f.write("\n")
+        except Exception:
+            pass
+        if sys.__excepthook__ is not None:
+            sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _hook
+
+
+# 必须在 PyQt5 控件创建之前生效（import 阶段就先把环境变量铺好）
+_fix_qt_plugin_path()
+
 from PyQt5.QtCore import (Qt, QTimer, pyqtSignal, QRect,       # noqa: E402
                           QAbstractNativeEventFilter)
 from PyQt5.QtGui import QFont, QFontMetrics, QGuiApplication            # noqa: E402
@@ -2718,7 +2781,15 @@ class LiveWindow(QWidget):
         except Exception:
             pass
         try:
-            self._scrcpy_proc = subprocess.Popen(args)
+            _senv = os.environ.copy()
+            _adb = self._adb_exe()
+            if _adb:
+                _senv["ADB"] = _adb
+                _senv["PATH"] = os.path.dirname(_adb) + os.pathsep + _senv.get("PATH", "")
+            _qroot, _qplat = _qt_plugin_dirs()
+            if _qplat and os.path.isdir(_qplat):
+                _senv["QT_QPA_PLATFORM_PLUGIN_PATH"] = _qplat
+            self._scrcpy_proc = subprocess.Popen(args, env=_senv)
             self._scrcpy_start_ts = time.monotonic()
             self._scrcpy_fail_notified = False
         except Exception as e:
@@ -6576,19 +6647,9 @@ def _init_qt_app():
     之类仍走系统浅色（见 palette.build_palette 的说明）。
     """
     # Qt 在 Windows 上从 Qt5Core.dll 的位置推导插件目录时走 ANSI 8 位路径，
-    # 安装路径含非 ASCII（用户名是中文）就推不出来 → 直接报
-    # "Could not find the Qt platform plugin"。主程序 main.py 里有同一个补丁，
-    # 这里必须同样调用 —— 本进程也是 PyQt5 客户端，路径条件完全一样。
-    try:
-        from main import _fix_qt_plugin_path
-        _fix_qt_plugin_path()
-    except Exception:
-        pass
-    try:
-        from main import _install_crash_logger
-        _install_crash_logger()
-    except Exception:
-        pass
+    # 安装路径含非 ASCII 就推不出来。直接用本文件内的实现（main.py 只是壳）。
+    _fix_qt_plugin_path()
+    _install_crash_logger()
 
     palette = _load_palette()
     app = QApplication.instance() or QApplication(sys.argv)

@@ -484,6 +484,30 @@ def _open_live_window(force=False):
         except Exception:
             pass
 
+        # 中文路径下 Qt 按 ANSI 推不出插件目录 → pythonw 起 live_window 直接报
+        # "no Qt platform plugin could be initialized"。这里在父进程就把插件路径递过去。
+        try:
+            import PyQt5 as _pyqt5
+            _qroot = os.path.join(os.path.dirname(os.path.abspath(_pyqt5.__file__)),
+                                  "Qt5", "plugins")
+            _qplat = os.path.join(_qroot, "platforms")
+            if os.path.isdir(_qplat):
+                env["QT_QPA_PLATFORM_PLUGIN_PATH"] = _qplat
+                env.setdefault("QT_PLUGIN_PATH", _qroot)
+        except Exception:
+            pass
+
+        # scrcpy 由 live_window 拉起时靠 PATH / ADB 环境变量找 adb；把工程内 adb 递给它，
+        # 避免「adb not found」导致 scrcpy 起不来。
+        try:
+            from toolpaths import ADB as _ADB
+            if _ADB and os.path.exists(_ADB):
+                env["ADB"] = _ADB
+                _adir = os.path.dirname(_ADB)
+                env["PATH"] = _adir + os.pathsep + env.get("PATH", "")
+        except Exception:
+            pass
+
         try:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             # 2026-10-23：子进程的 stderr 以前是直接丢掉的（pythonw 没有控制台），

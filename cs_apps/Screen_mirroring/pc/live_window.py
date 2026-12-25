@@ -1021,6 +1021,50 @@ def _pil_to_pixmap(img):
     return QPixmap.fromImage(qimg.copy())
 
 
+def _fix_qt_plugin_path():
+    """修复中文路径下 Qt 找不到 platform plugin（windows）的问题（本地实现，不 import main 壳）。"""
+    try:
+        import PyQt5
+        root = os.path.join(os.path.dirname(os.path.abspath(PyQt5.__file__)), "Qt5", "plugins")
+        plat = os.path.join(root, "platforms")
+        if os.path.isdir(plat):
+            os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plat
+            os.environ.setdefault("QT_PLUGIN_PATH", root)
+        if os.path.isdir(root):
+            from PyQt5.QtCore import QCoreApplication
+            norm = os.path.normcase(os.path.normpath(root))
+            existing = {os.path.normcase(os.path.normpath(p))
+                        for p in QCoreApplication.libraryPaths()}
+            if norm not in existing:
+                QCoreApplication.addLibraryPath(root)
+    except Exception:
+        pass
+
+
+def _install_crash_logger():
+    """未捕获异常写进 ~/PhoneHub/log_desktop.txt。"""
+    import datetime
+    import traceback
+    log_path = os.path.join(os.path.expanduser("~"), "PhoneHub", "log_desktop.txt")
+
+    def _hook(exc_type, exc, tb):
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write("\n%s  [CRASH] 槽函数里抛出未捕获异常（Qt 即将终止进程）\n"
+                        % datetime.datetime.now().strftime("%H:%M:%S"))
+                traceback.print_exception(exc_type, exc, tb, file=f)
+                f.write("\n")
+        except Exception:
+            pass
+        if sys.__excepthook__ is not None:
+            sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _hook
+
+
+_fix_qt_plugin_path()
+
 from PyQt5.QtCore import (Qt, QTimer, pyqtSignal, QRect,       # noqa: E402
                           QAbstractNativeEventFilter)
 from PyQt5.QtGui import QFont, QFontMetrics, QGuiApplication            # noqa: E402
@@ -6083,16 +6127,8 @@ def _init_qt_app():
     # 安装路径含非 ASCII（用户名是中文）就推不出来 → 直接报
     # "Could not find the Qt platform plugin"。主程序 main.py 里有同一个补丁，
     # 这里必须同样调用 —— 本进程也是 PyQt5 客户端，路径条件完全一样。
-    try:
-        from main import _fix_qt_plugin_path
-        _fix_qt_plugin_path()
-    except Exception:
-        pass
-    try:
-        from main import _install_crash_logger
-        _install_crash_logger()
-    except Exception:
-        pass
+    _fix_qt_plugin_path()
+    _install_crash_logger()
 
     palette = _load_palette()
     app = QApplication.instance() or QApplication(sys.argv)
