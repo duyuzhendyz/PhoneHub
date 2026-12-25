@@ -188,3 +188,6 @@ _vh/
 desktop/scrcpy/
 # AI 代理工具的会话脚手架（不是工程内容，含会话流水 ndjson，不入库）
 .dsh-ops/
+
+# local compare/scratch artifacts (not tracked)
+_scratch/
